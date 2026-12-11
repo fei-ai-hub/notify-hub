@@ -1,0 +1,783 @@
+#!/usr/bin/env python3
+"""End-to-end tests for notify-hub.
+
+The script starts an isolated Docker Compose project and two mock services on
+the host: a webhook receiver and an SMTP server. It then exercises the public
+HTTP API and verifies that webhook and email deliveries really reached the
+mocks.
+
+Requirements:
+    - Docker Engine with Docker Compose v2
+    - Python 3.8+
+    - notify-hub:0.1.0 image, or pass --build
+
+Examples:
+    python3 scripts/e2e_test.py
+    python3 scripts/e2e_test.py --build
+    python3 scripts/e2e_test.py --keep
+"""
+
+import argparse
+import email
+import email.header
+import json
+import os
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from socketserver import StreamRequestHandler, ThreadingTCPServer
+
+ROOT = Path(__file__).resolve().parents[1]
+PROJECT = "notify-hub-e2e"
+IMAGE = "notify-hub:0.1.0"
+
+PROXY_VARS = (
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+)
+
+_DEFAULT_KEY = object()
+
+
+class WebhookHandler(BaseHTTPRequestHandler):
+    server_version = "notify-hub-e2e-webhook"
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length)
+        record = {
+            "method": self.command,
+            "path": self.path,
+            "headers": dict(self.headers.items()),
+            "body": body.decode("utf-8", "replace"),
+        }
+        with open(self.server.log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+        if self.path.startswith("/fail"):
+            payload = b"upstream unavailable"
+            self.send_response(503)
+        else:
+            payload = b'{"ok":true}'
+            self.send_response(202)
+
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, _format, *args):
+        pass
+
+
+def smtp_address(command):
+    start = command.find(b"<")
+    end = command.find(b">", start + 1)
+    if start >= 0 and end > start:
+        return command[start + 1 : end].decode("utf-8", "replace")
+    _, _, value = command.partition(b":")
+    return value.strip().decode("utf-8", "replace")
+
+
+class SMTPHandler(StreamRequestHandler):
+    wbufsize = 0
+
+    def handle(self):
+        self.wfile.write(b"220 mock-smtp ESMTP\r\n")
+        envelope = {"from": "", "to": []}
+        in_data = False
+        data_lines = []
+
+        while True:
+            line = self.rfile.readline()
+            if not line:
+                break
+
+            if in_data:
+                if line == b".\r\n":
+                    record = dict(envelope)
+                    record["data"] = b"".join(data_lines).decode("utf-8", "replace")
+                    with open(self.server.log_path, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    data_lines = []
+                    in_data = False
+                    self.wfile.write(b"250 OK\r\n")
+                else:
+                    data_lines.append(line)
+                continue
+
+            command = line.strip()
+            upper = command.upper()
+            if upper.startswith(b"EHLO") or upper.startswith(b"HELO"):
+                self.wfile.write(b"250-localhost\r\n250 OK\r\n")
+            elif upper.startswith(b"MAIL FROM:"):
+                envelope["from"] = smtp_address(command)
+                self.wfile.write(b"250 OK\r\n")
+            elif upper.startswith(b"RCPT TO:"):
+                envelope["to"].append(smtp_address(command))
+                self.wfile.write(b"250 OK\r\n")
+            elif upper == b"DATA":
+                self.wfile.write(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                in_data = True
+            elif upper == b"RSET":
+                envelope = {"from": "", "to": []}
+                self.wfile.write(b"250 OK\r\n")
+            elif upper == b"QUIT":
+                self.wfile.write(b"221 Bye\r\n")
+                break
+            else:
+                self.wfile.write(b"250 OK\r\n")
+
+
+class Mocks:
+    def __init__(self, log_dir):
+        self.log_dir = Path(log_dir)
+        self.httpd = ThreadingHTTPServer(("0.0.0.0", 0), WebhookHandler)
+        self.httpd.daemon_threads = True
+        self.httpd.log_path = str(self.log_dir / "webhook.jsonl")
+
+        self.smtpd = ThreadingTCPServer(("0.0.0.0", 0), SMTPHandler)
+        self.smtpd.daemon_threads = True
+        self.smtpd.allow_reuse_address = True
+        self.smtpd.log_path = str(self.log_dir / "email.jsonl")
+
+        self.threads = []
+
+    @property
+    def http_port(self):
+        return self.httpd.server_address[1]
+
+    @property
+    def smtp_port(self):
+        return self.smtpd.server_address[1]
+
+    def start(self):
+        for server in (self.httpd, self.smtpd):
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.threads.append(thread)
+
+    def stop(self):
+        for server in (self.httpd, self.smtpd):
+            server.shutdown()
+            server.server_close()
+
+
+class APIClient:
+    def __init__(self, base_url, api_key):
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+
+    def request(self, method, path, body=None, key=_DEFAULT_KEY, bearer=False, raw=None, timeout=20):
+        headers = {}
+        data = None
+        if raw is not None:
+            data = raw
+            headers["Content-Type"] = "application/json"
+        elif body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+
+        if key is _DEFAULT_KEY:
+            key = self.api_key
+        if key:
+            if bearer:
+                headers["Authorization"] = "Bearer " + key
+            else:
+                headers["X-API-Key"] = key
+
+        req = urllib.request.Request(
+            self.base_url + path, data=data, headers=headers, method=method
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                payload = resp.read()
+                status = resp.status
+                response_headers = dict(resp.headers.items())
+        except urllib.error.HTTPError as exc:
+            payload = exc.read()
+            status = exc.code
+            response_headers = dict(exc.headers.items())
+
+        parsed = None
+        if payload:
+            try:
+                parsed = json.loads(payload)
+            except json.JSONDecodeError:
+                parsed = payload.decode("utf-8", "replace")
+
+        return status, {name.lower(): value for name, value in response_headers.items()}, parsed
+
+
+def read_jsonl(path):
+    path = Path(path)
+    if not path.exists():
+        return []
+    records = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            records.append(json.loads(line))
+    return records
+
+
+class Suite:
+    def __init__(self, client, mocks, mock_dir):
+        self.client = client
+        self.mocks = mocks
+        self.mock_dir = Path(mock_dir)
+        self.suffix = str(int(time.time()))
+        self.title = f"功能测试-{self.suffix}"
+        self.passed = 0
+        self.failed = 0
+
+    def check(self, name, condition, detail=""):
+        if condition:
+            self.passed += 1
+            print(f"PASS  {name}", flush=True)
+        else:
+            self.failed += 1
+            print(f"FAIL  {name}" + (f"  [{detail}]" if detail else ""), flush=True)
+
+    def create_channel(self, name, kind, config):
+        return self.client.request(
+            "POST",
+            "/api/v1/channels",
+            {"name": name, "type": kind, "config": config},
+        )
+
+    def send(self, channels, title=None, severity="warning"):
+        return self.client.request(
+            "POST",
+            "/api/v1/notifications",
+            {
+                "title": title or self.title,
+                "content": "这是一条端到端功能测试通知。",
+                "severity": severity,
+                "metadata": {"env": "test", "suffix": self.suffix},
+                "channels": channels,
+            },
+        )
+
+    def run(self):
+        mock_host = "host.docker.internal"
+
+        # 1. Health check, request ID and authentication.
+        status, headers, body = self.client.request("GET", "/healthz", key=None)
+        self.check(
+            "healthz 无需鉴权返回 200",
+            status == 200 and body == {"status": "ok"},
+            f"{status} {body}",
+        )
+        self.check("响应包含 X-Request-ID", "x-request-id" in headers, str(headers))
+
+        status, _, _ = self.client.request("GET", "/api/v1/channels", key=None)
+        self.check("无 API Key 返回 401", status == 401, str(status))
+        status, _, _ = self.client.request("GET", "/api/v1/channels", key="wrong-key")
+        self.check("错误 API Key 返回 401", status == 401, str(status))
+        status, _, body = self.client.request("GET", "/api/v1/channels", bearer=True)
+        self.check("Authorization Bearer 鉴权成功", status == 200, f"{status} {body}")
+
+        # 2. Channel validation and CRUD.
+        status, _, body = self.create_channel(f"log-{self.suffix}", "log", {"level": "info"})
+        self.check(
+            "创建日志渠道返回 201",
+            status == 201 and body.get("enabled") is True,
+            f"{status} {body}",
+        )
+        log_id = body.get("id") if isinstance(body, dict) else None
+
+        status, _, _ = self.create_channel(
+            f"log-{self.suffix}", "log", {"level": "info"}
+        )
+        self.check("重复渠道名返回 409", status == 409, str(status))
+
+        status, _, _ = self.create_channel(
+            f"bad-log-{self.suffix}", "log", {"level": "verbose"}
+        )
+        self.check("非法日志级别返回 400", status == 400, str(status))
+
+        status, _, _ = self.create_channel(
+            f"bad-webhook-{self.suffix}", "webhook", {"url": "ftp://example.com"}
+        )
+        self.check("非法 Webhook URL 返回 400", status == 400, str(status))
+
+        status, _, _ = self.create_channel(
+            f"bad-email-{self.suffix}",
+            "email",
+            {
+                "host": "127.0.0.1",
+                "port": 2525,
+                "from": "notify@example.com",
+                "to": [],
+            },
+        )
+        self.check("邮件缺少收件人返回 400", status == 400, str(status))
+
+        status, _, body = self.create_channel(
+            f"webhook-ok-{self.suffix}",
+            "webhook",
+            {
+                "url": f"http://{mock_host}:{self.mocks.http_port}/ok",
+                "headers": {"X-Test": "yes"},
+                "timeout_seconds": 5,
+            },
+        )
+        self.check("创建成功 Webhook 渠道返回 201", status == 201, f"{status} {body}")
+        webhook_ok_id = body.get("id") if isinstance(body, dict) else None
+
+        status, _, body = self.create_channel(
+            f"webhook-fail-{self.suffix}",
+            "webhook",
+            {
+                "url": f"http://{mock_host}:{self.mocks.http_port}/fail",
+                "timeout_seconds": 5,
+            },
+        )
+        self.check("创建失败 Webhook 渠道返回 201", status == 201, f"{status} {body}")
+        webhook_fail_id = body.get("id") if isinstance(body, dict) else None
+
+        status, _, body = self.create_channel(
+            f"email-{self.suffix}",
+            "email",
+            {
+                "host": mock_host,
+                "port": self.mocks.smtp_port,
+                "from": "Notify Hub <notify@example.com>",
+                "to": ["ops@example.com"],
+                "tls_mode": "none",
+            },
+        )
+        self.check("创建邮件渠道返回 201", status == 201, f"{status} {body}")
+        email_id = body.get("id") if isinstance(body, dict) else None
+
+        status, _, body = self.client.request(
+            "PATCH",
+            f"/api/v1/channels/{webhook_ok_id}",
+            {"name": f"webhook-renamed-{self.suffix}"},
+        )
+        self.check(
+            "PATCH 渠道名称成功",
+            status == 200 and body.get("name") == f"webhook-renamed-{self.suffix}",
+            f"{status} {body}",
+        )
+        status, _, _ = self.client.request(
+            "PATCH", f"/api/v1/channels/{webhook_ok_id}", {"type": "log"}
+        )
+        self.check("禁止修改渠道类型返回 400", status == 400, str(status))
+
+        status, _, body = self.client.request("GET", f"/api/v1/channels/{log_id}")
+        self.check(
+            "按 ID 查询渠道成功",
+            status == 200 and body.get("name") == f"log-{self.suffix}",
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request("GET", "/api/v1/channels")
+        self.check(
+            "渠道列表包含已创建渠道",
+            status == 200 and len(body.get("items", [])) >= 4,
+            f"{status} {body}",
+        )
+
+        # 3. Multi-channel delivery: log + webhook ok + webhook fail + email.
+        status, headers, body = self.send(
+            [log_id, webhook_ok_id, webhook_fail_id, email_id]
+        )
+        deliveries = body.get("deliveries", []) if isinstance(body, dict) else []
+        by_name = {item.get("channel_name"): item for item in deliveries}
+        self.check("多渠道发送返回 201", status == 201, f"{status} {body}")
+        self.check(
+            "通知整体状态为 partial",
+            isinstance(body, dict) and body.get("status") == "partial",
+            f"{body}",
+        )
+        self.check("生成 4 条投递记录", len(deliveries) == 4, f"{deliveries}")
+        self.check(
+            "日志渠道投递成功",
+            by_name.get(f"log-{self.suffix}", {}).get("status") == "success",
+            f"{by_name}",
+        )
+        self.check(
+            "成功 Webhook 投递成功",
+            by_name.get(f"webhook-renamed-{self.suffix}", {}).get("status") == "success",
+            f"{by_name}",
+        )
+        self.check(
+            "失败 Webhook 投递失败",
+            by_name.get(f"webhook-fail-{self.suffix}", {}).get("status") == "failed",
+            f"{by_name}",
+        )
+        self.check(
+            "失败 Webhook 记录 503 错误",
+            "503" in by_name.get(f"webhook-fail-{self.suffix}", {}).get("error", ""),
+            f"{by_name}",
+        )
+        self.check(
+            "邮件渠道投递成功",
+            by_name.get(f"email-{self.suffix}", {}).get("status") == "success",
+            f"{by_name}",
+        )
+        self.check(
+            "Location 指向通知详情",
+            headers.get("location", "").startswith("/api/v1/notifications/"),
+            str(headers),
+        )
+        notification_id = body.get("id") if isinstance(body, dict) else None
+
+        # 4. Verify the webhook actually received the expected requests.
+        webhook_records = [
+            record
+            for record in read_jsonl(self.mock_dir / "webhook.jsonl")
+            if record.get("path") in ("/ok", "/fail")
+        ]
+        self.check("Mock Webhook 收到 2 次请求", len(webhook_records) == 2, f"{webhook_records}")
+        self.check(
+            "Webhook 请求路径包含 /ok 和 /fail",
+            sorted(record.get("path") for record in webhook_records) == ["/fail", "/ok"],
+            f"{webhook_records}",
+        )
+        ok_records = [record for record in webhook_records if record.get("path") == "/ok"]
+        if ok_records:
+            record = ok_records[0]
+            payload = json.loads(record.get("body", "{}"))
+            self.check("Webhook 使用 POST", record.get("method") == "POST", f"{record}")
+            self.check(
+                "Webhook 自定义请求头生效",
+                record.get("headers", {}).get("X-Test") == "yes",
+                f"{record.get('headers')}",
+            )
+            self.check(
+                "Webhook User-Agent 为 notify-hub",
+                record.get("headers", {}).get("User-Agent") == "notify-hub",
+                f"{record.get('headers')}",
+            )
+            self.check(
+                "Webhook 载荷包含通知 ID",
+                payload.get("notification_id") == notification_id,
+                f"{payload}",
+            )
+            self.check("Webhook 载荷包含标题", payload.get("title") == self.title, f"{payload}")
+            self.check(
+                "Webhook 载荷 severity 为 warning",
+                payload.get("severity") == "warning",
+                f"{payload}",
+            )
+            self.check(
+                "Webhook 载荷 metadata 正确",
+                payload.get("metadata", {}).get("suffix") == self.suffix,
+                f"{payload}",
+            )
+
+        # 5. Verify the email actually reached the mock SMTP server.
+        email_records = read_jsonl(self.mock_dir / "email.jsonl")
+        self.check("Mock SMTP 收到 1 封邮件", len(email_records) == 1, f"count={len(email_records)}")
+        if email_records:
+            record = email_records[0]
+            message = email.message_from_string(record.get("data", ""))
+            subject = str(
+                email.header.make_header(
+                    email.header.decode_header(message.get("Subject", ""))
+                )
+            )
+            body_text = message.get_payload(decode=True).decode("utf-8", errors="replace")
+            self.check("邮件信封发件人正确", record.get("from") == "notify@example.com", f"{record}")
+            self.check("邮件信封收件人正确", record.get("to") == ["ops@example.com"], f"{record}")
+            self.check("邮件主题正确", subject == self.title, f"{subject}")
+            self.check("邮件收件人正确", "ops@example.com" in message.get("To", ""), message.get("To", ""))
+            self.check(
+                "邮件正文包含通知内容",
+                "这是一条端到端功能测试通知。" in body_text,
+                body_text[:200],
+            )
+            self.check("邮件正文包含通知 ID", notification_id in body_text, body_text[:300])
+
+        # 6. Single channel, unknown channel, disabled channel.
+        status, _, body = self.send([log_id], title=f"单渠道-{self.suffix}")
+        self.check(
+            "单渠道发送成功",
+            status == 201 and body.get("status") == "success",
+            f"{status} {body}",
+        )
+
+        status, _, body = self.send(["does-not-exist"])
+        self.check(
+            "不存在的渠道返回 400",
+            status == 400 and "not found" in json.dumps(body, ensure_ascii=False),
+            f"{status} {body}",
+        )
+
+        status, _, body = self.client.request(
+            "PATCH", f"/api/v1/channels/{webhook_ok_id}", {"enabled": False}
+        )
+        self.check(
+            "禁用渠道成功",
+            status == 200 and body.get("enabled") is False,
+            f"{status} {body}",
+        )
+        status, _, body = self.send([webhook_ok_id])
+        self.check(
+            "发送到禁用渠道返回 400",
+            status == 400 and "disabled" in json.dumps(body, ensure_ascii=False),
+            f"{status} {body}",
+        )
+
+        # 7. Broadcast to all enabled channels: log + failed webhook + email.
+        status, _, body = self.send([])
+        self.check(
+            "未指定渠道时广播成功",
+            status == 201 and len(body.get("deliveries", [])) == 3,
+            f"{status} {body}",
+        )
+        self.check("广播结果为 partial", body.get("status") == "partial", f"{body}")
+
+        # 8. Query, filters and pagination.
+        status, _, body = self.client.request(
+            "GET",
+            "/api/v1/notifications?status=partial&severity=warning&limit=1&offset=0",
+        )
+        self.check(
+            "通知列表筛选成功",
+            status == 200 and body.get("limit") == 1 and len(body.get("items", [])) == 1,
+            f"{status} {body}",
+        )
+        self.check("筛选结果 total >= 2", body.get("total", 0) >= 2, f"{body}")
+        self.check(
+            "列表项不包含 deliveries",
+            "deliveries" not in body.get("items", [{}])[0],
+            f"{body}",
+        )
+
+        status, _, body = self.client.request("GET", "/api/v1/notifications?status=unknown")
+        self.check("非法状态筛选返回 400", status == 400, f"{status} {body}")
+        status, _, body = self.client.request("GET", "/api/v1/notifications?limit=abc")
+        self.check("非法 limit 返回 400", status == 400, f"{status} {body}")
+        status, _, body = self.client.request("GET", "/api/v1/notifications?limit=1000")
+        self.check(
+            "limit 上限截断为 100",
+            status == 200 and body.get("limit") == 100,
+            f"{status} {body}",
+        )
+
+        status, _, body = self.client.request(
+            "GET", f"/api/v1/notifications/{notification_id}"
+        )
+        self.check(
+            "通知详情包含 4 条投递",
+            status == 200 and len(body.get("deliveries", [])) == 4,
+            f"{status} {body}",
+        )
+        status, _, _ = self.client.request(
+            "GET", "/api/v1/notifications/missing"
+        )
+        self.check("不存在的通知返回 404", status == 404, str(status))
+
+        # 9. Request size and malformed JSON.
+        large = {
+            "title": "too-large",
+            "content": "x" * (1024 * 1024 + 100),
+            "channels": [log_id],
+        }
+        status, _, _ = self.client.request("POST", "/api/v1/notifications", large)
+        self.check("超过 1MiB 请求体返回 413", status == 413, str(status))
+        status, _, _ = self.client.request(
+            "POST", "/api/v1/notifications", raw=b"{not-json"
+        )
+        self.check("非法 JSON 返回 400", status == 400, str(status))
+
+        # 10. Delete a channel and verify it is gone.
+        status, _, _ = self.client.request("DELETE", f"/api/v1/channels/{log_id}")
+        self.check("删除渠道返回 204", status == 204, str(status))
+        status, _, _ = self.client.request("GET", f"/api/v1/channels/{log_id}")
+        self.check("删除后查询返回 404", status == 404, str(status))
+        status, _, _ = self.client.request("DELETE", f"/api/v1/channels/{log_id}")
+        self.check("重复删除返回 404", status == 404, str(status))
+
+        print(f"\nE2E 结果: PASS={self.passed} FAIL={self.failed}")
+        return self.failed == 0
+
+
+def free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def compose_command():
+    return [
+        "docker",
+        "compose",
+        "-p",
+        PROJECT,
+        "-f",
+        str(ROOT / "compose.yaml"),
+        "-f",
+        str(ROOT / "compose.e2e.yaml"),
+    ]
+
+
+def run_command(command, env, check=True, capture=False):
+    kwargs = {
+        "cwd": ROOT,
+        "env": env,
+        "check": check,
+    }
+    if capture:
+        kwargs["stdout"] = subprocess.PIPE
+        kwargs["stderr"] = subprocess.STDOUT
+        kwargs["text"] = True
+    return subprocess.run(command, **kwargs)
+
+
+def image_exists():
+    result = subprocess.run(
+        ["docker", "image", "inspect", IMAGE],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return result.returncode == 0
+
+
+def build_image(env):
+    command = compose_command() + ["build"]
+    for name in PROXY_VARS:
+        value = env.get(name)
+        if value:
+            command += ["--build-arg", f"{name}={value}"]
+    print("==> 构建测试镜像", flush=True)
+    run_command(command, env)
+
+
+def compose_down(env):
+    run_command(
+        compose_command() + ["down", "-v", "--remove-orphans"],
+        env,
+        check=False,
+        capture=True,
+    )
+
+
+def wait_for_health(base_url, timeout=90):
+    deadline = time.time() + timeout
+    last_error = None
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(base_url + "/healthz", timeout=2) as resp:
+                if resp.status == 200:
+                    return
+        except Exception as exc:  # noqa: BLE001 - report the last connection error
+            last_error = exc
+        time.sleep(0.5)
+    raise RuntimeError(f"服务在 {timeout}s 内未就绪: {last_error}")
+
+
+def print_compose_logs(env):
+    run_command(
+        compose_command() + ["logs", "--no-color", "--tail=100", "notify-hub"],
+        env,
+        check=False,
+    )
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="notify-hub 端到端测试")
+    parser.add_argument(
+        "--build",
+        action="store_true",
+        help="先重新构建 notify-hub:0.1.0 镜像再测试",
+    )
+    parser.add_argument(
+        "--keep",
+        action="store_true",
+        help="测试结束后保留容器、卷和 Mock 日志，便于排查问题",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=90,
+        help="等待服务健康检查的超时时间，默认 90 秒",
+    )
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+
+    result = subprocess.run(
+        ["docker", "compose", "version"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if result.returncode != 0:
+        print("错误: 需要 Docker Compose v2", file=sys.stderr)
+        return 1
+
+    mock_dir = Path(tempfile.mkdtemp(prefix="notify-hub-e2e-"))
+    api_key = secrets.token_hex(24)
+    api_port = free_port()
+    base_url = f"http://127.0.0.1:{api_port}"
+    env = os.environ.copy()
+    env.update(
+        {
+            "NOTIFY_API_KEY": api_key,
+            "NOTIFY_PORT": str(api_port),
+            "NOTIFY_LOG_FORMAT": "json",
+            "NOTIFY_LOG_LEVEL": "info",
+        }
+    )
+
+    mocks = Mocks(mock_dir)
+    mocks.start()
+    print(f"==> Mock 日志目录: {mock_dir}", flush=True)
+    print(f"==> API: {base_url}", flush=True)
+
+    success = False
+    try:
+        compose_down(env)
+        if args.build or not image_exists():
+            build_image(env)
+
+        print("==> 启动隔离的 Docker Compose 环境", flush=True)
+        run_command(compose_command() + ["up", "-d", "--remove-orphans"], env)
+        wait_for_health(base_url, timeout=args.timeout)
+
+        print("==> 运行端到端测试", flush=True)
+        client = APIClient(base_url, api_key)
+        suite = Suite(client, mocks, mock_dir)
+        success = suite.run()
+    except subprocess.CalledProcessError as exc:
+        print(f"\n错误: 命令执行失败 (exit={exc.returncode})", file=sys.stderr)
+        print_compose_logs(env)
+    except Exception as exc:  # noqa: BLE001 - top-level test runner
+        print(f"\n错误: {exc}", file=sys.stderr)
+        print_compose_logs(env)
+    finally:
+        mocks.stop()
+        if not args.keep:
+            compose_down(env)
+            shutil.rmtree(mock_dir, ignore_errors=True)
+        else:
+            print("\n==> 已保留测试环境（--keep）")
+            print(f"    容器: docker ps --filter name=notify-hub-e2e")
+            print(f"    日志: {mock_dir}")
+            print(
+                "    清理: docker compose -p notify-hub-e2e "
+                f"-f {ROOT / 'compose.yaml'} -f {ROOT / 'compose.e2e.yaml'} down -v"
+            )
+
+    return 0 if success else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

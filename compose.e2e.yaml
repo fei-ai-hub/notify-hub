@@ -1,0 +1,8 @@
+services:
+  notify-hub:
+    # Isolate the e2e container from the production compose project.
+    container_name: notify-hub-e2e
+    restart: "no"
+    extra_hosts:
+      # Let the container reach the mock webhook / SMTP servers on the host.
+      - "host.docker.internal:host-gateway"

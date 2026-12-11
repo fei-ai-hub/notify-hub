@@ -43,9 +43,11 @@ notify-hub/
 │   ├── model/             # 领域模型
 │   ├── service/           # 业务逻辑
 │   └── store/             # SQLite 存储与迁移
+├── scripts/e2e_test.py    # 端到端测试
 ├── web/                   # 前端预留
 ├── docs/api.md            # API 文档
 ├── compose.yaml
+├── compose.e2e.yaml       # 端到端测试 Compose 覆盖配置
 └── Dockerfile
 ```
 
@@ -174,11 +176,36 @@ make run
 常用命令：
 
 ```bash
-make test          # 运行测试
+make test          # 运行单元测试和 API 测试
 make check         # gofmt + go vet + go test
+make test-e2e      # 使用现有镜像运行端到端测试
+make test-e2e-build # 重新构建镜像后运行端到端测试
 make build         # 输出 bin/notify-hub
 make docker-build  # 构建镜像
 ```
+
+### 端到端测试
+
+`make test-e2e` 需要 Docker Compose v2 和 Python 3.8+。脚本会：
+
+- 使用独立项目名 `notify-hub-e2e` 和随机宿主机端口，不影响正在运行的 `notify-hub`
+- 启动隔离的容器、Mock Webhook 和 Mock SMTP 服务
+- 验证鉴权、渠道 CRUD、多渠道投递、Webhook/邮件实际投递、查询筛选、分页和请求限制
+- 结束后自动删除测试容器和数据卷
+
+```bash
+make test-e2e                      # 复用当前 notify-hub:0.1.0 镜像
+make test-e2e-build                # 先构建最新代码，再执行测试
+python3 scripts/e2e_test.py        # 没有 make 时直接运行
+```
+
+镜像不存在时脚本会自动构建。`--build` 会把当前 shell 的 `http_proxy`、`https_proxy`、`no_proxy` 作为 build args 传给 BuildKit，需要代理时先在当前 shell 设置好。排查问题时可以保留测试环境：
+
+```bash
+python3 scripts/e2e_test.py --keep
+```
+
+该命令会保留容器、数据卷和 Mock 请求日志，并打印清理命令。当前邮件测试使用本地 Mock SMTP 的 `tls_mode=none` 模式；真实 SMTP 的 STARTTLS、implicit TLS 和认证仍需单独验证。
 
 ## 部署与版本
 

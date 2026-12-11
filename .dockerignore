@@ -3,6 +3,8 @@
 bin
 data
 .env
+scripts
+compose.e2e.yaml
 *.db
 *.db-shm
 *.db-wal
