@@ -1,0 +1,560 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"notify-hub/internal/model"
+)
+
+//go:embed migrations/*.sql
+var migrationFS embed.FS
+
+const timestampLayout = time.RFC3339Nano
+
+// SQLiteStore implements Store on top of SQLite.
+type SQLiteStore struct {
+	db *sql.DB
+}
+
+// Open opens (and migrates) a SQLite database at path.
+func Open(ctx context.Context, path string) (*SQLiteStore, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("database path is required")
+	}
+
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve database path: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o750); err != nil {
+		return nil, fmt.Errorf("create database directory: %w", err)
+	}
+
+	dsn, err := buildDSN(absPath)
+	if err != nil {
+		return nil, err
+	}
+
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open database: %w", err)
+	}
+	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(4)
+	db.SetConnMaxLifetime(time.Hour)
+
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("ping database: %w", err)
+	}
+
+	s := &SQLiteStore{db: db}
+	if err := s.migrate(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate database: %w", err)
+	}
+	return s, nil
+}
+
+func buildDSN(absPath string) (string, error) {
+	u := url.URL{Scheme: "file", Path: absPath}
+	q := u.Query()
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "journal_mode(WAL)")
+	q.Add("_pragma", "foreign_keys(1)")
+	q.Add("_pragma", "synchronous(NORMAL)")
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func (s *SQLiteStore) migrate(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version    TEXT PRIMARY KEY,
+			applied_at TEXT NOT NULL
+		)`); err != nil {
+		return fmt.Errorf("create schema_migrations: %w", err)
+	}
+
+	entries, err := fs.ReadDir(migrationFS, "migrations")
+	if err != nil {
+		return fmt.Errorf("read migrations: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+			continue
+		}
+		version := entry.Name()
+
+		var applied int
+		if err := s.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, version).Scan(&applied); err != nil {
+			return fmt.Errorf("check migration %s: %w", version, err)
+		}
+		if applied > 0 {
+			continue
+		}
+
+		script, err := migrationFS.ReadFile("migrations/" + version)
+		if err != nil {
+			return fmt.Errorf("read migration %s: %w", version, err)
+		}
+
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin migration %s: %w", version, err)
+		}
+		if _, err := tx.ExecContext(ctx, string(script)); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("apply migration %s: %w", version, err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
+			version, formatTimestamp(time.Now())); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("record migration %s: %w", version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration %s: %w", version, err)
+		}
+	}
+	return nil
+}
+
+// Close closes the underlying database.
+func (s *SQLiteStore) Close() error {
+	return s.db.Close()
+}
+
+// CreateChannel inserts a channel.
+func (s *SQLiteStore) CreateChannel(ctx context.Context, channel *model.Channel) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO channels (id, name, type, enabled, config, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		channel.ID,
+		channel.Name,
+		string(channel.Type),
+		boolToInt(channel.Enabled),
+		jsonOrEmpty(channel.Config),
+		formatTimestamp(channel.CreatedAt),
+		formatTimestamp(channel.UpdatedAt),
+	)
+	return mapConstraintError(err)
+}
+
+// GetChannel fetches a channel by ID.
+func (s *SQLiteStore) GetChannel(ctx context.Context, id string) (*model.Channel, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, name, type, enabled, config, created_at, updated_at
+		FROM channels WHERE id = ?`, id)
+	channel, err := scanChannel(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get channel: %w", err)
+	}
+	return channel, nil
+}
+
+// GetChannelByName fetches a channel by its unique name.
+func (s *SQLiteStore) GetChannelByName(ctx context.Context, name string) (*model.Channel, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, name, type, enabled, config, created_at, updated_at
+		FROM channels WHERE name = ?`, name)
+	channel, err := scanChannel(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get channel by name: %w", err)
+	}
+	return channel, nil
+}
+
+// ListChannels returns all channels ordered by name.
+func (s *SQLiteStore) ListChannels(ctx context.Context) ([]model.Channel, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, type, enabled, config, created_at, updated_at
+		FROM channels ORDER BY name`)
+	if err != nil {
+		return nil, fmt.Errorf("list channels: %w", err)
+	}
+	defer rows.Close()
+
+	var channels []model.Channel
+	for rows.Next() {
+		channel, err := scanChannel(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan channel: %w", err)
+		}
+		channels = append(channels, *channel)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list channels: %w", err)
+	}
+	return channels, nil
+}
+
+// UpdateChannel replaces a channel's mutable fields.
+func (s *SQLiteStore) UpdateChannel(ctx context.Context, channel *model.Channel) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE channels
+		SET name = ?, type = ?, enabled = ?, config = ?, updated_at = ?
+		WHERE id = ?`,
+		channel.Name,
+		string(channel.Type),
+		boolToInt(channel.Enabled),
+		jsonOrEmpty(channel.Config),
+		formatTimestamp(channel.UpdatedAt),
+		channel.ID,
+	)
+	if err != nil {
+		return mapConstraintError(err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update channel: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// DeleteChannel removes a channel by ID.
+func (s *SQLiteStore) DeleteChannel(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM channels WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("delete channel: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("delete channel: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// CreateNotification inserts a notification and its pending deliveries atomically.
+func (s *SQLiteStore) CreateNotification(ctx context.Context, notification *model.Notification, deliveries []model.Delivery) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin notification transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO notifications (id, title, content, severity, metadata, status, created_at, finished_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
+		notification.ID,
+		notification.Title,
+		notification.Content,
+		string(notification.Severity),
+		jsonOrEmpty(notification.Metadata),
+		string(notification.Status),
+		formatTimestamp(notification.CreatedAt),
+	); err != nil {
+		return fmt.Errorf("insert notification: %w", err)
+	}
+
+	for _, delivery := range deliveries {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO deliveries
+				(id, notification_id, channel_id, channel_name, channel_type, status, error, created_at, finished_at)
+			VALUES (?, ?, ?, ?, ?, ?, '', ?, NULL)`,
+			delivery.ID,
+			delivery.NotificationID,
+			delivery.ChannelID,
+			delivery.ChannelName,
+			string(delivery.ChannelType),
+			string(delivery.Status),
+			formatTimestamp(delivery.CreatedAt),
+		); err != nil {
+			return fmt.Errorf("insert delivery: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit notification: %w", err)
+	}
+	return nil
+}
+
+// GetNotification fetches a notification with its deliveries.
+func (s *SQLiteStore) GetNotification(ctx context.Context, id string) (*model.Notification, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, title, content, severity, metadata, status, created_at, finished_at
+		FROM notifications WHERE id = ?`, id)
+
+	notification, err := scanNotification(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get notification: %w", err)
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, notification_id, channel_id, channel_name, channel_type, status, error, created_at, finished_at
+		FROM deliveries WHERE notification_id = ? ORDER BY created_at, id`, id)
+	if err != nil {
+		return nil, fmt.Errorf("list deliveries: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		delivery, err := scanDelivery(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan delivery: %w", err)
+		}
+		notification.Deliveries = append(notification.Deliveries, *delivery)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list deliveries: %w", err)
+	}
+	return notification, nil
+}
+
+// ListNotifications returns notifications matching filter plus the total count.
+func (s *SQLiteStore) ListNotifications(ctx context.Context, filter model.NotificationFilter) ([]model.Notification, int, error) {
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	where := []string{"1 = 1"}
+	var args []any
+	if filter.Status != "" {
+		where = append(where, "status = ?")
+		args = append(args, string(filter.Status))
+	}
+	if filter.Severity != "" {
+		where = append(where, "severity = ?")
+		args = append(args, string(filter.Severity))
+	}
+	clause := strings.Join(where, " AND ")
+
+	var total int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM notifications WHERE `+clause, args...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count notifications: %w", err)
+	}
+
+	query := `
+		SELECT id, title, content, severity, metadata, status, created_at, finished_at
+		FROM notifications WHERE ` + clause + `
+		ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+	queryArgs := append(append([]any{}, args...), limit, offset)
+
+	rows, err := s.db.QueryContext(ctx, query, queryArgs...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list notifications: %w", err)
+	}
+	defer rows.Close()
+
+	notifications := make([]model.Notification, 0, limit)
+	for rows.Next() {
+		notification, err := scanNotification(rows)
+		if err != nil {
+			return nil, 0, fmt.Errorf("scan notification: %w", err)
+		}
+		notifications = append(notifications, *notification)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("list notifications: %w", err)
+	}
+	return notifications, total, nil
+}
+
+// UpdateDeliveryResult records the outcome of one delivery attempt.
+func (s *SQLiteStore) UpdateDeliveryResult(ctx context.Context, deliveryID string, status model.DeliveryStatus, errMessage string, finishedAt time.Time) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE deliveries SET status = ?, error = ?, finished_at = ? WHERE id = ?`,
+		string(status), errMessage, formatTimestamp(finishedAt), deliveryID)
+	if err != nil {
+		return fmt.Errorf("update delivery: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update delivery: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateNotificationResult records the overall outcome of a notification.
+func (s *SQLiteStore) UpdateNotificationResult(ctx context.Context, id string, status model.NotificationStatus, finishedAt time.Time) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE notifications SET status = ?, finished_at = ? WHERE id = ?`,
+		string(status), formatTimestamp(finishedAt), id)
+	if err != nil {
+		return fmt.Errorf("update notification: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update notification: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func scanChannel(scanner interface{ Scan(dest ...any) error }) (*model.Channel, error) {
+	var (
+		channel   model.Channel
+		channelTy string
+		enabled   int
+		config    string
+		createdAt string
+		updatedAt string
+	)
+	if err := scanner.Scan(
+		&channel.ID,
+		&channel.Name,
+		&channelTy,
+		&enabled,
+		&config,
+		&createdAt,
+		&updatedAt,
+	); err != nil {
+		return nil, err
+	}
+	channel.Type = model.ChannelType(channelTy)
+	channel.Enabled = enabled != 0
+	channel.Config = json.RawMessage(config)
+	channel.CreatedAt = parseTimestamp(createdAt)
+	channel.UpdatedAt = parseTimestamp(updatedAt)
+	return &channel, nil
+}
+
+func scanNotification(scanner interface{ Scan(dest ...any) error }) (*model.Notification, error) {
+	var (
+		notification model.Notification
+		severity     string
+		metadata     string
+		status       string
+		createdAt    string
+		finishedAt   sql.NullString
+	)
+	if err := scanner.Scan(
+		&notification.ID,
+		&notification.Title,
+		&notification.Content,
+		&severity,
+		&metadata,
+		&status,
+		&createdAt,
+		&finishedAt,
+	); err != nil {
+		return nil, err
+	}
+	notification.Severity = model.Severity(severity)
+	notification.Metadata = json.RawMessage(metadata)
+	notification.Status = model.NotificationStatus(status)
+	notification.CreatedAt = parseTimestamp(createdAt)
+	notification.FinishedAt = parseOptionalTimestamp(finishedAt)
+	return &notification, nil
+}
+
+func scanDelivery(scanner interface{ Scan(dest ...any) error }) (*model.Delivery, error) {
+	var (
+		delivery     model.Delivery
+		channelType  string
+		status       string
+		createdAt    string
+		finishedAt   sql.NullString
+		errorMessage string
+	)
+	if err := scanner.Scan(
+		&delivery.ID,
+		&delivery.NotificationID,
+		&delivery.ChannelID,
+		&delivery.ChannelName,
+		&channelType,
+		&status,
+		&errorMessage,
+		&createdAt,
+		&finishedAt,
+	); err != nil {
+		return nil, err
+	}
+	delivery.ChannelType = model.ChannelType(channelType)
+	delivery.Status = model.DeliveryStatus(status)
+	delivery.Error = errorMessage
+	delivery.CreatedAt = parseTimestamp(createdAt)
+	delivery.FinishedAt = parseOptionalTimestamp(finishedAt)
+	return &delivery, nil
+}
+
+func formatTimestamp(t time.Time) string {
+	return t.UTC().Format(timestampLayout)
+}
+
+func parseTimestamp(value string) time.Time {
+	t, err := time.Parse(timestampLayout, value)
+	if err != nil {
+		return time.Time{}
+	}
+	return t.UTC()
+}
+
+func parseOptionalTimestamp(value sql.NullString) *time.Time {
+	if !value.Valid || value.String == "" {
+		return nil
+	}
+	t := parseTimestamp(value.String)
+	if t.IsZero() {
+		return nil
+	}
+	return &t
+}
+
+func jsonOrEmpty(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return "{}"
+	}
+	return string(raw)
+}
+
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+func mapConstraintError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		return fmt.Errorf("%w: %v", ErrConflict, err)
+	}
+	return err
+}

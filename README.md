@@ -1,0 +1,226 @@
+# notify-hub
+
+统一通知网关。业务系统只需调用一个 HTTP API，即可把通知发送到 Webhook、邮件或本地日志渠道，并保留完整的发送记录。
+
+当前版本：`0.1.0`，仅提供 API，前端管理界面在 [`web/`](web/) 中预留。
+
+## 特性
+
+- 统一发送接口：一次请求可同时投递多个渠道
+- 渠道管理：Webhook、SMTP 邮件、本地日志三种内置渠道
+- 发送审计：通知与每个渠道的投递结果落库，可查询、筛选、分页
+- SQLite 持久化：纯 Go 驱动，无需额外数据库；WAL 模式
+- API Key 鉴权：支持 `X-API-Key` 或 `Authorization: Bearer`
+- 结构化日志、请求 ID、优雅停机
+- 单容器部署，Docker Compose 固定版本
+
+## 架构
+
+```text
+HTTP API (Gin)
+    │
+    ▼
+Notification Service ──────► Channel Registry
+    │                         ├── webhook
+    │                         ├── email (SMTP)
+    │                         └── log
+    ▼
+SQLite
+  ├── channels
+  ├── notifications
+  └── deliveries
+```
+
+一次发送会先写入 `processing` 状态的通知和 `pending` 状态的投递记录，再并发调用各渠道；全部完成后汇总为 `success` / `partial` / `failed`。
+
+```text
+notify-hub/
+├── cmd/notify-hub/        # 程序入口
+├── internal/
+│   ├── channel/           # 渠道实现与配置校验
+│   ├── config/            # 环境变量配置
+│   ├── httpapi/           # 路由、中间件、处理器
+│   ├── model/             # 领域模型
+│   ├── service/           # 业务逻辑
+│   └── store/             # SQLite 存储与迁移
+├── web/                   # 前端预留
+├── docs/api.md            # API 文档
+├── compose.yaml
+└── Dockerfile
+```
+
+## 快速开始（Docker Compose）
+
+```bash
+cp .env.example .env
+# 编辑 .env，把 NOTIFY_API_KEY 替换为足够长的随机字符串
+docker compose up -d --build
+docker compose ps
+curl http://127.0.0.1:8080/healthz
+```
+
+创建日志渠道：
+
+```bash
+export API_KEY='替换为 .env 中的 NOTIFY_API_KEY'
+
+curl -s -X POST http://127.0.0.1:8080/api/v1/channels \
+  -H "X-API-Key: $API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"local-log","type":"log","config":{"level":"info"}}'
+```
+
+发送一条通知：
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/api/v1/notifications \
+  -H "X-API-Key: $API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "title": "部署完成",
+    "content": "notify-hub v0.1.0 已上线",
+    "severity": "info",
+    "metadata": {"env": "prod"},
+    "channels": ["local-log"]
+  }'
+```
+
+查询发送记录：
+
+```bash
+curl -s "http://127.0.0.1:8080/api/v1/notifications?limit=10" \
+  -H "X-API-Key: $API_KEY"
+```
+
+完整接口说明见 [`docs/api.md`](docs/api.md)。
+
+## 渠道配置
+
+### Webhook
+
+```json
+{
+  "name": "ops-webhook",
+  "type": "webhook",
+  "config": {
+    "url": "https://example.com/hooks/notify",
+    "method": "POST",
+    "headers": {"Authorization": "Bearer token"},
+    "timeout_seconds": 10
+  }
+}
+```
+
+- `method` 支持 `POST`、`PUT`、`PATCH`，默认 `POST`
+- 请求体为 JSON：`notification_id`、`title`、`content`、`severity`、`metadata`、`sent_at`
+- HTTP 2xx 视为成功；其他状态码记录响应片段作为错误
+
+Webhook 可以访问内网地址，请按实际安全边界控制 API Key 的持有者。
+
+### 邮件（SMTP）
+
+```json
+{
+  "name": "ops-mail",
+  "type": "email",
+  "config": {
+    "host": "smtp.example.com",
+    "port": 587,
+    "username": "notify@example.com",
+    "password": "smtp-password",
+    "from": "notify@example.com",
+    "to": ["ops@example.com"],
+    "tls_mode": "starttls"
+  }
+}
+```
+
+- `tls_mode`：`starttls`（默认）、`implicit`（通常配 465 端口）、`none`
+- `username` 为空时不进行 SMTP 认证
+- 邮件正文为纯文本，附带严重级别、通知 ID 和 metadata
+
+### 日志
+
+```json
+{"name": "local-log", "type": "log", "config": {"level": "info"}}
+```
+
+`level` 支持 `debug`、`info`、`warn`、`error`。日志渠道始终成功，适合联调和审计。
+
+## 环境变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `NOTIFY_HTTP_ADDR` | `:8080` | HTTP 监听地址 |
+| `NOTIFY_DB_PATH` | `./data/notify-hub.db` | SQLite 文件路径 |
+| `NOTIFY_API_KEY` | 空 | API 密钥；为空时关闭鉴权（不建议） |
+| `NOTIFY_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
+| `NOTIFY_LOG_FORMAT` | `text` | `text` / `json` |
+| `NOTIFY_SHUTDOWN_TIMEOUT` | `10s` | 优雅停机超时 |
+| `NOTIFY_DISPATCH_TIMEOUT` | `15s` | 单次通知全部渠道投递的总超时 |
+
+Compose 会读取 `.env`。容器内数据库固定为 `/data/notify-hub.db`，使用命名卷 `notify-hub-data` 持久化。
+
+## 本地开发
+
+要求 Go 1.27.5 或更高版本：
+
+```bash
+export NOTIFY_API_KEY=dev-key
+export NOTIFY_DB_PATH=./data/notify-hub.db
+make run
+```
+
+常用命令：
+
+```bash
+make test          # 运行测试
+make check         # gofmt + go vet + go test
+make build         # 输出 bin/notify-hub
+make docker-build  # 构建镜像
+```
+
+## 部署与版本
+
+当前固定版本：
+
+| 组件 | 版本 |
+| --- | --- |
+| Go | 1.27.5 |
+| Gin | v1.12.0 |
+| SQLite 驱动（modernc.org/sqlite） | v1.64.0 |
+| google/uuid | v1.6.0 |
+| 构建镜像 | golang:1.27.5-alpine3.25 |
+| 运行镜像 | alpine:3.25.0 |
+| 应用镜像 | notify-hub:0.1.0 |
+
+升级时必须显式修改 `go.mod`、`Dockerfile` 和 `compose.yaml` 中的版本号，不允许使用 `latest`。
+
+### 数据备份
+
+```bash
+docker compose stop notify-hub
+docker compose cp notify-hub:/data/notify-hub.db ./notify-hub-backup.db
+docker compose start notify-hub
+```
+
+SQLite 使用 WAL 模式，运行中直接复制文件可能丢失未检查点的数据，建议先停止容器。
+
+## 当前限制与路线图
+
+- 发送为同步执行：请求会等待所有渠道返回，受 `NOTIFY_DISPATCH_TIMEOUT` 限制
+- 进程在投递过程中崩溃时，记录可能停留在 `processing` / `pending`
+- 暂无自动重试、模板、订阅和路由规则
+- 渠道配置（含邮件密码）以明文存储在 SQLite 中，请保护数据库和 API Key
+
+后续计划：
+
+1. `web/` 前端管理界面
+2. 异步队列、失败重试和死信记录
+3. 通知模板与变量渲染
+4. 订阅偏好、路由规则和限流
+5. Prometheus 指标与多租户
+
+## 文档
+
+- [API 文档](docs/api.md)

@@ -1,0 +1,81 @@
+package channel
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"notify-hub/internal/model"
+)
+
+// Message is the normalized payload handed to a channel sender.
+type Message struct {
+	NotificationID string
+	Title          string
+	Content        string
+	Severity       model.Severity
+	Metadata       json.RawMessage
+	SentAt         time.Time
+}
+
+// Sender delivers a message using a channel-specific configuration.
+type Sender interface {
+	Send(ctx context.Context, config json.RawMessage, msg Message) error
+}
+
+// Registry dispatches messages to the sender registered for a channel type.
+type Registry struct {
+	senders map[model.ChannelType]Sender
+}
+
+// NewRegistry builds a registry with all built-in senders.
+func NewRegistry(logger *slog.Logger) *Registry {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Registry{
+		senders: map[model.ChannelType]Sender{
+			model.ChannelTypeWebhook: &WebhookSender{},
+			model.ChannelTypeEmail:   &EmailSender{},
+			model.ChannelTypeLog:     &LogSender{Logger: logger},
+		},
+	}
+}
+
+// Send delivers msg through the sender matching channel.Type.
+func (r *Registry) Send(ctx context.Context, channel *model.Channel, msg Message) error {
+	sender, ok := r.senders[channel.Type]
+	if !ok {
+		return fmt.Errorf("unsupported channel type %q", channel.Type)
+	}
+	return sender.Send(ctx, channel.Config, msg)
+}
+
+// ValidateConfig parses and validates channel configuration for the given type.
+func ValidateConfig(channelType model.ChannelType, raw json.RawMessage) error {
+	if len(raw) == 0 {
+		return fmt.Errorf("config is required")
+	}
+	switch channelType {
+	case model.ChannelTypeWebhook:
+		_, err := parseWebhookConfig(raw)
+		return err
+	case model.ChannelTypeEmail:
+		_, err := parseEmailConfig(raw)
+		return err
+	case model.ChannelTypeLog:
+		_, err := parseLogConfig(raw)
+		return err
+	default:
+		return fmt.Errorf("unsupported channel type %q", channelType)
+	}
+}
+
+func metadataOrEmpty(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return json.RawMessage(`{}`)
+	}
+	return raw
+}

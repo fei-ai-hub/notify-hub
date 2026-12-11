@@ -1,0 +1,132 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"unicode/utf8"
+
+	"notify-hub/internal/channel"
+	"notify-hub/internal/model"
+)
+
+const (
+	maxChannelNameRunes = 100
+	maxChannelConfig    = 256 * 1024
+)
+
+// ChannelInput describes a new channel.
+type ChannelInput struct {
+	Name    string
+	Type    model.ChannelType
+	Enabled *bool
+	Config  json.RawMessage
+}
+
+// ChannelPatch describes a partial channel update.
+type ChannelPatch struct {
+	Name    *string
+	Type    *model.ChannelType
+	Enabled *bool
+	Config  json.RawMessage
+}
+
+// ListChannels returns all channels.
+func (s *Service) ListChannels(ctx context.Context) ([]model.Channel, error) {
+	return s.store.ListChannels(ctx)
+}
+
+// GetChannel returns one channel.
+func (s *Service) GetChannel(ctx context.Context, id string) (*model.Channel, error) {
+	return s.store.GetChannel(ctx, id)
+}
+
+// CreateChannel validates and persists a new channel.
+func (s *Service) CreateChannel(ctx context.Context, in ChannelInput) (*model.Channel, error) {
+	name, err := validateChannelName(in.Name)
+	if err != nil {
+		return nil, err
+	}
+	if !in.Type.Valid() {
+		return nil, fmt.Errorf("%w: type must be webhook, email or log", ErrInvalidInput)
+	}
+	if len(in.Config) > maxChannelConfig {
+		return nil, fmt.Errorf("%w: channel config must be at most 256KB", ErrInvalidInput)
+	}
+	if err := channel.ValidateConfig(in.Type, in.Config); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+
+	enabled := true
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	}
+	now := s.now().UTC()
+	created := &model.Channel{
+		ID:        newID(),
+		Name:      name,
+		Type:      in.Type,
+		Enabled:   enabled,
+		Config:    in.Config,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := s.store.CreateChannel(ctx, created); err != nil {
+		return nil, err
+	}
+	return created, nil
+}
+
+// UpdateChannel applies a partial update to an existing channel.
+func (s *Service) UpdateChannel(ctx context.Context, id string, patch ChannelPatch) (*model.Channel, error) {
+	existing, err := s.store.GetChannel(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+
+	if patch.Name != nil {
+		name, err := validateChannelName(*patch.Name)
+		if err != nil {
+			return nil, err
+		}
+		existing.Name = name
+	}
+	if patch.Type != nil && *patch.Type != existing.Type {
+		return nil, fmt.Errorf("%w: channel type cannot be changed", ErrInvalidInput)
+	}
+	if patch.Enabled != nil {
+		existing.Enabled = *patch.Enabled
+	}
+	if len(patch.Config) > 0 {
+		if len(patch.Config) > maxChannelConfig {
+			return nil, fmt.Errorf("%w: channel config must be at most 256KB", ErrInvalidInput)
+		}
+		if err := channel.ValidateConfig(existing.Type, patch.Config); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		}
+		existing.Config = patch.Config
+	}
+
+	existing.UpdatedAt = s.now().UTC()
+	if err := s.store.UpdateChannel(ctx, existing); err != nil {
+		return nil, err
+	}
+	return existing, nil
+}
+
+// DeleteChannel removes a channel. Historical deliveries keep their snapshot.
+func (s *Service) DeleteChannel(ctx context.Context, id string) error {
+	return s.store.DeleteChannel(ctx, id)
+}
+
+func validateChannelName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return "", fmt.Errorf("%w: channel name is required", ErrInvalidInput)
+	}
+	if utf8.RuneCountInString(name) > maxChannelNameRunes {
+		return "", fmt.Errorf("%w: channel name must be at most %d characters", ErrInvalidInput, maxChannelNameRunes)
+	}
+	return name, nil
+}

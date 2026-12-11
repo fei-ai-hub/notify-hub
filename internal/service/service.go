@@ -1,0 +1,319 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+
+	"notify-hub/internal/channel"
+	"notify-hub/internal/model"
+	"notify-hub/internal/store"
+)
+
+var (
+	// ErrInvalidInput marks request validation failures.
+	ErrInvalidInput = errors.New("invalid input")
+	// ErrChannelNotFound marks an unknown channel target.
+	ErrChannelNotFound = errors.New("channel not found")
+	// ErrChannelUnavailable marks a channel that is disabled.
+	ErrChannelUnavailable = errors.New("channel unavailable")
+	// ErrNoEnabledChannels marks a broadcast with no enabled channels.
+	ErrNoEnabledChannels = errors.New("no enabled channels")
+)
+
+const (
+	maxTitleRunes   = 200
+	maxContentRunes = 100_000
+	maxTargets      = 100
+	maxDeliveryErr  = 1000
+)
+
+// Service implements notification and channel use cases.
+type Service struct {
+	store           store.Store
+	channels        *channel.Registry
+	logger          *slog.Logger
+	dispatchTimeout time.Duration
+	now             func() time.Time
+}
+
+// New creates a Service.
+func New(st store.Store, channels *channel.Registry, logger *slog.Logger, dispatchTimeout time.Duration) *Service {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if dispatchTimeout <= 0 {
+		dispatchTimeout = 15 * time.Second
+	}
+	return &Service{
+		store:           st,
+		channels:        channels,
+		logger:          logger,
+		dispatchTimeout: dispatchTimeout,
+		now:             time.Now,
+	}
+}
+
+// SendInput is a validated notification submission.
+type SendInput struct {
+	Title    string
+	Content  string
+	Severity model.Severity
+	Metadata json.RawMessage
+	Channels []string
+}
+
+// Send persists a notification, delivers it to the selected channels and returns the final record.
+func (s *Service) Send(ctx context.Context, in SendInput) (*model.Notification, error) {
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		return nil, fmt.Errorf("%w: title is required", ErrInvalidInput)
+	}
+	if utf8.RuneCountInString(title) > maxTitleRunes {
+		return nil, fmt.Errorf("%w: title must be at most %d characters", ErrInvalidInput, maxTitleRunes)
+	}
+	if strings.TrimSpace(in.Content) == "" {
+		return nil, fmt.Errorf("%w: content is required", ErrInvalidInput)
+	}
+	if utf8.RuneCountInString(in.Content) > maxContentRunes {
+		return nil, fmt.Errorf("%w: content must be at most %d characters", ErrInvalidInput, maxContentRunes)
+	}
+	if len(in.Channels) > maxTargets {
+		return nil, fmt.Errorf("%w: at most %d channels can be targeted", ErrInvalidInput, maxTargets)
+	}
+
+	severity := in.Severity
+	if severity == "" {
+		severity = model.SeverityInfo
+	}
+	if !severity.Valid() {
+		return nil, fmt.Errorf("%w: severity must be info, warning or critical", ErrInvalidInput)
+	}
+
+	metadata, err := normalizeMetadata(in.Metadata)
+	if err != nil {
+		return nil, err
+	}
+
+	channels, err := s.resolveChannels(ctx, in.Channels)
+	if err != nil {
+		return nil, err
+	}
+
+	now := s.now().UTC()
+	notification := &model.Notification{
+		ID:        newID(),
+		Title:     title,
+		Content:   in.Content,
+		Severity:  severity,
+		Metadata:  metadata,
+		Status:    model.StatusProcessing,
+		CreatedAt: now,
+	}
+	deliveries := make([]model.Delivery, len(channels))
+	for i, target := range channels {
+		deliveries[i] = model.Delivery{
+			ID:             newID(),
+			NotificationID: notification.ID,
+			ChannelID:      target.ID,
+			ChannelName:    target.Name,
+			ChannelType:    target.Type,
+			Status:         model.DeliveryStatusPending,
+			CreatedAt:      now,
+		}
+	}
+
+	if err := s.store.CreateNotification(ctx, notification, deliveries); err != nil {
+		return nil, fmt.Errorf("persist notification: %w", err)
+	}
+
+	s.dispatch(ctx, notification, channels, deliveries)
+
+	persistCtx := context.WithoutCancel(ctx)
+	updated, err := s.store.GetNotification(persistCtx, notification.ID)
+	if err != nil {
+		s.logger.Error("reload notification failed",
+			"notification_id", notification.ID, "error", err)
+		notification.Deliveries = deliveries
+		return notification, nil
+	}
+	return updated, nil
+}
+
+func (s *Service) dispatch(ctx context.Context, notification *model.Notification, channels []model.Channel, deliveries []model.Delivery) {
+	baseCtx := context.WithoutCancel(ctx)
+	dispatchCtx, cancel := context.WithTimeout(baseCtx, s.dispatchTimeout)
+	defer cancel()
+
+	var successes atomic.Int32
+	var wg sync.WaitGroup
+
+	for i := range channels {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+
+			target := channels[index]
+			delivery := &deliveries[index]
+			sendErr := s.channels.Send(dispatchCtx, &target, channel.Message{
+				NotificationID: notification.ID,
+				Title:          notification.Title,
+				Content:        notification.Content,
+				Severity:       notification.Severity,
+				Metadata:       notification.Metadata,
+				SentAt:         notification.CreatedAt,
+			})
+
+			status := model.DeliveryStatusSuccess
+			errorMessage := ""
+			if sendErr != nil {
+				status = model.DeliveryStatusFailed
+				errorMessage = truncate(sendErr.Error(), maxDeliveryErr)
+				s.logger.Warn("channel delivery failed",
+					"notification_id", notification.ID,
+					"channel", target.Name,
+					"error", sendErr)
+			}
+
+			finishedAt := s.now().UTC()
+			delivery.Status = status
+			delivery.Error = errorMessage
+			delivery.FinishedAt = &finishedAt
+
+			if err := s.store.UpdateDeliveryResult(baseCtx, delivery.ID, status, errorMessage, finishedAt); err != nil {
+				s.logger.Error("persist delivery result failed",
+					"notification_id", notification.ID,
+					"delivery_id", delivery.ID,
+					"error", err)
+			}
+			if sendErr == nil {
+				successes.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	status := model.StatusPartial
+	switch int(successes.Load()) {
+	case len(channels):
+		status = model.StatusSuccess
+	case 0:
+		status = model.StatusFailed
+	}
+	finishedAt := s.now().UTC()
+	notification.Status = status
+	notification.FinishedAt = &finishedAt
+
+	if err := s.store.UpdateNotificationResult(baseCtx, notification.ID, status, finishedAt); err != nil {
+		s.logger.Error("persist notification result failed",
+			"notification_id", notification.ID, "error", err)
+	}
+}
+
+// ListNotifications returns notifications and the total count.
+func (s *Service) ListNotifications(ctx context.Context, filter model.NotificationFilter) ([]model.Notification, int, error) {
+	return s.store.ListNotifications(ctx, filter)
+}
+
+// GetNotification returns one notification with deliveries.
+func (s *Service) GetNotification(ctx context.Context, id string) (*model.Notification, error) {
+	return s.store.GetNotification(ctx, id)
+}
+
+func (s *Service) resolveChannels(ctx context.Context, targets []string) ([]model.Channel, error) {
+	if len(targets) == 0 {
+		all, err := s.store.ListChannels(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("list channels: %w", err)
+		}
+		enabled := make([]model.Channel, 0, len(all))
+		for _, target := range all {
+			if target.Enabled {
+				enabled = append(enabled, target)
+			}
+		}
+		if len(enabled) == 0 {
+			return nil, fmt.Errorf("%w: configure and enable at least one channel", ErrNoEnabledChannels)
+		}
+		return enabled, nil
+	}
+
+	seen := make(map[string]struct{}, len(targets))
+	channels := make([]model.Channel, 0, len(targets))
+	for _, rawTarget := range targets {
+		target := strings.TrimSpace(rawTarget)
+		if target == "" {
+			return nil, fmt.Errorf("%w: channel target must not be empty", ErrInvalidInput)
+		}
+
+		found, err := s.store.GetChannel(ctx, target)
+		if errors.Is(err, store.ErrNotFound) {
+			found, err = s.store.GetChannelByName(ctx, target)
+		}
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, fmt.Errorf("%w: %q", ErrChannelNotFound, target)
+			}
+			return nil, fmt.Errorf("get channel %q: %w", target, err)
+		}
+		if !found.Enabled {
+			return nil, fmt.Errorf("%w: %q is disabled", ErrChannelUnavailable, found.Name)
+		}
+		if _, ok := seen[found.ID]; ok {
+			continue
+		}
+		seen[found.ID] = struct{}{}
+		channels = append(channels, *found)
+	}
+	if len(channels) == 0 {
+		return nil, fmt.Errorf("%w: no channels selected", ErrInvalidInput)
+	}
+	return channels, nil
+}
+
+func normalizeMetadata(raw json.RawMessage) (json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return json.RawMessage(`{}`), nil
+	}
+
+	var object map[string]any
+	if err := json.Unmarshal(trimmed, &object); err != nil {
+		return nil, fmt.Errorf("%w: metadata must be a JSON object", ErrInvalidInput)
+	}
+
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, trimmed); err != nil {
+		return nil, fmt.Errorf("%w: metadata must be valid JSON", ErrInvalidInput)
+	}
+	if compact.Len() > 64*1024 {
+		return nil, fmt.Errorf("%w: metadata must be at most 64KB", ErrInvalidInput)
+	}
+	return json.RawMessage(compact.Bytes()), nil
+}
+
+func newID() string {
+	id, err := uuid.NewV7()
+	if err != nil {
+		return uuid.NewString()
+	}
+	return id.String()
+}
+
+func truncate(value string, max int) string {
+	if utf8.RuneCountInString(value) <= max {
+		return value
+	}
+	runes := []rune(value)
+	return string(runes[:max]) + "..."
+}

@@ -1,0 +1,39 @@
+package httpapi
+
+import (
+	"errors"
+	"log/slog"
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+
+	"notify-hub/internal/service"
+	"notify-hub/internal/store"
+)
+
+// Handlers holds HTTP dependencies.
+type Handlers struct {
+	service *service.Service
+	logger  *slog.Logger
+}
+
+func (h *Handlers) serviceError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, service.ErrInvalidInput),
+		errors.Is(err, service.ErrChannelNotFound),
+		errors.Is(err, service.ErrChannelUnavailable),
+		errors.Is(err, service.ErrNoEnabledChannels):
+		respondError(c, http.StatusBadRequest, "invalid_request", err.Error())
+	case errors.Is(err, store.ErrNotFound):
+		respondError(c, http.StatusNotFound, "not_found", "resource not found")
+	case errors.Is(err, store.ErrConflict):
+		respondError(c, http.StatusConflict, "conflict", "a channel with this name already exists")
+	default:
+		h.logger.Error("request failed",
+			"method", c.Request.Method,
+			"path", c.Request.URL.Path,
+			"request_id", requestIDFrom(c),
+			"error", err)
+		respondError(c, http.StatusInternalServerError, "internal_error", "internal server error")
+	}
+}

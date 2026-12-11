@@ -1,0 +1,184 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"notify-hub/internal/model"
+)
+
+func newTestStore(t *testing.T) *SQLiteStore {
+	t.Helper()
+	st, err := Open(context.Background(), filepath.Join(t.TempDir(), "notify.db"))
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("Close() error = %v", err)
+		}
+	})
+	return st
+}
+
+func TestChannelLifecycle(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	created := &model.Channel{
+		ID:        "ch_1",
+		Name:      "ops",
+		Type:      model.ChannelTypeLog,
+		Enabled:   true,
+		Config:    json.RawMessage(`{"level":"info"}`),
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := st.CreateChannel(ctx, created); err != nil {
+		t.Fatalf("CreateChannel() error = %v", err)
+	}
+
+	if _, err := st.GetChannel(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetChannel(missing) error = %v, want ErrNotFound", err)
+	}
+
+	got, err := st.GetChannelByName(ctx, "ops")
+	if err != nil {
+		t.Fatalf("GetChannelByName() error = %v", err)
+	}
+	if got.ID != "ch_1" || !got.Enabled || got.Type != model.ChannelTypeLog {
+		t.Fatalf("unexpected channel: %+v", got)
+	}
+
+	duplicate := *created
+	duplicate.ID = "ch_2"
+	if err := st.CreateChannel(ctx, &duplicate); !errors.Is(err, ErrConflict) {
+		t.Fatalf("CreateChannel(duplicate) error = %v, want ErrConflict", err)
+	}
+
+	created.Enabled = false
+	created.UpdatedAt = now.Add(time.Minute)
+	if err := st.UpdateChannel(ctx, created); err != nil {
+		t.Fatalf("UpdateChannel() error = %v", err)
+	}
+	got, err = st.GetChannel(ctx, "ch_1")
+	if err != nil {
+		t.Fatalf("GetChannel() error = %v", err)
+	}
+	if got.Enabled {
+		t.Fatal("channel should be disabled")
+	}
+
+	channels, err := st.ListChannels(ctx)
+	if err != nil {
+		t.Fatalf("ListChannels() error = %v", err)
+	}
+	if len(channels) != 1 {
+		t.Fatalf("ListChannels() len = %d, want 1", len(channels))
+	}
+
+	if err := st.DeleteChannel(ctx, "ch_1"); err != nil {
+		t.Fatalf("DeleteChannel() error = %v", err)
+	}
+	if err := st.DeleteChannel(ctx, "ch_1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DeleteChannel() error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestNotificationLifecycle(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	notification := &model.Notification{
+		ID:        "ntf_1",
+		Title:     "deploy finished",
+		Content:   "v0.1.0 is live",
+		Severity:  model.SeverityWarning,
+		Metadata:  json.RawMessage(`{"env":"prod"}`),
+		Status:    model.StatusProcessing,
+		CreatedAt: now,
+	}
+	deliveries := []model.Delivery{
+		{
+			ID:             "dlv_1",
+			NotificationID: "ntf_1",
+			ChannelID:      "ch_1",
+			ChannelName:    "ops",
+			ChannelType:    model.ChannelTypeLog,
+			Status:         model.DeliveryStatusPending,
+			CreatedAt:      now,
+		},
+		{
+			ID:             "dlv_2",
+			NotificationID: "ntf_1",
+			ChannelID:      "ch_2",
+			ChannelName:    "mail",
+			ChannelType:    model.ChannelTypeEmail,
+			Status:         model.DeliveryStatusPending,
+			CreatedAt:      now,
+		},
+	}
+	if err := st.CreateNotification(ctx, notification, deliveries); err != nil {
+		t.Fatalf("CreateNotification() error = %v", err)
+	}
+
+	finishedAt := now.Add(time.Second)
+	if err := st.UpdateDeliveryResult(ctx, "dlv_1", model.DeliveryStatusSuccess, "", finishedAt); err != nil {
+		t.Fatalf("UpdateDeliveryResult() error = %v", err)
+	}
+	if err := st.UpdateDeliveryResult(ctx, "dlv_2", model.DeliveryStatusFailed, "boom", finishedAt); err != nil {
+		t.Fatalf("UpdateDeliveryResult() error = %v", err)
+	}
+	if err := st.UpdateNotificationResult(ctx, "ntf_1", model.StatusPartial, finishedAt); err != nil {
+		t.Fatalf("UpdateNotificationResult() error = %v", err)
+	}
+
+	got, err := st.GetNotification(ctx, "ntf_1")
+	if err != nil {
+		t.Fatalf("GetNotification() error = %v", err)
+	}
+	if got.Status != model.StatusPartial {
+		t.Fatalf("status = %q, want partial", got.Status)
+	}
+	if got.FinishedAt == nil || !got.FinishedAt.Equal(finishedAt) {
+		t.Fatalf("finished_at = %v, want %v", got.FinishedAt, finishedAt)
+	}
+	if len(got.Deliveries) != 2 {
+		t.Fatalf("deliveries len = %d, want 2", len(got.Deliveries))
+	}
+	if got.Deliveries[1].Error != "boom" {
+		t.Fatalf("delivery error = %q, want boom", got.Deliveries[1].Error)
+	}
+
+	items, total, err := st.ListNotifications(ctx, model.NotificationFilter{
+		Status: model.StatusPartial,
+		Limit:  10,
+	})
+	if err != nil {
+		t.Fatalf("ListNotifications() error = %v", err)
+	}
+	if total != 1 || len(items) != 1 {
+		t.Fatalf("total = %d, items = %d, want 1/1", total, len(items))
+	}
+
+	_, total, err = st.ListNotifications(ctx, model.NotificationFilter{
+		Severity: model.SeverityInfo,
+		Limit:    10,
+	})
+	if err != nil {
+		t.Fatalf("ListNotifications(severity) error = %v", err)
+	}
+	if total != 0 {
+		t.Fatalf("total = %d, want 0", total)
+	}
+
+	if _, err := st.GetNotification(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetNotification(missing) error = %v, want ErrNotFound", err)
+	}
+}

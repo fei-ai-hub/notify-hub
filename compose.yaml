@@ -1,0 +1,35 @@
+name: notify-hub
+
+services:
+  notify-hub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VERSION: "0.1.0"
+    image: notify-hub:0.1.0
+    container_name: notify-hub
+    restart: unless-stopped
+    ports:
+      - "${NOTIFY_PORT:-8080}:8080"
+    environment:
+      GIN_MODE: "release"
+      NOTIFY_HTTP_ADDR: ":8080"
+      NOTIFY_DB_PATH: "/data/notify-hub.db"
+      NOTIFY_API_KEY: "${NOTIFY_API_KEY:?NOTIFY_API_KEY must be set in .env}"
+      NOTIFY_LOG_LEVEL: "${NOTIFY_LOG_LEVEL:-info}"
+      NOTIFY_LOG_FORMAT: "${NOTIFY_LOG_FORMAT:-json}"
+      NOTIFY_DISPATCH_TIMEOUT: "${NOTIFY_DISPATCH_TIMEOUT:-15s}"
+    volumes:
+      - notify-hub-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  notify-hub-data:

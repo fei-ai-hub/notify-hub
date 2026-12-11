@@ -1,0 +1,118 @@
+package model
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// ChannelType identifies a delivery channel implementation.
+type ChannelType string
+
+const (
+	ChannelTypeWebhook ChannelType = "webhook"
+	ChannelTypeEmail   ChannelType = "email"
+	ChannelTypeLog     ChannelType = "log"
+)
+
+// Valid reports whether the channel type is supported.
+func (t ChannelType) Valid() bool {
+	switch t {
+	case ChannelTypeWebhook, ChannelTypeEmail, ChannelTypeLog:
+		return true
+	default:
+		return false
+	}
+}
+
+// Channel is a configured delivery target.
+type Channel struct {
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Type      ChannelType     `json:"type"`
+	Enabled   bool            `json:"enabled"`
+	Config    json.RawMessage `json:"config"`
+	CreatedAt time.Time       `json:"created_at"`
+	UpdatedAt time.Time       `json:"updated_at"`
+}
+
+// Severity describes how important a notification is.
+type Severity string
+
+const (
+	SeverityInfo     Severity = "info"
+	SeverityWarning  Severity = "warning"
+	SeverityCritical Severity = "critical"
+)
+
+// Valid reports whether the severity is supported.
+func (s Severity) Valid() bool {
+	switch s {
+	case SeverityInfo, SeverityWarning, SeverityCritical:
+		return true
+	default:
+		return false
+	}
+}
+
+// NotificationStatus is the overall status of a notification.
+type NotificationStatus string
+
+const (
+	StatusProcessing NotificationStatus = "processing"
+	StatusSuccess    NotificationStatus = "success"
+	StatusPartial    NotificationStatus = "partial"
+	StatusFailed     NotificationStatus = "failed"
+)
+
+// Valid reports whether the notification status is known.
+func (s NotificationStatus) Valid() bool {
+	switch s {
+	case StatusProcessing, StatusSuccess, StatusPartial, StatusFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+// DeliveryStatus is the status of a single channel delivery attempt.
+type DeliveryStatus string
+
+const (
+	DeliveryStatusPending DeliveryStatus = "pending"
+	DeliveryStatusSuccess DeliveryStatus = "success"
+	DeliveryStatusFailed  DeliveryStatus = "failed"
+)
+
+// Notification is one notification submission and its delivery results.
+type Notification struct {
+	ID         string             `json:"id"`
+	Title      string             `json:"title"`
+	Content    string             `json:"content"`
+	Severity   Severity           `json:"severity"`
+	Metadata   json.RawMessage    `json:"metadata"`
+	Status     NotificationStatus `json:"status"`
+	CreatedAt  time.Time          `json:"created_at"`
+	FinishedAt *time.Time         `json:"finished_at,omitempty"`
+	Deliveries []Delivery         `json:"deliveries,omitempty"`
+}
+
+// Delivery records an attempt to deliver a notification to one channel.
+type Delivery struct {
+	ID             string         `json:"id"`
+	NotificationID string         `json:"notification_id"`
+	ChannelID      string         `json:"channel_id"`
+	ChannelName    string         `json:"channel_name"`
+	ChannelType    ChannelType    `json:"channel_type"`
+	Status         DeliveryStatus `json:"status"`
+	Error          string         `json:"error,omitempty"`
+	CreatedAt      time.Time      `json:"created_at"`
+	FinishedAt     *time.Time     `json:"finished_at,omitempty"`
+}
+
+// NotificationFilter narrows notification list queries.
+type NotificationFilter struct {
+	Status   NotificationStatus
+	Severity Severity
+	Limit    int
+	Offset   int
+}

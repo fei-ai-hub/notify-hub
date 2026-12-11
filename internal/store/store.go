@@ -1,0 +1,34 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"notify-hub/internal/model"
+)
+
+var (
+	// ErrNotFound is returned when a record does not exist.
+	ErrNotFound = errors.New("store: not found")
+	// ErrConflict is returned when a unique constraint is violated.
+	ErrConflict = errors.New("store: conflict")
+)
+
+// Store persists channels, notifications and delivery results.
+type Store interface {
+	Close() error
+
+	CreateChannel(ctx context.Context, channel *model.Channel) error
+	GetChannel(ctx context.Context, id string) (*model.Channel, error)
+	GetChannelByName(ctx context.Context, name string) (*model.Channel, error)
+	ListChannels(ctx context.Context) ([]model.Channel, error)
+	UpdateChannel(ctx context.Context, channel *model.Channel) error
+	DeleteChannel(ctx context.Context, id string) error
+
+	CreateNotification(ctx context.Context, notification *model.Notification, deliveries []model.Delivery) error
+	GetNotification(ctx context.Context, id string) (*model.Notification, error)
+	ListNotifications(ctx context.Context, filter model.NotificationFilter) ([]model.Notification, int, error)
+	UpdateDeliveryResult(ctx context.Context, deliveryID string, status model.DeliveryStatus, errMessage string, finishedAt time.Time) error
+	UpdateNotificationResult(ctx context.Context, id string, status model.NotificationStatus, finishedAt time.Time) error
+}

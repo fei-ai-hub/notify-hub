@@ -1,0 +1,94 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+
+	"notify-hub/internal/model"
+	"notify-hub/internal/service"
+)
+
+func (h *Handlers) listChannels(c *gin.Context) {
+	channels, err := h.service.ListChannels(c.Request.Context())
+	if err != nil {
+		h.serviceError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"items": channels})
+}
+
+func (h *Handlers) createChannel(c *gin.Context) {
+	var req struct {
+		Name    string          `json:"name"`
+		Type    string          `json:"type"`
+		Enabled *bool           `json:"enabled"`
+		Config  json.RawMessage `json:"config"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeBindError(c, err)
+		return
+	}
+
+	created, err := h.service.CreateChannel(c.Request.Context(), service.ChannelInput{
+		Name:    req.Name,
+		Type:    model.ChannelType(strings.TrimSpace(req.Type)),
+		Enabled: req.Enabled,
+		Config:  req.Config,
+	})
+	if err != nil {
+		h.serviceError(c, err)
+		return
+	}
+	c.Header("Location", "/api/v1/channels/"+created.ID)
+	c.JSON(http.StatusCreated, created)
+}
+
+func (h *Handlers) getChannel(c *gin.Context) {
+	channel, err := h.service.GetChannel(c.Request.Context(), c.Param("id"))
+	if err != nil {
+		h.serviceError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, channel)
+}
+
+func (h *Handlers) updateChannel(c *gin.Context) {
+	var req struct {
+		Name    *string         `json:"name"`
+		Type    *string         `json:"type"`
+		Enabled *bool           `json:"enabled"`
+		Config  json.RawMessage `json:"config"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeBindError(c, err)
+		return
+	}
+
+	patch := service.ChannelPatch{
+		Name:    req.Name,
+		Enabled: req.Enabled,
+		Config:  req.Config,
+	}
+	if req.Type != nil {
+		channelType := model.ChannelType(strings.TrimSpace(*req.Type))
+		patch.Type = &channelType
+	}
+
+	updated, err := h.service.UpdateChannel(c.Request.Context(), c.Param("id"), patch)
+	if err != nil {
+		h.serviceError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, updated)
+}
+
+func (h *Handlers) deleteChannel(c *gin.Context) {
+	if err := h.service.DeleteChannel(c.Request.Context(), c.Param("id")); err != nil {
+		h.serviceError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
