@@ -568,6 +568,92 @@ func TestRateLimitAndSecurityHeaders(t *testing.T) {
 	}
 }
 
+func TestAuthFailureRateLimit(t *testing.T) {
+	api := newTestAPIWithConfig(t, config.Config{
+		AdminAPIKey:      testAPIKey,
+		AuthFailureLimit: 2,
+	})
+
+	for i := 0; i < 2; i++ {
+		resp, _ := api.doWithKey(http.MethodGet, "/api/v1/channels", nil, "wrong-key")
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("failure %d status = %d, want 401", i, resp.StatusCode)
+		}
+	}
+
+	resp, data := api.doWithKey(http.MethodGet, "/api/v1/channels", nil, "wrong-key")
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("blocked status = %d, want 429, body = %s", resp.StatusCode, data)
+	}
+	if got := resp.Header.Get("Retry-After"); got != "60" {
+		t.Fatalf("Retry-After = %q, want 60", got)
+	}
+	body := decode[struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}](t, data)
+	if body.Error.Code != "too_many_auth_failures" {
+		t.Fatalf("error code = %q, want too_many_auth_failures", body.Error.Code)
+	}
+
+	// A valid key must not be locked out by failures from the same address.
+	resp, data = api.do(http.MethodGet, "/api/v1/channels", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("valid key status = %d, want 200, body = %s", resp.StatusCode, data)
+	}
+}
+
+func TestSendKeyChannelAllowlist(t *testing.T) {
+	const sendKey = "send-only-key"
+	api := newTestAPIWithConfig(t, config.Config{
+		AdminAPIKey:         testAPIKey,
+		SendAPIKey:          sendKey,
+		SendAllowedChannels: []string{"allowed"},
+	})
+
+	for _, name := range []string{"allowed", "blocked"} {
+		resp, data := api.do(http.MethodPost, "/api/v1/channels", map[string]any{
+			"name":   name,
+			"type":   "log",
+			"config": map[string]string{"level": "info"},
+		})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create channel %s status = %d, body = %s", name, resp.StatusCode, data)
+		}
+	}
+
+	resp, data := api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
+		"title":    "blocked",
+		"content":  "send key must not use this channel",
+		"channels": []string{"blocked"},
+	}, sendKey)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("explicit blocked channel status = %d, want 403, body = %s", resp.StatusCode, data)
+	}
+
+	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
+		"title":   "broadcast",
+		"content": "only allowed channels",
+	}, sendKey)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("broadcast status = %d, want 201, body = %s", resp.StatusCode, data)
+	}
+	notification := decode[model.Notification](t, data)
+	if len(notification.Deliveries) != 1 || notification.Deliveries[0].ChannelName != "allowed" {
+		t.Fatalf("broadcast deliveries = %+v, want only allowed", notification.Deliveries)
+	}
+
+	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
+		"title":    "allowed",
+		"content":  "send key may use this channel",
+		"channels": []string{"allowed"},
+	}, sendKey)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("allowed channel status = %d, want 201, body = %s", resp.StatusCode, data)
+	}
+}
+
 func TestEmptyChannelListAndDeliverySnapshot(t *testing.T) {
 	api := newTestAPI(t)
 

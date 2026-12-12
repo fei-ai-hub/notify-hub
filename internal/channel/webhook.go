@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 const (
@@ -24,8 +26,9 @@ type webhookConfig struct {
 	TimeoutSeconds  int               `json:"timeout_seconds"`
 	FollowRedirects bool              `json:"follow_redirects"`
 
-	scheme string
-	host   string
+	scheme   string
+	host     string
+	hostname string
 }
 
 func parseWebhookConfig(raw json.RawMessage) (webhookConfig, error) {
@@ -51,8 +54,27 @@ func parseWebhookConfig(raw json.RawMessage) (webhookConfig, error) {
 	if parsed.User != nil {
 		return webhookConfig{}, fmt.Errorf("webhook config: url must not contain credentials; use headers instead")
 	}
+	hostname := parsed.Hostname()
+	if hostname == "" {
+		return webhookConfig{}, fmt.Errorf("webhook config: url host is required")
+	}
 	cfg.scheme = parsed.Scheme
 	cfg.host = parsed.Host
+	cfg.hostname = hostname
+
+	for name, value := range cfg.Headers {
+		if !httpguts.ValidHeaderFieldName(name) {
+			return webhookConfig{}, fmt.Errorf("webhook config: invalid header name %q", name)
+		}
+		if !httpguts.ValidHeaderFieldValue(value) {
+			return webhookConfig{}, fmt.Errorf("webhook config: invalid value for header %q", name)
+		}
+		switch http.CanonicalHeaderKey(name) {
+		case "Host", "Content-Length", "Transfer-Encoding", "Connection",
+			"Proxy-Connection", "Keep-Alive", "Te", "Trailer", "Upgrade":
+			return webhookConfig{}, fmt.Errorf("webhook config: header %q is managed by the HTTP client and cannot be overridden", name)
+		}
+	}
 
 	cfg.Method = strings.ToUpper(strings.TrimSpace(cfg.Method))
 	if cfg.Method == "" {
@@ -85,7 +107,9 @@ func (cfg webhookConfig) checkRedirect(req *http.Request, _ []*http.Request) err
 }
 
 // WebhookSender posts the notification as JSON to an HTTP endpoint.
-type WebhookSender struct{}
+type WebhookSender struct {
+	policy *webhookHostPolicy
+}
 
 type webhookPayload struct {
 	NotificationID string          `json:"notification_id"`
@@ -100,6 +124,9 @@ type webhookPayload struct {
 func (s *WebhookSender) Send(ctx context.Context, raw json.RawMessage, msg Message) error {
 	cfg, err := parseWebhookConfig(raw)
 	if err != nil {
+		return err
+	}
+	if err := s.policy.validate(cfg); err != nil {
 		return err
 	}
 
@@ -126,7 +153,9 @@ func (s *WebhookSender) Send(ctx context.Context, raw json.RawMessage, msg Messa
 	if req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	}
-	req.Header.Set("User-Agent", "notify-hub")
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", "notify-hub")
+	}
 
 	client := &http.Client{Timeout: time.Duration(cfg.TimeoutSeconds) * time.Second}
 	if !cfg.FollowRedirects {

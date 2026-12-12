@@ -34,6 +34,8 @@ var (
 	ErrNoEnabledChannels = errors.New("no enabled channels")
 	// ErrIdempotencyConflict marks a key that was reused with a different payload.
 	ErrIdempotencyConflict = errors.New("idempotency key was already used for a different request")
+	// ErrChannelForbidden marks a channel that the caller's scope may not use.
+	ErrChannelForbidden = errors.New("channel is not allowed for this API key")
 )
 
 const (
@@ -86,6 +88,9 @@ type SendInput struct {
 	Metadata       json.RawMessage
 	Channels       []string
 	IdempotencyKey string
+	// AllowedChannels optionally restricts which channel IDs or names the
+	// caller may target. It is used to scope send-only API keys.
+	AllowedChannels []string
 }
 
 // Send persists a notification, delivers it to the selected channels and returns the final record.
@@ -137,7 +142,7 @@ func (s *Service) Send(ctx context.Context, in SendInput) (*model.Notification, 
 		}
 	}
 
-	channels, err := s.resolveChannels(ctx, in.Channels)
+	channels, err := s.resolveChannels(ctx, in.Channels, in.AllowedChannels)
 	if err != nil {
 		return nil, err
 	}
@@ -303,6 +308,15 @@ func (s *Service) RecoverInterrupted(ctx context.Context) (int, error) {
 	return s.store.RecoverInterrupted(ctx, s.now().UTC())
 }
 
+// PurgeExpired deletes notifications older than retention and returns how many
+// records were removed. A non-positive retention disables cleanup.
+func (s *Service) PurgeExpired(ctx context.Context, retention time.Duration) (int64, error) {
+	if retention <= 0 {
+		return 0, nil
+	}
+	return s.store.PurgeNotificationsBefore(ctx, s.now().UTC().Add(-retention))
+}
+
 // ListNotifications returns notifications and the total count.
 func (s *Service) ListNotifications(ctx context.Context, filter model.NotificationFilter) ([]model.Notification, int, error) {
 	return s.store.ListNotifications(ctx, filter)
@@ -318,7 +332,27 @@ func (s *Service) GetNotification(ctx context.Context, id string) (*model.Notifi
 	return s.store.GetNotification(ctx, id)
 }
 
-func (s *Service) resolveChannels(ctx context.Context, targets []string) ([]model.Channel, error) {
+func (s *Service) resolveChannels(ctx context.Context, targets, allowed []string) ([]model.Channel, error) {
+	allowedSet := make(map[string]struct{}, len(allowed))
+	for _, raw := range allowed {
+		value := strings.TrimSpace(raw)
+		if value != "" {
+			allowedSet[value] = struct{}{}
+		}
+	}
+	checkAllowed := func(target *model.Channel) error {
+		if len(allowedSet) == 0 {
+			return nil
+		}
+		if _, ok := allowedSet[target.ID]; ok {
+			return nil
+		}
+		if _, ok := allowedSet[target.Name]; ok {
+			return nil
+		}
+		return fmt.Errorf("%w: %q", ErrChannelForbidden, target.Name)
+	}
+
 	if len(targets) == 0 {
 		all, err := s.store.ListChannels(ctx)
 		if err != nil {
@@ -326,11 +360,18 @@ func (s *Service) resolveChannels(ctx context.Context, targets []string) ([]mode
 		}
 		enabled := make([]model.Channel, 0, len(all))
 		for _, target := range all {
-			if target.Enabled {
-				enabled = append(enabled, target)
+			if !target.Enabled {
+				continue
 			}
+			if err := checkAllowed(&target); err != nil {
+				continue
+			}
+			enabled = append(enabled, target)
 		}
 		if len(enabled) == 0 {
+			if len(allowedSet) > 0 {
+				return nil, fmt.Errorf("%w: no enabled channel is allowed for this API key", ErrChannelForbidden)
+			}
 			return nil, fmt.Errorf("%w: configure and enable at least one channel", ErrNoEnabledChannels)
 		}
 		return enabled, nil
@@ -356,6 +397,9 @@ func (s *Service) resolveChannels(ctx context.Context, targets []string) ([]mode
 		}
 		if !found.Enabled {
 			return nil, fmt.Errorf("%w: %q is disabled", ErrChannelUnavailable, found.Name)
+		}
+		if err := checkAllowed(found); err != nil {
+			return nil, err
 		}
 		if _, ok := seen[found.ID]; ok {
 			continue

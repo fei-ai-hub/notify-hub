@@ -65,6 +65,13 @@ func parseEmailConfig(raw json.RawMessage) (emailConfig, error) {
 	}
 	cfg.From = from.String()
 
+	if (cfg.Username == "") != (cfg.Password == "") {
+		return emailConfig{}, fmt.Errorf("email config: username and password must be set together")
+	}
+	if cfg.Username != "" && cfg.TLSMode == "none" && !isLocalSMTPHost(cfg.Host) {
+		return emailConfig{}, fmt.Errorf("email config: authentication requires tls_mode starttls or implicit")
+	}
+
 	if len(cfg.To) == 0 {
 		return emailConfig{}, fmt.Errorf("email config: at least one recipient is required")
 	}
@@ -76,6 +83,17 @@ func parseEmailConfig(raw json.RawMessage) (emailConfig, error) {
 		cfg.To[i] = address.String()
 	}
 	return cfg, nil
+}
+
+// isLocalSMTPHost mirrors net/smtp's rule for allowing PLAIN authentication
+// over an unencrypted connection.
+func isLocalSMTPHost(host string) bool {
+	switch strings.ToLower(strings.TrimSpace(host)) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // EmailSender delivers notifications over SMTP.

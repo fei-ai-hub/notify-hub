@@ -28,21 +28,39 @@ type Sender interface {
 
 // Registry dispatches messages to the sender registered for a channel type.
 type Registry struct {
-	senders map[model.ChannelType]Sender
+	senders       map[model.ChannelType]Sender
+	webhookPolicy *webhookHostPolicy
 }
 
-// NewRegistry builds a registry with all built-in senders.
+// NewRegistry builds a registry with all built-in senders and no webhook host
+// restrictions.
 func NewRegistry(logger *slog.Logger) *Registry {
+	registry, err := NewRegistryWithPolicy(logger, nil)
+	if err != nil {
+		// A nil allowlist cannot fail validation.
+		panic(err)
+	}
+	return registry
+}
+
+// NewRegistryWithPolicy builds a registry whose webhook sender only accepts
+// hosts matching the optional allowlist.
+func NewRegistryWithPolicy(logger *slog.Logger, webhookAllowedHosts []string) (*Registry, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	policy, err := newWebhookHostPolicy(webhookAllowedHosts)
+	if err != nil {
+		return nil, err
+	}
 	return &Registry{
 		senders: map[model.ChannelType]Sender{
-			model.ChannelTypeWebhook: &WebhookSender{},
+			model.ChannelTypeWebhook: &WebhookSender{policy: policy},
 			model.ChannelTypeEmail:   &EmailSender{},
 			model.ChannelTypeLog:     &LogSender{Logger: logger},
 		},
-	}
+		webhookPolicy: policy,
+	}, nil
 }
 
 // Send delivers msg through the sender matching channel.Type.
@@ -52,6 +70,22 @@ func (r *Registry) Send(ctx context.Context, channel *model.Channel, msg Message
 		return fmt.Errorf("unsupported channel type %q", channel.Type)
 	}
 	return sender.Send(ctx, channel.Config, msg)
+}
+
+// ValidateConfig parses and validates channel configuration, including the
+// configured webhook host allowlist.
+func (r *Registry) ValidateConfig(channelType model.ChannelType, raw json.RawMessage) error {
+	if err := ValidateConfig(channelType, raw); err != nil {
+		return err
+	}
+	if channelType != model.ChannelTypeWebhook {
+		return nil
+	}
+	cfg, err := parseWebhookConfig(raw)
+	if err != nil {
+		return err
+	}
+	return r.webhookPolicy.validate(cfg)
 }
 
 // ValidateConfig parses and validates channel configuration for the given type.

@@ -52,7 +52,10 @@ func run() error {
 	}
 	defer st.Close()
 
-	registry := channel.NewRegistry(logger)
+	registry, err := channel.NewRegistryWithPolicy(logger, cfg.WebhookAllowedHosts)
+	if err != nil {
+		return fmt.Errorf("configure channel registry: %w", err)
+	}
 	svc := service.New(st, registry, logger, cfg.DispatchTimeout, cfg.MaxConcurrentDeliveries)
 
 	recovered, err := svc.RecoverInterrupted(ctx)
@@ -61,6 +64,18 @@ func run() error {
 	}
 	if recovered > 0 {
 		logger.Warn("reconciled notifications left unfinished or inconsistent by a previous process", "count", recovered)
+	}
+
+	if cfg.RetentionDays > 0 {
+		retention := time.Duration(cfg.RetentionDays) * 24 * time.Hour
+		purged, err := svc.PurgeExpired(ctx, retention)
+		if err != nil {
+			return fmt.Errorf("purge expired notifications: %w", err)
+		}
+		if purged > 0 {
+			logger.Info("purged expired notifications", "count", purged, "retention_days", cfg.RetentionDays)
+		}
+		go purgeLoop(ctx, svc, logger, retention)
 	}
 
 	router := httpapi.NewRouter(cfg, svc, logger)
@@ -112,4 +127,29 @@ func newLogger(cfg config.Config) *slog.Logger {
 		handler = slog.NewTextHandler(os.Stdout, options)
 	}
 	return slog.New(handler)
+}
+
+// purgeLoop removes notifications older than retention once a day until the
+// process shuts down.
+func purgeLoop(ctx context.Context, svc *service.Service, logger *slog.Logger, retention time.Duration) {
+	ticker := time.NewTicker(24 * time.Hour)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			purgeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			removed, err := svc.PurgeExpired(purgeCtx, retention)
+			cancel()
+			if err != nil {
+				logger.Error("purge expired notifications failed", "error", err)
+				continue
+			}
+			if removed > 0 {
+				logger.Info("purged expired notifications", "count", removed, "retention", retention.String())
+			}
+		}
+	}
 }

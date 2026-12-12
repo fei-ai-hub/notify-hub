@@ -97,6 +97,22 @@ func TestBuildEmailMessageFoldsLongRecipientList(t *testing.T) {
 	}
 }
 
+func TestParseEmailConfigRejectsInsecureAuthentication(t *testing.T) {
+	base := `{"host":%q,"port":587,"from":"a@example.com","to":["b@example.com"],"username":"notify","password":"secret","tls_mode":%q}`
+
+	if _, err := parseEmailConfig(json.RawMessage(fmt.Sprintf(base, "smtp.example.com", "none"))); err == nil {
+		t.Fatal("authentication with tls_mode none was accepted for a remote host")
+	}
+	if _, err := parseEmailConfig(json.RawMessage(fmt.Sprintf(base, "127.0.0.1", "none"))); err != nil {
+		t.Fatalf("localhost authentication with tls_mode none rejected: %v", err)
+	}
+
+	noPassword := `{"host":"smtp.example.com","port":587,"from":"a@example.com","to":["b@example.com"],"username":"notify"}`
+	if _, err := parseEmailConfig(json.RawMessage(noPassword)); err == nil {
+		t.Fatal("username without password was accepted")
+	}
+}
+
 func TestParseEmailConfigRejectsHostWithPort(t *testing.T) {
 	base := `{"host":%q,"port":587,"from":"a@example.com","to":["b@example.com"]}`
 

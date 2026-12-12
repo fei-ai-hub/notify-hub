@@ -42,6 +42,7 @@ func (h *Handlers) createChannel(c *gin.Context) {
 		h.serviceError(c, err)
 		return
 	}
+	h.auditChannel(c, "create", created.ID, created.Name, created.Type, created.Enabled)
 	c.Header("Location", "/api/v1/channels/"+created.ID)
 	c.JSON(http.StatusCreated, newChannelView(created))
 }
@@ -82,13 +83,29 @@ func (h *Handlers) updateChannel(c *gin.Context) {
 		h.serviceError(c, err)
 		return
 	}
+	h.auditChannel(c, "update", updated.ID, updated.Name, updated.Type, updated.Enabled)
 	c.JSON(http.StatusOK, newChannelView(updated))
 }
 
 func (h *Handlers) deleteChannel(c *gin.Context) {
-	if err := h.service.DeleteChannel(c.Request.Context(), c.Param("id")); err != nil {
+	id := c.Param("id")
+	if err := h.service.DeleteChannel(c.Request.Context(), id); err != nil {
 		h.serviceError(c, err)
 		return
 	}
+	h.auditChannel(c, "delete", id, "", "", false)
 	c.Status(http.StatusNoContent)
+}
+
+// auditChannel records administrative channel changes without including any
+// channel configuration, which may contain credentials.
+func (h *Handlers) auditChannel(c *gin.Context, action, id, name string, channelType model.ChannelType, enabled bool) {
+	h.logger.Info("channel audit",
+		"action", action,
+		"channel_id", id,
+		"channel_name", name,
+		"channel_type", channelType,
+		"enabled", enabled,
+		"client_ip", c.ClientIP(),
+		"request_id", requestIDFrom(c))
 }

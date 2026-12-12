@@ -57,7 +57,7 @@ func (s *Service) CreateChannel(ctx context.Context, in ChannelInput) (*model.Ch
 	if len(in.Config) == 0 || strings.TrimSpace(string(in.Config)) == "null" {
 		return nil, fmt.Errorf("%w: channel config must be a JSON object", ErrInvalidInput)
 	}
-	if err := channel.ValidateConfig(in.Type, in.Config); err != nil {
+	if err := s.channels.ValidateConfig(in.Type, in.Config); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 
@@ -112,7 +112,7 @@ func (s *Service) UpdateChannel(ctx context.Context, id string, patch ChannelPat
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 		}
-		if err := channel.ValidateConfig(existing.Type, merged); err != nil {
+		if err := s.channels.ValidateConfig(existing.Type, merged); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 		}
 		existing.Config = merged

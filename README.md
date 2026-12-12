@@ -11,8 +11,9 @@
 - 发送审计：通知与每个渠道的投递结果落库，可查询、筛选、分页
 - SQLite 持久化：纯 Go 驱动，无需额外数据库；WAL 模式
 - API Key 鉴权：支持 `X-API-Key` 或 `Authorization: Bearer`
-- 内置限流：管理员密钥和发送密钥分别限流
+- 内置限流：管理员密钥和发送密钥分别限流，失败鉴权按客户端 IP 限流并记录审计日志
 - 崩溃恢复：启动时自动收尾上次进程遗留的 `processing` / `pending` 记录
+- 数据保留：按 `NOTIFY_RETENTION_DAYS` 每天清理过期通知
 - 结构化日志、请求 ID、优雅停机
 - 单容器部署，Docker Compose 固定版本
 
@@ -47,6 +48,7 @@ notify-hub/
 │   └── store/             # SQLite 存储与迁移
 ├── scripts/e2e_test.py    # 端到端测试
 ├── web/                   # 前端预留
+├── .github/workflows/     # CI（gofmt、vet、race、govulncheck、E2E）
 ├── docs/api.md            # API 文档
 ├── compose.yaml
 ├── compose.e2e.yaml       # 端到端测试 Compose 覆盖配置
@@ -120,11 +122,13 @@ curl -s "http://127.0.0.1:8080/api/v1/notifications?limit=10" \
 ```
 
 - `method` 支持 `POST`、`PUT`、`PATCH`，默认 `POST`
-- `follow_redirects` 默认 `false`；开启后只允许跟随同一主机（含端口）的 3xx 重定向，避免自定义鉴权头被转发到其他主机
+- `follow_redirects` 默认 `false`；开启后只允许跟随同一主机（含端口）、同一 scheme 的 3xx 重定向，避免自定义鉴权头被转发到其他主机或从 HTTPS 降级到 HTTP
 - 请求体为 JSON：`notification_id`、`title`、`content`、`severity`、`metadata`、`sent_at`
 - HTTP 2xx 视为成功；其他状态码记录响应片段作为错误
+- 自定义 `headers` 在创建/更新时即校验名称和值，禁止覆盖 `Host`、`Content-Length` 等由 HTTP 客户端管理的头
+- 设置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 后，只允许向白名单主机投递；支持精确主机名、`*.example.com`、IP 和 CIDR
 
-Webhook 可以访问内网地址，请按实际安全边界控制 API Key 的持有者。渠道配置中的 `headers` 在 API 响应中会被替换为 `***`，更新时原样回传 `***` 即可保留旧值。
+Webhook 可以访问内网地址，请按实际安全边界控制 API Key 的持有者。若服务可能面向公网，建议设置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`，或在容器/网络层增加出站 allowlist。渠道配置中的 `headers` 在 API 响应中会被替换为 `***`，更新时原样回传 `***` 即可保留旧值。
 
 ### 邮件（SMTP）
 
@@ -174,12 +178,18 @@ Webhook 可以访问内网地址，请按实际安全边界控制 API Key 的持
 | `NOTIFY_RATE_LIMIT_BURST` | `40` | 每个令牌桶的容量；限流开启时必须大于 0 |
 | `NOTIFY_TRUSTED_PROXIES` | 空 | 可信反向代理 IP/CIDR，逗号分隔；留空时不信任 `X-Forwarded-For` |
 | `NOTIFY_MAX_CONCURRENT_DELIVERIES` | `64` | 所有通知共用的最大并发出站投递数，范围 1-4096 |
+| `NOTIFY_RETENTION_DAYS` | `30` | 通知与投递记录保留天数，每天清理一次；`0` 关闭清理 |
+| `NOTIFY_AUTH_FAILURE_LIMIT` | `10` | 同一客户端 IP 每分钟允许的鉴权失败次数，超过后返回 `429`；`0` 关闭 |
+| `NOTIFY_SEND_ALLOWED_CHANNELS` | 空 | 发送密钥可用的渠道 ID 或名称，逗号分隔；留空表示全部启用渠道 |
+| `NOTIFY_WEBHOOK_ALLOWED_HOSTS` | 空 | Webhook 出站主机白名单，支持精确主机、`*.example.com`、IP、CIDR；留空表示不限制 |
 
 Compose 会读取 `.env`。容器内数据库固定为 `/data/notify-hub.db`，使用命名卷 `notify-hub-data` 持久化。`compose.yaml` 的 `stop_grace_period` 固定为 `40s`；若调大 `NOTIFY_SHUTDOWN_TIMEOUT`，必须同步调大该值，否则容器会在优雅停机完成前被强制终止。
 
-> 安全提示：只设置 `NOTIFY_API_KEY` 时，该密钥同时拥有渠道管理权限，可以创建任意 Webhook/Email 目标并访问内网。若要把密钥分发给多个业务系统，请同时设置 `NOTIFY_SEND_API_KEY`，业务系统只使用发送密钥；发送密钥必须与管理员密钥不同。发送密钥只能发送通知，不能查询通知列表、通知详情或管理渠道；发送接口会直接返回最终投递结果，重试时配合 `Idempotency-Key` 获取首次结果。需要查询历史记录时请使用管理员密钥。
+> 升级提示：历史版本没有保留策略。本版本默认保留 30 天，首次启动会删除 30 天前的通知和投递记录。如需保留全部历史数据，请在升级前设置 `NOTIFY_RETENTION_DAYS=0`。
 
-限流按管理员密钥和发送密钥分别计数；未通过鉴权的请求直接返回 `401`，不进入限流桶，因此无法通过伪造 API Key 消耗或撑大限流状态。只有配置了 `NOTIFY_TRUSTED_PROXIES`，服务才会采信反向代理传入的 `X-Forwarded-For`，否则访问日志使用直连地址。
+> 安全提示：只设置 `NOTIFY_API_KEY` 时，该密钥同时拥有渠道管理权限，可以创建任意 Webhook/Email 目标并访问内网。若要把密钥分发给多个业务系统，请同时设置 `NOTIFY_SEND_API_KEY`，业务系统只使用发送密钥；发送密钥必须与管理员密钥不同。发送密钥只能发送通知，不能查询通知列表、通知详情或管理渠道；发送接口会直接返回最终投递结果，重试时配合 `Idempotency-Key` 获取首次结果。需要查询历史记录时请使用管理员密钥。可以用 `NOTIFY_SEND_ALLOWED_CHANNELS` 把发送密钥限制在指定渠道，未列出的渠道会返回 `403`。
+
+限流按管理员密钥和发送密钥分别计数；未通过鉴权的请求直接返回 `401`，不进入限流桶，因此无法通过伪造 API Key 消耗或撑大限流状态。同一 IP 持续失败会触发独立的鉴权失败限流（`NOTIFY_AUTH_FAILURE_LIMIT`），返回 `429`；有效密钥不会被该限制误伤。鉴权失败和渠道变更会写入审计日志（不含密钥和渠道配置）。只有配置了 `NOTIFY_TRUSTED_PROXIES`，服务才会采信反向代理传入的 `X-Forwarded-For`，否则访问日志使用直连地址。
 
 ## 本地开发
 
@@ -195,12 +205,16 @@ make run
 
 ```bash
 make test          # 运行单元测试和 API 测试
+make test-race     # 开启 race detector（需要 gcc/CGO）
 make check         # gofmt + go vet + go test
+make vulncheck     # 使用 govulncheck 检查依赖漏洞
 make test-e2e      # 使用现有镜像运行端到端测试
 make test-e2e-build # 重新构建镜像后运行端到端测试
 make build         # 输出 bin/notify-hub
 make docker-build  # 构建镜像
 ```
+
+CI 配置位于 `.github/workflows/ci.yml`：push 和 PR 会运行 `gofmt`、`go vet`、`go test -race`、`govulncheck`，并单独运行 Docker Compose 端到端测试。
 
 ### 端到端测试
 
@@ -255,10 +269,11 @@ SQLite 使用 WAL 模式，运行中直接复制文件可能丢失未检查点�
 
 - 发送为同步执行：请求会等待所有渠道返回，受 `NOTIFY_DISPATCH_TIMEOUT` 限制
 - 进程在投递过程中崩溃时，下次启动会把遗留的 `processing` 通知收尾为 `success` / `partial` / `failed`，未完成的投递标记为失败；不会自动重新投递
+- 通知和投递记录默认保留 30 天，由 `NOTIFY_RETENTION_DAYS` 控制；清理会同时删除对应的幂等键，超期后用同一 key 重试会被视为新请求
 - 暂无自动重试、模板、订阅和路由规则
 - 渠道配置（含邮件密码）以明文存储在 SQLite 中，请保护数据库和 API Key；API 响应会隐藏密码和 Webhook 鉴权头
 - 支持 `Idempotency-Key` 请求头：相同 key 且请求内容相同时返回已有通知；内容不同返回 `409`，避免误用旧结果
-- 限流是单进程内存实现；多副本部署需要外部共享限流（当前 SQLite 设计也面向单实例）
+- 限流和鉴权失败计数都是单进程内存实现；多副本部署需要外部共享限流（当前 SQLite 设计也面向单实例）
 
 后续计划：
 

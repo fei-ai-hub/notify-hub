@@ -184,6 +184,63 @@ func TestNotificationLifecycle(t *testing.T) {
 	}
 }
 
+func TestPurgeNotificationsBefore(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	insert := func(id string, createdAt time.Time) {
+		t.Helper()
+		notification := &model.Notification{
+			ID:        id,
+			Title:     "retention",
+			Content:   "old or new",
+			Severity:  model.SeverityInfo,
+			Metadata:  json.RawMessage(`{}`),
+			Status:    model.StatusSuccess,
+			CreatedAt: createdAt,
+		}
+		deliveries := []model.Delivery{{
+			ID:             id + "-d0",
+			NotificationID: id,
+			ChannelID:      "ch_1",
+			ChannelName:    "log",
+			ChannelType:    model.ChannelTypeLog,
+			Status:         model.DeliveryStatusSuccess,
+			CreatedAt:      createdAt,
+		}}
+		if err := st.CreateNotification(ctx, notification, deliveries); err != nil {
+			t.Fatalf("CreateNotification(%s) error = %v", id, err)
+		}
+	}
+
+	insert("ntf_old", now.Add(-48*time.Hour))
+	insert("ntf_new", now.Add(-time.Hour))
+
+	removed, err := st.PurgeNotificationsBefore(ctx, now.Add(-24*time.Hour))
+	if err != nil {
+		t.Fatalf("PurgeNotificationsBefore() error = %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("removed = %d, want 1", removed)
+	}
+
+	if _, err := st.GetNotification(ctx, "ntf_old"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetNotification(old) error = %v, want ErrNotFound", err)
+	}
+	if _, err := st.GetNotification(ctx, "ntf_new"); err != nil {
+		t.Fatalf("GetNotification(new) error = %v", err)
+	}
+
+	var deliveries int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM deliveries WHERE notification_id = ?`, "ntf_old").Scan(&deliveries); err != nil {
+		t.Fatalf("count old deliveries: %v", err)
+	}
+	if deliveries != 0 {
+		t.Fatalf("old deliveries = %d, want 0", deliveries)
+	}
+}
+
 func TestRecoverInterruptedNotifications(t *testing.T) {
 	st := newTestStore(t)
 	ctx := context.Background()

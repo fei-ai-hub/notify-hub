@@ -25,7 +25,11 @@ func NewRouter(cfg config.Config, svc *service.Service, logger *slog.Logger) *gi
 	// "channels" field from silently becoming a broadcast to every channel.
 	binding.EnableDecoderDisallowUnknownFields = true
 
-	handlers := &Handlers{service: svc, logger: logger}
+	handlers := &Handlers{
+		service:             svc,
+		logger:              logger,
+		sendAllowedChannels: cfg.SendAllowedChannels,
+	}
 
 	router := gin.New()
 	router.HandleMethodNotAllowed = true
@@ -65,8 +69,9 @@ func NewRouter(cfg config.Config, svc *service.Service, logger *slog.Logger) *gi
 	api := router.Group("/api/v1")
 	api.Use(bodyLimitMiddleware(maxBodyBytes))
 
-	adminOnly := authMiddleware(cfg.AdminAPIKey, cfg.SendAPIKey, false)
-	adminOrSend := authMiddleware(cfg.AdminAPIKey, cfg.SendAPIKey, true)
+	authFailures := newAuthFailureLimiter(cfg.AuthFailureLimit)
+	adminOnly := authMiddleware(cfg.AdminAPIKey, cfg.SendAPIKey, false, authFailures, logger)
+	adminOrSend := authMiddleware(cfg.AdminAPIKey, cfg.SendAPIKey, true, authFailures, logger)
 	rateLimit := rateLimitMiddleware(cfg.RateLimitRPS, cfg.RateLimitBurst)
 
 	// Rate limiting runs after authentication so the bucket is keyed by auth

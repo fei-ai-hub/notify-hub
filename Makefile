@@ -3,7 +3,7 @@ VERSION ?= 0.1.0
 GO      ?= go
 PYTHON  ?= python3
 
-.PHONY: build run test fmt vet check test-e2e test-e2e-build docker-build up down logs clean
+.PHONY: build run test test-race fmt vet vulncheck check test-e2e test-e2e-build docker-build up down logs clean
 
 build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o bin/$(APP) ./cmd/notify-hub
@@ -14,11 +14,17 @@ run:
 test:
 	$(GO) test ./...
 
+test-race:
+	CGO_ENABLED=1 $(GO) test -race ./...
+
 fmt:
 	gofmt -w .
 
 vet:
 	$(GO) vet ./...
+
+vulncheck:
+	$(GO) run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
 check: fmt vet test
 

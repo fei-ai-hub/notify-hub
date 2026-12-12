@@ -31,18 +31,29 @@ func (h *Handlers) sendNotification(c *gin.Context) {
 		return
 	}
 
-	notification, err := h.service.Send(c.Request.Context(), service.SendInput{
+	input := service.SendInput{
 		Title:          req.Title,
 		Content:        req.Content,
 		Severity:       model.Severity(strings.TrimSpace(req.Severity)),
 		Metadata:       req.Metadata,
 		Channels:       req.Channels,
 		IdempotencyKey: c.GetHeader("Idempotency-Key"),
-	})
+	}
+	if c.GetString(authScopeKey) == authScopeSend {
+		input.AllowedChannels = h.sendAllowedChannels
+	}
+	notification, err := h.service.Send(c.Request.Context(), input)
 	if err != nil {
 		h.serviceError(c, err)
 		return
 	}
+	h.logger.Info("notification sent",
+		"notification_id", notification.ID,
+		"auth_scope", c.GetString(authScopeKey),
+		"status", notification.Status,
+		"deliveries", len(notification.Deliveries),
+		"client_ip", c.ClientIP(),
+		"request_id", requestIDFrom(c))
 	c.Header("Location", "/api/v1/notifications/"+notification.ID)
 	c.JSON(http.StatusCreated, notificationForScope(c, notification))
 }

@@ -567,6 +567,39 @@ func (s *SQLiteStore) RecoverInterrupted(ctx context.Context, finishedAt time.Ti
 	return len(notificationIDs), nil
 }
 
+// PurgeNotificationsBefore deletes notifications created before cutoff and
+// their deliveries. It returns the number of notifications removed.
+func (s *SQLiteStore) PurgeNotificationsBefore(ctx context.Context, cutoff time.Time) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin retention transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	formattedCutoff := formatTimestamp(cutoff)
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM deliveries
+		WHERE notification_id IN (SELECT id FROM notifications WHERE created_at < ?)`,
+		formattedCutoff,
+	); err != nil {
+		return 0, fmt.Errorf("delete expired deliveries: %w", err)
+	}
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM notifications WHERE created_at < ?`, formattedCutoff)
+	if err != nil {
+		return 0, fmt.Errorf("delete expired notifications: %w", err)
+	}
+	removed, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("delete expired notifications: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit retention: %w", err)
+	}
+	return removed, nil
+}
+
 func scanChannel(scanner interface{ Scan(dest ...any) error }) (*model.Channel, error) {
 	var (
 		channel   model.Channel

@@ -177,6 +177,20 @@ func TestWebhookRedirectRejectsSchemeDowngrade(t *testing.T) {
 	}
 }
 
+func TestWebhookConfigRejectsInvalidHeaders(t *testing.T) {
+	tests := []string{
+		`{"url":"https://example.com","headers":{"Bad Header":"value"}}`,
+		`{"url":"https://example.com","headers":{"X-Test":"line\r\nbreak"}}`,
+		`{"url":"https://example.com","headers":{"Host":"evil.example"}}`,
+		`{"url":"https://example.com","headers":{"Content-Length":"10"}}`,
+	}
+	for _, raw := range tests {
+		if _, err := parseWebhookConfig(json.RawMessage(raw)); err == nil {
+			t.Errorf("parseWebhookConfig(%s) error = nil, want error", raw)
+		}
+	}
+}
+
 func TestWebhookConfigValidation(t *testing.T) {
 	tests := []struct {
 		name    string

@@ -13,8 +13,9 @@ import (
 
 // Handlers holds HTTP dependencies.
 type Handlers struct {
-	service *service.Service
-	logger  *slog.Logger
+	service             *service.Service
+	logger              *slog.Logger
+	sendAllowedChannels []string
 }
 
 func (h *Handlers) serviceError(c *gin.Context, err error) {
@@ -24,6 +25,8 @@ func (h *Handlers) serviceError(c *gin.Context, err error) {
 		errors.Is(err, service.ErrChannelUnavailable),
 		errors.Is(err, service.ErrNoEnabledChannels):
 		respondError(c, http.StatusBadRequest, "invalid_request", err.Error())
+	case errors.Is(err, service.ErrChannelForbidden):
+		respondError(c, http.StatusForbidden, "forbidden", err.Error())
 	case errors.Is(err, store.ErrNotFound):
 		respondError(c, http.StatusNotFound, "not_found", "resource not found")
 	case errors.Is(err, service.ErrIdempotencyConflict):

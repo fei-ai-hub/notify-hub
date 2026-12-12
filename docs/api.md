@@ -14,7 +14,7 @@ X-API-Key: <NOTIFY_API_KEY>
 Authorization: Bearer <NOTIFY_API_KEY>
 ```
 
-`NOTIFY_API_KEY` / `NOTIFY_ADMIN_API_KEY` 是管理员密钥，可访问全部接口。可选的 `NOTIFY_SEND_API_KEY` 只能调用 `POST /notifications`；访问渠道管理、通知列表或通知详情返回 `403`。
+`NOTIFY_API_KEY` / `NOTIFY_ADMIN_API_KEY` 是管理员密钥，可访问全部接口。可选的 `NOTIFY_SEND_API_KEY` 只能调用 `POST /notifications`；访问渠道管理、通知列表或通知详情返回 `403`。如果配置了 `NOTIFY_SEND_ALLOWED_CHANNELS`，发送密钥只能使用列表中的渠道（ID 或名称），指定其他渠道或广播到未授权渠道返回 `403`。
 
 未提供或密钥错误返回 `401`。
 
@@ -26,6 +26,7 @@ Authorization: Bearer <NOTIFY_API_KEY>
 - 未知 JSON 字段会被拒绝并返回 `400`，避免拼写错误导致意外行为；`404` / `405` 也返回统一 JSON 错误格式
 - 空渠道列表返回 `{"items":[]}`
 - 所有 `/api/v1` 接口在鉴权后按管理员密钥/发送密钥分别限流。超过限制返回 `429`，并带 `Retry-After` 头。可通过 `NOTIFY_RATE_LIMIT_RPS` / `NOTIFY_RATE_LIMIT_BURST` 调整，`RPS=0` 关闭
+- 同一客户端 IP 连续鉴权失败会触发独立限流（默认每分钟 10 次），超限返回 `429 too_many_auth_failures`；已通过鉴权的请求不会被该限制阻断
 - 错误格式：
 
 ```json
@@ -43,11 +44,11 @@ Authorization: Bearer <NOTIFY_API_KEY>
 | --- | --- |
 | `400` | 参数或渠道配置校验失败 |
 | `401` | API Key 缺失或错误 |
-| `403` | 发送密钥访问了仅管理员可用的接口 |
+| `403` | 发送密钥访问了仅管理员可用的接口，或使用了未授权的渠道 |
 | `404` | 资源不存在 |
 | `409` | 渠道名称冲突，或 `Idempotency-Key` 被用于不同的请求内容 |
 | `413` | 请求体过大 |
-| `429` | 超过请求速率限制 |
+| `429` | 超过请求速率限制，或同一 IP 的鉴权失败次数过多 |
 | `500` | 服务内部错误 |
 
 ## 健康检查
@@ -111,6 +112,9 @@ Authorization: Bearer <NOTIFY_API_KEY>
 - `type` 必填，创建后不可修改
 - `enabled` 可选，默认 `true`
 - `config` 必填，按渠道类型校验；渠道配置内的未知字段同样返回 `400`
+- Webhook 自定义 `headers` 会校验名称和值，并禁止覆盖 `Host`、`Content-Length` 等客户端管理的头
+- 配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 后，Webhook URL 的主机必须在白名单内，否则创建/更新返回 `400`
+- 邮件 `username` 和 `password` 必须同时设置；`tls_mode=none` 时只有 localhost 允许带认证，避免凭据明文外发
 
 成功返回 `201 Created` 和渠道对象，`Location` 头指向新资源。名称重复返回 `409`。
 
@@ -180,6 +184,8 @@ Authorization: Bearer <NOTIFY_API_KEY>
 
 服务启动时会收尾上次进程遗留的 `processing` 通知，并修复任何仍包含 `pending` 投递的通知：`pending` 投递标记为 `failed` 并写入中断原因，通知状态根据已完成的投递重新汇总为 `success` / `partial` / `failed`。这些记录不会自动重新投递。
 
+通知和投递记录默认保留 30 天，由 `NOTIFY_RETENTION_DAYS` 控制（`0` 表示永久保留）。服务启动时及之后每天清理一次过期记录；清理会同时删除对应的幂等键。升级前已存在的历史数据同样受该策略影响，需要保留时请先设为 `0`。
+
 ### `POST /notifications`
 
 ```json
@@ -207,6 +213,7 @@ Authorization: Bearer <NOTIFY_API_KEY>
 - 最多指定 100 个渠道，重复目标自动去重
 - 指定已禁用的渠道返回 `400`
 - 没有任何可用渠道返回 `400`
+- 发送密钥配置了 `NOTIFY_SEND_ALLOWED_CHANNELS` 时，只能使用列表中的渠道；未指定 `channels` 时只广播到其中已启用的渠道，没有可用渠道返回 `403`
 
 请求会等待投递完成，返回 `201 Created` 和最终通知对象，`Location` 指向通知详情。渠道投递并发执行，整体受 `NOTIFY_DISPATCH_TIMEOUT` 限制；所有通知共用的并发出站投递数受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 限制。
 

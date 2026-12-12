@@ -334,6 +334,33 @@ class Suite:
         self.check("非法 Webhook URL 返回 400", status == 400, str(status))
 
         status, _, _ = self.create_channel(
+            f"bad-header-{self.suffix}",
+            "webhook",
+            {
+                "url": f"http://{mock_host}:{self.mocks.http_port}/ok",
+                "headers": {"Bad Header": "value"},
+            },
+        )
+        self.check("非法 Webhook 请求头返回 400", status == 400, str(status))
+
+        status, _, _ = self.create_channel(
+            f"bad-email-auth-{self.suffix}",
+            "email",
+            {
+                "host": "smtp.example.com",
+                "port": 587,
+                "username": "notify",
+                "password": "secret",
+                "from": "notify@example.com",
+                "to": ["ops@example.com"],
+                "tls_mode": "none",
+            },
+        )
+        self.check(
+            "tls_mode=none 配认证返回 400", status == 400, str(status)
+        )
+
+        status, _, _ = self.create_channel(
             f"bad-email-{self.suffix}",
             "email",
             {

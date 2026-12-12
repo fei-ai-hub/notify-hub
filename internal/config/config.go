@@ -26,6 +26,10 @@ type Config struct {
 	TrustedProxies  []string
 
 	MaxConcurrentDeliveries int
+	RetentionDays           int
+	AuthFailureLimit        int
+	SendAllowedChannels     []string
+	WebhookAllowedHosts     []string
 }
 
 // Load reads configuration from environment variables and applies defaults.
@@ -40,6 +44,10 @@ func Load() (Config, error) {
 	}
 	if sendKey != "" && sendKey == adminKey {
 		return Config{}, fmt.Errorf("NOTIFY_SEND_API_KEY must be different from the admin API key")
+	}
+	sendAllowedChannels := parseList(getenv("NOTIFY_SEND_ALLOWED_CHANNELS", ""))
+	if len(sendAllowedChannels) > 0 && sendKey == "" {
+		return Config{}, fmt.Errorf("NOTIFY_SEND_ALLOWED_CHANNELS requires NOTIFY_SEND_API_KEY")
 	}
 
 	cfg := Config{
@@ -127,7 +135,47 @@ func Load() (Config, error) {
 	}
 	cfg.MaxConcurrentDeliveries = maxConcurrent
 
+	retentionDays, err := strconv.Atoi(strings.TrimSpace(getenv("NOTIFY_RETENTION_DAYS", "30")))
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid NOTIFY_RETENTION_DAYS: %w", err)
+	}
+	if retentionDays < 0 || retentionDays > 3650 {
+		return Config{}, fmt.Errorf("NOTIFY_RETENTION_DAYS must be between 0 and 3650")
+	}
+	cfg.RetentionDays = retentionDays
+
+	authFailureLimit, err := strconv.Atoi(strings.TrimSpace(getenv("NOTIFY_AUTH_FAILURE_LIMIT", "10")))
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid NOTIFY_AUTH_FAILURE_LIMIT: %w", err)
+	}
+	if authFailureLimit < 0 || authFailureLimit > 10000 {
+		return Config{}, fmt.Errorf("NOTIFY_AUTH_FAILURE_LIMIT must be between 0 and 10000")
+	}
+	cfg.AuthFailureLimit = authFailureLimit
+
+	cfg.SendAllowedChannels = sendAllowedChannels
+	cfg.WebhookAllowedHosts = parseList(getenv("NOTIFY_WEBHOOK_ALLOWED_HOSTS", ""))
+
 	return cfg, nil
+}
+
+// parseList splits a comma-separated environment variable and removes empty
+// and duplicate entries.
+func parseList(raw string) []string {
+	var values []string
+	seen := make(map[string]struct{})
+	for _, part := range strings.Split(raw, ",") {
+		value := strings.TrimSpace(part)
+		if value == "" {
+			continue
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		values = append(values, value)
+	}
+	return values
 }
 
 func parseFloat(key, fallback string) (float64, error) {

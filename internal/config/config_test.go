@@ -22,6 +22,10 @@ var configEnvKeys = []string{
 	"NOTIFY_RATE_LIMIT_BURST",
 	"NOTIFY_TRUSTED_PROXIES",
 	"NOTIFY_MAX_CONCURRENT_DELIVERIES",
+	"NOTIFY_RETENTION_DAYS",
+	"NOTIFY_AUTH_FAILURE_LIMIT",
+	"NOTIFY_SEND_ALLOWED_CHANNELS",
+	"NOTIFY_WEBHOOK_ALLOWED_HOSTS",
 }
 
 func clearConfigEnv(t *testing.T) {
@@ -68,6 +72,15 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.MaxConcurrentDeliveries != 64 {
 		t.Fatalf("MaxConcurrentDeliveries = %d, want 64", cfg.MaxConcurrentDeliveries)
 	}
+	if cfg.RetentionDays != 30 {
+		t.Fatalf("RetentionDays = %d, want 30", cfg.RetentionDays)
+	}
+	if cfg.AuthFailureLimit != 10 {
+		t.Fatalf("AuthFailureLimit = %d, want 10", cfg.AuthFailureLimit)
+	}
+	if len(cfg.SendAllowedChannels) != 0 || len(cfg.WebhookAllowedHosts) != 0 {
+		t.Fatalf("unexpected allowlists: send=%v webhook=%v", cfg.SendAllowedChannels, cfg.WebhookAllowedHosts)
+	}
 }
 
 func TestLoadRateLimitAndTrustedProxies(t *testing.T) {
@@ -97,6 +110,33 @@ func TestLoadRateLimitAndTrustedProxies(t *testing.T) {
 	}
 	if cfg.RateLimitRPS != 0 || cfg.RateLimitBurst != 0 {
 		t.Fatalf("disabled rate limit = %v/%d, want 0/0", cfg.RateLimitRPS, cfg.RateLimitBurst)
+	}
+}
+
+func TestLoadRetentionAndAllowlists(t *testing.T) {
+	clearConfigEnv(t)
+	t.Setenv("NOTIFY_API_KEY", "admin-key")
+	t.Setenv("NOTIFY_SEND_API_KEY", "send-key")
+	t.Setenv("NOTIFY_RETENTION_DAYS", "0")
+	t.Setenv("NOTIFY_AUTH_FAILURE_LIMIT", "25")
+	t.Setenv("NOTIFY_SEND_ALLOWED_CHANNELS", "log, mail, log")
+	t.Setenv("NOTIFY_WEBHOOK_ALLOWED_HOSTS", "hooks.example.com, *.internal.example, 10.0.0.0/8")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.RetentionDays != 0 {
+		t.Fatalf("RetentionDays = %d, want 0", cfg.RetentionDays)
+	}
+	if cfg.AuthFailureLimit != 25 {
+		t.Fatalf("AuthFailureLimit = %d, want 25", cfg.AuthFailureLimit)
+	}
+	if strings.Join(cfg.SendAllowedChannels, ",") != "log,mail" {
+		t.Fatalf("SendAllowedChannels = %v", cfg.SendAllowedChannels)
+	}
+	if strings.Join(cfg.WebhookAllowedHosts, ",") != "hooks.example.com,*.internal.example,10.0.0.0/8" {
+		t.Fatalf("WebhookAllowedHosts = %v", cfg.WebhookAllowedHosts)
 	}
 }
 
@@ -192,6 +232,26 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 			name:    "too many concurrent deliveries",
 			env:     map[string]string{"NOTIFY_MAX_CONCURRENT_DELIVERIES": "5000"},
 			wantErr: "between 1 and 4096",
+		},
+		{
+			name:    "negative retention",
+			env:     map[string]string{"NOTIFY_RETENTION_DAYS": "-1"},
+			wantErr: "NOTIFY_RETENTION_DAYS",
+		},
+		{
+			name:    "invalid auth failure limit",
+			env:     map[string]string{"NOTIFY_AUTH_FAILURE_LIMIT": "often"},
+			wantErr: "NOTIFY_AUTH_FAILURE_LIMIT",
+		},
+		{
+			name:    "negative auth failure limit",
+			env:     map[string]string{"NOTIFY_AUTH_FAILURE_LIMIT": "-1"},
+			wantErr: "NOTIFY_AUTH_FAILURE_LIMIT",
+		},
+		{
+			name:    "send allowlist without send key",
+			env:     map[string]string{"NOTIFY_SEND_ALLOWED_CHANNELS": "log"},
+			wantErr: "requires NOTIFY_SEND_API_KEY",
 		},
 	}
 

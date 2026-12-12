@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -58,7 +59,10 @@ func accessLogMiddleware(logger *slog.Logger) gin.HandlerFunc {
 	}
 }
 
-func authMiddleware(adminKey, sendKey string, allowSend bool) gin.HandlerFunc {
+func authMiddleware(adminKey, sendKey string, allowSend bool, authFailures *authFailureLimiter, logger *slog.Logger) gin.HandlerFunc {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	if adminKey == "" && sendKey == "" {
 		return func(c *gin.Context) {
 			c.Set(authScopeKey, authScopeAdmin)
@@ -75,6 +79,9 @@ func authMiddleware(adminKey, sendKey string, allowSend bool) gin.HandlerFunc {
 	}
 
 	return func(c *gin.Context) {
+		clientIP := c.ClientIP()
+		now := time.Now()
+
 		provided := apiKeyFromRequest(c)
 		providedHash := sha256.Sum256([]byte(provided))
 
@@ -83,14 +90,33 @@ func authMiddleware(adminKey, sendKey string, allowSend bool) gin.HandlerFunc {
 
 		switch {
 		case adminMatch:
+			authFailures.reset(clientIP)
 			c.Set(authScopeKey, authScopeAdmin)
 			c.Next()
 		case allowSend && sendMatch:
+			authFailures.reset(clientIP)
 			c.Set(authScopeKey, authScopeSend)
 			c.Next()
 		case sendMatch:
+			logger.Warn("authorization denied",
+				"client_ip", clientIP,
+				"path", c.Request.URL.Path,
+				"request_id", requestIDFrom(c),
+				"reason", "send key is not allowed on this endpoint")
 			respondError(c, http.StatusForbidden, "forbidden", "API key does not have permission for this endpoint")
 		default:
+			// Valid keys are never throttled here: a client sharing a NAT or
+			// reverse-proxy address must not be able to lock out its peers.
+			if authFailures.blocked(clientIP, now) {
+				c.Header("Retry-After", strconv.Itoa(authFailures.retryAfterSeconds()))
+				respondError(c, http.StatusTooManyRequests, "too_many_auth_failures", "too many failed authentication attempts")
+				return
+			}
+			authFailures.recordFailure(clientIP, now)
+			logger.Warn("authentication failed",
+				"client_ip", clientIP,
+				"path", c.Request.URL.Path,
+				"request_id", requestIDFrom(c))
 			respondError(c, http.StatusUnauthorized, "unauthorized", "missing or invalid API key")
 		}
 	}

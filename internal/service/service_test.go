@@ -149,6 +149,85 @@ func TestSendLimitsConcurrentDeliveries(t *testing.T) {
 	}
 }
 
+func TestSendRestrictsAllowedChannels(t *testing.T) {
+	svc, _ := newTestService(t, 2*time.Second)
+
+	createLog := func(name string) *model.Channel {
+		t.Helper()
+		created, err := svc.CreateChannel(t.Context(), service.ChannelInput{
+			Name:   name,
+			Type:   model.ChannelTypeLog,
+			Config: json.RawMessage(`{"level":"info"}`),
+		})
+		if err != nil {
+			t.Fatalf("create channel %s: %v", name, err)
+		}
+		return created
+	}
+	allowed := createLog("allowed")
+	blocked := createLog("blocked")
+
+	if _, err := svc.Send(t.Context(), service.SendInput{
+		Title:           "forbidden",
+		Content:         "explicit target",
+		Channels:        []string{blocked.ID},
+		AllowedChannels: []string{allowed.ID},
+	}); !errors.Is(err, service.ErrChannelForbidden) {
+		t.Fatalf("explicit forbidden channel error = %v, want ErrChannelForbidden", err)
+	}
+
+	notification, err := svc.Send(t.Context(), service.SendInput{
+		Title:           "broadcast",
+		Content:         "only allowed channels",
+		AllowedChannels: []string{allowed.Name},
+	})
+	if err != nil {
+		t.Fatalf("broadcast: %v", err)
+	}
+	if len(notification.Deliveries) != 1 || notification.Deliveries[0].ChannelName != "allowed" {
+		t.Fatalf("broadcast deliveries = %+v, want only allowed", notification.Deliveries)
+	}
+
+	if _, err := svc.Send(t.Context(), service.SendInput{
+		Title:           "none",
+		Content:         "no allowed channels",
+		AllowedChannels: []string{"missing"},
+	}); !errors.Is(err, service.ErrChannelForbidden) {
+		t.Fatalf("broadcast without allowed channels error = %v, want ErrChannelForbidden", err)
+	}
+}
+
+func TestPurgeExpired(t *testing.T) {
+	svc, _ := newTestService(t, 2*time.Second)
+	createTestChannel(t, svc, "log", json.RawMessage(`{"level":"info"}`))
+
+	if _, err := svc.Send(t.Context(), service.SendInput{
+		Title:    "fresh",
+		Content:  "must not be purged",
+		Channels: []string{"log"},
+	}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+
+	removed, err := svc.PurgeExpired(t.Context(), 0)
+	if err != nil || removed != 0 {
+		t.Fatalf("PurgeExpired(0) = %d, %v; want 0, nil", removed, err)
+	}
+
+	removed, err = svc.PurgeExpired(t.Context(), time.Hour)
+	if err != nil {
+		t.Fatalf("PurgeExpired(1h) error = %v", err)
+	}
+	if removed != 0 {
+		t.Fatalf("PurgeExpired(1h) removed = %d, want 0", removed)
+	}
+
+	_, total, err := svc.ListNotifications(t.Context(), model.NotificationFilter{})
+	if err != nil || total != 1 {
+		t.Fatalf("total = %d, err = %v; want 1", total, err)
+	}
+}
+
 func TestSendIsIdempotent(t *testing.T) {
 	svc, _ := newTestService(t, 2*time.Second)
 	createTestChannel(t, svc, "log", json.RawMessage(`{"level":"info"}`))
