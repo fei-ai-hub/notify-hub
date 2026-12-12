@@ -22,7 +22,10 @@ import (
 //go:embed migrations/*.sql
 var migrationFS embed.FS
 
-const timestampLayout = time.RFC3339Nano
+// timestampLayout uses a fixed number of fractional digits so that SQLite
+// string ordering matches chronological ordering. parseTimestamp still accepts
+// the variable-width RFC 3339 format written by older versions.
+const timestampLayout = "2006-01-02T15:04:05.000000000Z07:00"
 
 // SQLiteStore implements Store on top of SQLite.
 type SQLiteStore struct {
@@ -66,7 +69,24 @@ func Open(ctx context.Context, path string) (*SQLiteStore, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate database: %w", err)
 	}
+	// SQLite creates the database and WAL/SHM files using the process umask.
+	// Tighten them because channel configs can contain SMTP passwords and
+	// webhook credentials.
+	if err := chmodDatabaseFiles(absPath); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return s, nil
+}
+
+func chmodDatabaseFiles(path string) error {
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		err := os.Chmod(path+suffix, 0o600)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("restrict permissions on %s: %w", path+suffix, err)
+		}
+	}
+	return nil
 }
 
 func buildDSN(absPath string) (string, error) {
@@ -139,6 +159,12 @@ func (s *SQLiteStore) Close() error {
 	return s.db.Close()
 }
 
+// Ping verifies that the database can execute a query.
+func (s *SQLiteStore) Ping(ctx context.Context) error {
+	var one int
+	return s.db.QueryRowContext(ctx, `SELECT 1`).Scan(&one)
+}
+
 // CreateChannel inserts a channel.
 func (s *SQLiteStore) CreateChannel(ctx context.Context, channel *model.Channel) error {
 	_, err := s.db.ExecContext(ctx, `
@@ -195,7 +221,7 @@ func (s *SQLiteStore) ListChannels(ctx context.Context) ([]model.Channel, error)
 	}
 	defer rows.Close()
 
-	var channels []model.Channel
+	channels := make([]model.Channel, 0)
 	for rows.Next() {
 		channel, err := scanChannel(rows)
 		if err != nil {
@@ -260,14 +286,16 @@ func (s *SQLiteStore) CreateNotification(ctx context.Context, notification *mode
 	defer tx.Rollback()
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO notifications (id, title, content, severity, metadata, status, created_at, finished_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
+		INSERT INTO notifications (id, title, content, severity, metadata, status, idempotency_key, idempotency_fingerprint, created_at, finished_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
 		notification.ID,
 		notification.Title,
 		notification.Content,
 		string(notification.Severity),
 		jsonOrEmpty(notification.Metadata),
 		string(notification.Status),
+		nullableString(notification.IdempotencyKey),
+		nullableString(notification.IdempotencyFingerprint),
 		formatTimestamp(notification.CreatedAt),
 	); err != nil {
 		return fmt.Errorf("insert notification: %w", err)
@@ -276,13 +304,14 @@ func (s *SQLiteStore) CreateNotification(ctx context.Context, notification *mode
 	for _, delivery := range deliveries {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO deliveries
-				(id, notification_id, channel_id, channel_name, channel_type, status, error, created_at, finished_at)
-			VALUES (?, ?, ?, ?, ?, ?, '', ?, NULL)`,
+				(id, notification_id, channel_id, channel_name, channel_type, channel_config, status, error, created_at, finished_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, NULL)`,
 			delivery.ID,
 			delivery.NotificationID,
 			delivery.ChannelID,
 			delivery.ChannelName,
 			string(delivery.ChannelType),
+			jsonOrEmpty(delivery.ChannelConfig),
 			string(delivery.Status),
 			formatTimestamp(delivery.CreatedAt),
 		); err != nil {
@@ -311,7 +340,7 @@ func (s *SQLiteStore) GetNotification(ctx context.Context, id string) (*model.No
 	}
 
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, notification_id, channel_id, channel_name, channel_type, status, error, created_at, finished_at
+		SELECT id, notification_id, channel_id, channel_name, channel_type, channel_config, status, error, created_at, finished_at
 		FROM deliveries WHERE notification_id = ? ORDER BY created_at, id`, id)
 	if err != nil {
 		return nil, fmt.Errorf("list deliveries: %w", err)
@@ -328,6 +357,28 @@ func (s *SQLiteStore) GetNotification(ctx context.Context, id string) (*model.No
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("list deliveries: %w", err)
 	}
+	return notification, nil
+}
+
+// GetNotificationByIdempotencyKey finds a notification by its idempotency key.
+func (s *SQLiteStore) GetNotificationByIdempotencyKey(ctx context.Context, key string) (*model.Notification, error) {
+	var (
+		id          string
+		fingerprint string
+	)
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, COALESCE(idempotency_fingerprint, '') FROM notifications WHERE idempotency_key = ?`, key).Scan(&id, &fingerprint)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get notification by idempotency key: %w", err)
+	}
+	notification, err := s.GetNotification(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	notification.IdempotencyFingerprint = fingerprint
 	return notification, nil
 }
 
@@ -484,12 +535,13 @@ func scanNotification(scanner interface{ Scan(dest ...any) error }) (*model.Noti
 
 func scanDelivery(scanner interface{ Scan(dest ...any) error }) (*model.Delivery, error) {
 	var (
-		delivery     model.Delivery
-		channelType  string
-		status       string
-		createdAt    string
-		finishedAt   sql.NullString
-		errorMessage string
+		delivery      model.Delivery
+		channelType   string
+		channelConfig string
+		status        string
+		createdAt     string
+		finishedAt    sql.NullString
+		errorMessage  string
 	)
 	if err := scanner.Scan(
 		&delivery.ID,
@@ -497,6 +549,7 @@ func scanDelivery(scanner interface{ Scan(dest ...any) error }) (*model.Delivery
 		&delivery.ChannelID,
 		&delivery.ChannelName,
 		&channelType,
+		&channelConfig,
 		&status,
 		&errorMessage,
 		&createdAt,
@@ -505,6 +558,7 @@ func scanDelivery(scanner interface{ Scan(dest ...any) error }) (*model.Delivery
 		return nil, err
 	}
 	delivery.ChannelType = model.ChannelType(channelType)
+	delivery.ChannelConfig = json.RawMessage(channelConfig)
 	delivery.Status = model.DeliveryStatus(status)
 	delivery.Error = errorMessage
 	delivery.CreatedAt = parseTimestamp(createdAt)
@@ -519,7 +573,10 @@ func formatTimestamp(t time.Time) string {
 func parseTimestamp(value string) time.Time {
 	t, err := time.Parse(timestampLayout, value)
 	if err != nil {
-		return time.Time{}
+		t, err = time.Parse(time.RFC3339Nano, value)
+		if err != nil {
+			return time.Time{}
+		}
 	}
 	return t.UTC()
 }
@@ -540,6 +597,13 @@ func jsonOrEmpty(raw json.RawMessage) string {
 		return "{}"
 	}
 	return string(raw)
+}
+
+func nullableString(value string) any {
+	if value == "" {
+		return nil
+	}
+	return value
 }
 
 func boolToInt(v bool) int {

@@ -4,7 +4,7 @@
 
 ## 鉴权
 
-除 `GET /healthz` 外，所有接口都需要 API Key。支持两种请求头：
+除 `GET /healthz` 和 `GET /readyz` 外，所有接口都需要 API Key。支持两种请求头：
 
 ```http
 X-API-Key: <NOTIFY_API_KEY>
@@ -14,12 +14,16 @@ X-API-Key: <NOTIFY_API_KEY>
 Authorization: Bearer <NOTIFY_API_KEY>
 ```
 
+`NOTIFY_API_KEY` / `NOTIFY_ADMIN_API_KEY` 是管理员密钥，可访问全部接口。可选的 `NOTIFY_SEND_API_KEY` 只能调用 `POST /notifications` 和 `GET /notifications/{id}`；访问渠道管理或通知列表返回 `403`。
+
 未提供或密钥错误返回 `401`。
 
 ## 通用约定
 
 - 请求和响应均为 JSON，时间使用 RFC 3339 UTC 格式
 - 请求体上限 1 MiB
+- 未知 JSON 字段会被拒绝并返回 `400`，避免拼写错误导致意外行为；`404` / `405` 也返回统一 JSON 错误格式
+- 空渠道列表返回 `{"items":[]}`
 - 错误格式：
 
 ```json
@@ -37,8 +41,9 @@ Authorization: Bearer <NOTIFY_API_KEY>
 | --- | --- |
 | `400` | 参数或渠道配置校验失败 |
 | `401` | API Key 缺失或错误 |
+| `403` | 发送密钥访问了仅管理员可用的接口 |
 | `404` | 资源不存在 |
-| `409` | 渠道名称冲突 |
+| `409` | 渠道名称冲突，或 `Idempotency-Key` 被用于不同的请求内容 |
 | `413` | 请求体过大 |
 | `500` | 服务内部错误 |
 
@@ -46,10 +51,18 @@ Authorization: Bearer <NOTIFY_API_KEY>
 
 ### `GET /healthz`
 
-无需鉴权。
+无需鉴权，仅表示进程存活。
 
 ```json
 {"status": "ok"}
+```
+
+### `GET /readyz`
+
+无需鉴权，检查 SQLite 是否可用。数据库不可用时返回 `503`，Compose healthcheck 使用该接口。
+
+```json
+{"status": "ready"}
 ```
 
 ## 渠道
@@ -69,6 +82,8 @@ Authorization: Bearer <NOTIFY_API_KEY>
 ```
 
 `type` 支持 `webhook`、`email`、`log`。配置字段见 [README](../README.md#渠道配置)。
+
+响应中的 `config` 会隐藏敏感值：邮件 `password`、Webhook `headers` 的所有值都显示为 `***`。其他字段原样返回。
 
 ### `GET /channels`
 
@@ -92,7 +107,7 @@ Authorization: Bearer <NOTIFY_API_KEY>
 - `name` 必填且唯一，最长 100 个字符
 - `type` 必填，创建后不可修改
 - `enabled` 可选，默认 `true`
-- `config` 必填，按渠道类型校验
+- `config` 必填，按渠道类型校验；渠道配置内的未知字段同样返回 `400`
 
 成功返回 `201 Created` 和渠道对象，`Location` 头指向新资源。名称重复返回 `409`。
 
@@ -113,12 +128,13 @@ Authorization: Bearer <NOTIFY_API_KEY>
 ```
 
 - 修改 `config` 时按原渠道类型重新校验
+- 敏感字段保留旧值：省略 `password` / `headers`，或把值原样回传 `***`；其他字段按整体替换处理
 - 试图修改 `type` 返回 `400`
 - 成功返回更新后的渠道对象
 
 ### `DELETE /channels/{id}`
 
-成功返回 `204 No Content`。历史投递记录保留渠道名称和类型快照。
+成功返回 `204 No Content`。历史投递记录保留渠道名称、类型和脱敏配置快照。
 
 ## 通知
 
@@ -141,6 +157,7 @@ Authorization: Bearer <NOTIFY_API_KEY>
       "channel_id": "0199c0a1-...",
       "channel_name": "ops-webhook",
       "channel_type": "webhook",
+      "channel_config": {"url": "https://example.com/hook", "headers": {"Authorization": "***"}},
       "status": "success",
       "created_at": "2026-12-10T12:00:00Z",
       "finished_at": "2026-12-10T12:00:01Z"
@@ -156,7 +173,7 @@ Authorization: Bearer <NOTIFY_API_KEY>
 - `partial`：部分渠道成功
 - `failed`：全部渠道失败
 
-投递记录 `status` 为 `pending`、`success` 或 `failed`，失败时包含 `error`。
+投递记录 `status` 为 `pending`、`success` 或 `failed`，失败时包含 `error`。`channel_config` 是投递时的脱敏配置快照，渠道后续修改或删除后仍可追溯当时的 URL、收件人等目标信息。该字段只返回给管理员密钥；使用 `NOTIFY_SEND_API_KEY` 调用 `POST /notifications` 或 `GET /notifications/{id}` 时，`deliveries` 中不包含 `channel_config`。
 
 ### `POST /notifications`
 
@@ -188,6 +205,16 @@ Authorization: Bearer <NOTIFY_API_KEY>
 
 请求会等待投递完成，返回 `201 Created` 和最终通知对象，`Location` 指向通知详情。渠道投递并发执行，整体受 `NOTIFY_DISPATCH_TIMEOUT` 限制。
 
+可选请求头：
+
+```http
+Idempotency-Key: deploy-2026-12-10-api
+```
+
+相同 key 且请求内容相同的重复请求不会重复发送，而是返回首次创建的通知。key 最长 200 个字符。若同一 key 用于不同的标题、内容、严重级别、metadata 或渠道列表，返回 `409`（`idempotency_conflict`），避免把旧通知误当成新请求的结果。升级前创建的历史通知没有内容指纹，仍按“返回首次通知”处理。
+
+未知字段（例如把 `channels` 拼成 `chanels`）返回 `400`，不会被静默忽略。
+
 ### `GET /notifications`
 
 查询参数：
@@ -212,7 +239,7 @@ Authorization: Bearer <NOTIFY_API_KEY>
 
 ### `GET /notifications/{id}`
 
-返回包含 `deliveries` 的通知详情；不存在返回 `404`。
+返回包含 `deliveries` 的通知详情；不存在返回 `404`。发送密钥可调用该接口，但响应中不包含 `channel_config` 快照。
 
 ## curl 示例
 

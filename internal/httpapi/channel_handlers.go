@@ -17,7 +17,7 @@ func (h *Handlers) listChannels(c *gin.Context) {
 		h.serviceError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"items": channels})
+	c.JSON(http.StatusOK, gin.H{"items": newChannelViews(channels)})
 }
 
 func (h *Handlers) createChannel(c *gin.Context) {
@@ -43,7 +43,7 @@ func (h *Handlers) createChannel(c *gin.Context) {
 		return
 	}
 	c.Header("Location", "/api/v1/channels/"+created.ID)
-	c.JSON(http.StatusCreated, created)
+	c.JSON(http.StatusCreated, newChannelView(created))
 }
 
 func (h *Handlers) getChannel(c *gin.Context) {
@@ -52,7 +52,7 @@ func (h *Handlers) getChannel(c *gin.Context) {
 		h.serviceError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, channel)
+	c.JSON(http.StatusOK, newChannelView(channel))
 }
 
 func (h *Handlers) updateChannel(c *gin.Context) {
@@ -82,7 +82,7 @@ func (h *Handlers) updateChannel(c *gin.Context) {
 		h.serviceError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, updated)
+	c.JSON(http.StatusOK, newChannelView(updated))
 }
 
 func (h *Handlers) deleteChannel(c *gin.Context) {

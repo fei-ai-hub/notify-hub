@@ -18,15 +18,18 @@ const (
 )
 
 type webhookConfig struct {
-	URL            string            `json:"url"`
-	Method         string            `json:"method"`
-	Headers        map[string]string `json:"headers"`
-	TimeoutSeconds int               `json:"timeout_seconds"`
+	URL             string            `json:"url"`
+	Method          string            `json:"method"`
+	Headers         map[string]string `json:"headers"`
+	TimeoutSeconds  int               `json:"timeout_seconds"`
+	FollowRedirects bool              `json:"follow_redirects"`
+
+	host string
 }
 
 func parseWebhookConfig(raw json.RawMessage) (webhookConfig, error) {
 	var cfg webhookConfig
-	if err := json.Unmarshal(raw, &cfg); err != nil {
+	if err := decodeConfig(raw, &cfg); err != nil {
 		return webhookConfig{}, fmt.Errorf("invalid webhook config: %w", err)
 	}
 
@@ -44,6 +47,10 @@ func parseWebhookConfig(raw json.RawMessage) (webhookConfig, error) {
 	if parsed.Host == "" {
 		return webhookConfig{}, fmt.Errorf("webhook config: url host is required")
 	}
+	if parsed.User != nil {
+		return webhookConfig{}, fmt.Errorf("webhook config: url must not contain credentials; use headers instead")
+	}
+	cfg.host = parsed.Host
 
 	cfg.Method = strings.ToUpper(strings.TrimSpace(cfg.Method))
 	if cfg.Method == "" {
@@ -110,6 +117,20 @@ func (s *WebhookSender) Send(ctx context.Context, raw json.RawMessage, msg Messa
 	req.Header.Set("User-Agent", "notify-hub")
 
 	client := &http.Client{Timeout: time.Duration(cfg.TimeoutSeconds) * time.Second}
+	if !cfg.FollowRedirects {
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			return fmt.Errorf("webhook redirects are disabled; set follow_redirects to true to allow them")
+		}
+	} else {
+		// Custom headers may carry credentials, and net/http would forward them
+		// on cross-host redirects. Keep redirects on the configured host.
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if !strings.EqualFold(req.URL.Host, cfg.host) {
+				return fmt.Errorf("webhook redirect to a different host is not allowed")
+			}
+			return nil
+		}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("call webhook: %w", err)

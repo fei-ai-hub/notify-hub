@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -89,6 +90,72 @@ func TestWebhookSendFailureStatus(t *testing.T) {
 	}
 }
 
+func TestWebhookRedirectsAreDisabledByDefault(t *testing.T) {
+	var targetCalls atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer redirect.Close()
+
+	cfg := json.RawMessage(`{"url":"` + redirect.URL + `","timeout_seconds":5}`)
+	err := (&WebhookSender{}).Send(context.Background(), cfg, Message{Title: "x", Content: "y"})
+	if err == nil || !strings.Contains(err.Error(), "redirects are disabled") {
+		t.Fatalf("Send() error = %v, want redirect disabled error", err)
+	}
+	if targetCalls.Load() != 0 {
+		t.Fatalf("redirect target called %d times, want 0", targetCalls.Load())
+	}
+}
+
+func TestWebhookRedirectsStayOnConfiguredHost(t *testing.T) {
+	var targetCalls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/target", func(w http.ResponseWriter, r *http.Request) {
+		targetCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/redirect", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/target", http.StatusFound)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	cfg := json.RawMessage(`{"url":"` + server.URL + `/redirect","timeout_seconds":5,"follow_redirects":true}`)
+	if err := (&WebhookSender{}).Send(context.Background(), cfg, Message{Title: "x", Content: "y"}); err != nil {
+		t.Fatalf("Send() with follow_redirects error = %v", err)
+	}
+	if targetCalls.Load() != 1 {
+		t.Fatalf("same-host redirect target called %d times, want 1", targetCalls.Load())
+	}
+
+	var otherCalls atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer other.Close()
+
+	cross := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL, http.StatusFound)
+	}))
+	defer cross.Close()
+
+	crossCfg := json.RawMessage(`{"url":"` + cross.URL + `","timeout_seconds":5,"follow_redirects":true}`)
+	err := (&WebhookSender{}).Send(context.Background(), crossCfg, Message{Title: "x", Content: "y"})
+	if err == nil || !strings.Contains(err.Error(), "different host") {
+		t.Fatalf("cross-host Send() error = %v, want different host error", err)
+	}
+	if otherCalls.Load() != 0 {
+		t.Fatalf("cross-host redirect target called %d times, want 0", otherCalls.Load())
+	}
+}
+
 func TestWebhookConfigValidation(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -98,6 +165,7 @@ func TestWebhookConfigValidation(t *testing.T) {
 		{name: "valid", raw: `{"url":"https://example.com/hook"}`, wantErr: false},
 		{name: "missing url", raw: `{}`, wantErr: true},
 		{name: "bad scheme", raw: `{"url":"ftp://example.com"}`, wantErr: true},
+		{name: "url userinfo", raw: `{"url":"https://user:pass@example.com"}`, wantErr: true},
 		{name: "bad method", raw: `{"url":"https://example.com","method":"DELETE"}`, wantErr: true},
 		{name: "bad timeout", raw: `{"url":"https://example.com","timeout_seconds":999}`, wantErr: true},
 	}

@@ -12,7 +12,13 @@ import (
 	"github.com/google/uuid"
 )
 
-const requestIDKey = "request_id"
+const (
+	requestIDKey = "request_id"
+	authScopeKey = "auth_scope"
+
+	authScopeAdmin = "admin"
+	authScopeSend  = "send"
+)
 
 func requestIDMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -42,26 +48,53 @@ func accessLogMiddleware(logger *slog.Logger) gin.HandlerFunc {
 	}
 }
 
-func apiKeyMiddleware(expected string) gin.HandlerFunc {
-	if expected == "" {
-		return func(c *gin.Context) { c.Next() }
+func authMiddleware(adminKey, sendKey string, allowSend bool) gin.HandlerFunc {
+	if adminKey == "" && sendKey == "" {
+		return func(c *gin.Context) {
+			c.Set(authScopeKey, authScopeAdmin)
+			c.Next()
+		}
 	}
-	expectedHash := sha256.Sum256([]byte(expected))
+
+	var adminHash, sendHash [sha256.Size]byte
+	if adminKey != "" {
+		adminHash = sha256.Sum256([]byte(adminKey))
+	}
+	if sendKey != "" {
+		sendHash = sha256.Sum256([]byte(sendKey))
+	}
 
 	return func(c *gin.Context) {
-		provided := c.GetHeader("X-API-Key")
-		if provided == "" {
-			if header := c.GetHeader("Authorization"); strings.HasPrefix(header, "Bearer ") {
-				provided = strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
-			}
-		}
+		provided := apiKeyFromRequest(c)
 		providedHash := sha256.Sum256([]byte(provided))
-		if subtle.ConstantTimeCompare(providedHash[:], expectedHash[:]) != 1 {
+
+		adminMatch := adminKey != "" && subtle.ConstantTimeCompare(providedHash[:], adminHash[:]) == 1
+		sendMatch := sendKey != "" && subtle.ConstantTimeCompare(providedHash[:], sendHash[:]) == 1
+
+		switch {
+		case adminMatch:
+			c.Set(authScopeKey, authScopeAdmin)
+			c.Next()
+		case allowSend && sendMatch:
+			c.Set(authScopeKey, authScopeSend)
+			c.Next()
+		case sendMatch:
+			respondError(c, http.StatusForbidden, "forbidden", "API key does not have permission for this endpoint")
+		default:
 			respondError(c, http.StatusUnauthorized, "unauthorized", "missing or invalid API key")
-			return
 		}
-		c.Next()
 	}
+}
+
+func apiKeyFromRequest(c *gin.Context) string {
+	provided := strings.TrimSpace(c.GetHeader("X-API-Key"))
+	if provided == "" {
+		header := strings.TrimSpace(c.GetHeader("Authorization"))
+		if len(header) >= len("Bearer ") && strings.EqualFold(header[:len("Bearer ")], "Bearer ") {
+			provided = strings.TrimSpace(header[len("Bearer "):])
+		}
+	}
+	return provided
 }
 
 func bodyLimitMiddleware(maxBytes int64) gin.HandlerFunc {

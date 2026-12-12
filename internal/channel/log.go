@@ -17,7 +17,7 @@ func parseLogConfig(raw json.RawMessage) (logConfig, error) {
 		Level string `json:"level"`
 	}
 	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &input); err != nil {
+		if err := decodeConfig(raw, &input); err != nil {
 			return logConfig{}, fmt.Errorf("invalid log config: %w", err)
 		}
 	}
@@ -47,6 +47,9 @@ func (s *LogSender) Send(ctx context.Context, raw json.RawMessage, msg Message) 
 	logger := s.Logger
 	if logger == nil {
 		logger = slog.Default()
+	}
+	if !logger.Enabled(ctx, cfg.Level) {
+		return fmt.Errorf("log channel level %s is filtered by the application log level", cfg.Level)
 	}
 	logger.Log(ctx, cfg.Level, "notification dispatched",
 		"notification_id", msg.NotificationID,

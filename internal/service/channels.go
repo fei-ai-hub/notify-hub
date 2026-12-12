@@ -54,6 +54,9 @@ func (s *Service) CreateChannel(ctx context.Context, in ChannelInput) (*model.Ch
 	if len(in.Config) > maxChannelConfig {
 		return nil, fmt.Errorf("%w: channel config must be at most 256KB", ErrInvalidInput)
 	}
+	if len(in.Config) == 0 || strings.TrimSpace(string(in.Config)) == "null" {
+		return nil, fmt.Errorf("%w: channel config must be a JSON object", ErrInvalidInput)
+	}
 	if err := channel.ValidateConfig(in.Type, in.Config); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
@@ -102,10 +105,17 @@ func (s *Service) UpdateChannel(ctx context.Context, id string, patch ChannelPat
 		if len(patch.Config) > maxChannelConfig {
 			return nil, fmt.Errorf("%w: channel config must be at most 256KB", ErrInvalidInput)
 		}
-		if err := channel.ValidateConfig(existing.Type, patch.Config); err != nil {
+		if strings.TrimSpace(string(patch.Config)) == "null" {
+			return nil, fmt.Errorf("%w: channel config must be a JSON object", ErrInvalidInput)
+		}
+		merged, err := channel.MergeRedactedConfig(existing.Type, existing.Config, patch.Config)
+		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 		}
-		existing.Config = patch.Config
+		if err := channel.ValidateConfig(existing.Type, merged); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		}
+		existing.Config = merged
 	}
 
 	existing.UpdatedAt = s.now().UTC()

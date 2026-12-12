@@ -85,28 +85,31 @@ const (
 
 // Notification is one notification submission and its delivery results.
 type Notification struct {
-	ID         string             `json:"id"`
-	Title      string             `json:"title"`
-	Content    string             `json:"content"`
-	Severity   Severity           `json:"severity"`
-	Metadata   json.RawMessage    `json:"metadata"`
-	Status     NotificationStatus `json:"status"`
-	CreatedAt  time.Time          `json:"created_at"`
-	FinishedAt *time.Time         `json:"finished_at,omitempty"`
-	Deliveries []Delivery         `json:"deliveries,omitempty"`
+	ID                     string             `json:"id"`
+	Title                  string             `json:"title"`
+	Content                string             `json:"content"`
+	Severity               Severity           `json:"severity"`
+	Metadata               json.RawMessage    `json:"metadata"`
+	Status                 NotificationStatus `json:"status"`
+	IdempotencyKey         string             `json:"-"`
+	IdempotencyFingerprint string             `json:"-"`
+	CreatedAt              time.Time          `json:"created_at"`
+	FinishedAt             *time.Time         `json:"finished_at,omitempty"`
+	Deliveries             []Delivery         `json:"deliveries,omitempty"`
 }
 
 // Delivery records an attempt to deliver a notification to one channel.
 type Delivery struct {
-	ID             string         `json:"id"`
-	NotificationID string         `json:"notification_id"`
-	ChannelID      string         `json:"channel_id"`
-	ChannelName    string         `json:"channel_name"`
-	ChannelType    ChannelType    `json:"channel_type"`
-	Status         DeliveryStatus `json:"status"`
-	Error          string         `json:"error,omitempty"`
-	CreatedAt      time.Time      `json:"created_at"`
-	FinishedAt     *time.Time     `json:"finished_at,omitempty"`
+	ID             string          `json:"id"`
+	NotificationID string          `json:"notification_id"`
+	ChannelID      string          `json:"channel_id"`
+	ChannelName    string          `json:"channel_name"`
+	ChannelType    ChannelType     `json:"channel_type"`
+	ChannelConfig  json.RawMessage `json:"channel_config,omitempty"`
+	Status         DeliveryStatus  `json:"status"`
+	Error          string          `json:"error,omitempty"`
+	CreatedAt      time.Time       `json:"created_at"`
+	FinishedAt     *time.Time      `json:"finished_at,omitempty"`
 }
 
 // NotificationFilter narrows notification list queries.

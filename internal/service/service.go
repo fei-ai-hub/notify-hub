@@ -3,10 +3,13 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,13 +32,16 @@ var (
 	ErrChannelUnavailable = errors.New("channel unavailable")
 	// ErrNoEnabledChannels marks a broadcast with no enabled channels.
 	ErrNoEnabledChannels = errors.New("no enabled channels")
+	// ErrIdempotencyConflict marks a key that was reused with a different payload.
+	ErrIdempotencyConflict = errors.New("idempotency key was already used for a different request")
 )
 
 const (
-	maxTitleRunes   = 200
-	maxContentRunes = 100_000
-	maxTargets      = 100
-	maxDeliveryErr  = 1000
+	maxTitleRunes        = 200
+	maxContentRunes      = 100_000
+	maxTargets           = 100
+	maxDeliveryErr       = 1000
+	maxIdempotencyKeyLen = 200
 )
 
 // Service implements notification and channel use cases.
@@ -66,11 +72,12 @@ func New(st store.Store, channels *channel.Registry, logger *slog.Logger, dispat
 
 // SendInput is a validated notification submission.
 type SendInput struct {
-	Title    string
-	Content  string
-	Severity model.Severity
-	Metadata json.RawMessage
-	Channels []string
+	Title          string
+	Content        string
+	Severity       model.Severity
+	Metadata       json.RawMessage
+	Channels       []string
+	IdempotencyKey string
 }
 
 // Send persists a notification, delivers it to the selected channels and returns the final record.
@@ -92,6 +99,11 @@ func (s *Service) Send(ctx context.Context, in SendInput) (*model.Notification, 
 		return nil, fmt.Errorf("%w: at most %d channels can be targeted", ErrInvalidInput, maxTargets)
 	}
 
+	idempotencyKey := strings.TrimSpace(in.IdempotencyKey)
+	if utf8.RuneCountInString(idempotencyKey) > maxIdempotencyKeyLen {
+		return nil, fmt.Errorf("%w: idempotency key must be at most %d characters", ErrInvalidInput, maxIdempotencyKeyLen)
+	}
+
 	severity := in.Severity
 	if severity == "" {
 		severity = model.SeverityInfo
@@ -105,6 +117,18 @@ func (s *Service) Send(ctx context.Context, in SendInput) (*model.Notification, 
 		return nil, err
 	}
 
+	var fingerprint string
+	if idempotencyKey != "" {
+		fingerprint = idempotencyFingerprint(title, in.Content, severity, metadata, in.Channels)
+		existing, err := s.store.GetNotificationByIdempotencyKey(ctx, idempotencyKey)
+		if err == nil {
+			return replayExisting(existing, fingerprint)
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			return nil, fmt.Errorf("lookup idempotency key: %w", err)
+		}
+	}
+
 	channels, err := s.resolveChannels(ctx, in.Channels)
 	if err != nil {
 		return nil, err
@@ -112,13 +136,15 @@ func (s *Service) Send(ctx context.Context, in SendInput) (*model.Notification, 
 
 	now := s.now().UTC()
 	notification := &model.Notification{
-		ID:        newID(),
-		Title:     title,
-		Content:   in.Content,
-		Severity:  severity,
-		Metadata:  metadata,
-		Status:    model.StatusProcessing,
-		CreatedAt: now,
+		ID:                     newID(),
+		Title:                  title,
+		Content:                in.Content,
+		Severity:               severity,
+		Metadata:               metadata,
+		Status:                 model.StatusProcessing,
+		IdempotencyKey:         idempotencyKey,
+		IdempotencyFingerprint: fingerprint,
+		CreatedAt:              now,
 	}
 	deliveries := make([]model.Delivery, len(channels))
 	for i, target := range channels {
@@ -128,12 +154,18 @@ func (s *Service) Send(ctx context.Context, in SendInput) (*model.Notification, 
 			ChannelID:      target.ID,
 			ChannelName:    target.Name,
 			ChannelType:    target.Type,
+			ChannelConfig:  channel.RedactConfig(target.Type, target.Config),
 			Status:         model.DeliveryStatusPending,
 			CreatedAt:      now,
 		}
 	}
 
 	if err := s.store.CreateNotification(ctx, notification, deliveries); err != nil {
+		if idempotencyKey != "" {
+			if existing, lookupErr := s.store.GetNotificationByIdempotencyKey(context.WithoutCancel(ctx), idempotencyKey); lookupErr == nil {
+				return replayExisting(existing, fingerprint)
+			}
+		}
 		return nil, fmt.Errorf("persist notification: %w", err)
 	}
 
@@ -225,6 +257,11 @@ func (s *Service) ListNotifications(ctx context.Context, filter model.Notificati
 	return s.store.ListNotifications(ctx, filter)
 }
 
+// Ready reports whether the backing store is reachable.
+func (s *Service) Ready(ctx context.Context) error {
+	return s.store.Ping(ctx)
+}
+
 // GetNotification returns one notification with deliveries.
 func (s *Service) GetNotification(ctx context.Context, id string) (*model.Notification, error) {
 	return s.store.GetNotification(ctx, id)
@@ -300,6 +337,48 @@ func normalizeMetadata(raw json.RawMessage) (json.RawMessage, error) {
 		return nil, fmt.Errorf("%w: metadata must be at most 64KB", ErrInvalidInput)
 	}
 	return json.RawMessage(compact.Bytes()), nil
+}
+
+// idempotencyFingerprint identifies the request payload behind an
+// Idempotency-Key. Channel targets are normalized so that retries with the
+// same targets in a different order still replay, while a genuinely different
+// payload returns a conflict instead of silently returning the first result.
+func idempotencyFingerprint(title, content string, severity model.Severity, metadata json.RawMessage, targets []string) string {
+	normalized := make([]string, 0, len(targets))
+	seen := make(map[string]struct{}, len(targets))
+	for _, raw := range targets {
+		target := strings.TrimSpace(raw)
+		if _, ok := seen[target]; ok {
+			continue
+		}
+		seen[target] = struct{}{}
+		normalized = append(normalized, target)
+	}
+	sort.Strings(normalized)
+
+	encoded, err := json.Marshal(struct {
+		Title    string          `json:"title"`
+		Content  string          `json:"content"`
+		Severity model.Severity  `json:"severity"`
+		Metadata json.RawMessage `json:"metadata"`
+		Targets  []string        `json:"targets"`
+	}{title, content, severity, metadata, normalized})
+	if err != nil {
+		// The inputs are already valid JSON values, so this should never fail.
+		// Fall back to a value that can never match a stored fingerprint.
+		return "unfingerprintable"
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:])
+}
+
+func replayExisting(existing *model.Notification, fingerprint string) (*model.Notification, error) {
+	// Rows created before payload fingerprints were introduced have no value;
+	// they keep the historical "return the first notification" behavior.
+	if existing.IdempotencyFingerprint != "" && existing.IdempotencyFingerprint != fingerprint {
+		return nil, ErrIdempotencyConflict
+	}
+	return existing, nil
 }
 
 func newID() string {

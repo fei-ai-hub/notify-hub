@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,10 +24,16 @@ const testAPIKey = "test-key"
 
 type testAPI struct {
 	baseURL string
+	st      *store.SQLiteStore
 	t       *testing.T
 }
 
 func newTestAPI(t *testing.T) *testAPI {
+	t.Helper()
+	return newTestAPIWithConfig(t, config.Config{AdminAPIKey: testAPIKey})
+}
+
+func newTestAPIWithConfig(t *testing.T, cfg config.Config) *testAPI {
 	t.Helper()
 
 	st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "api.db"))
@@ -41,11 +48,11 @@ func newTestAPI(t *testing.T) *testAPI {
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	svc := service.New(st, channel.NewRegistry(logger), logger, 5*time.Second)
-	router := httpapi.NewRouter(config.Config{APIKey: testAPIKey}, svc, logger)
+	router := httpapi.NewRouter(cfg, svc, logger)
 
 	server := httptest.NewServer(router)
 	t.Cleanup(server.Close)
-	return &testAPI{baseURL: server.URL, t: t}
+	return &testAPI{baseURL: server.URL, st: st, t: t}
 }
 
 func (a *testAPI) do(method, path string, body any) (*http.Response, []byte) {
@@ -54,6 +61,16 @@ func (a *testAPI) do(method, path string, body any) (*http.Response, []byte) {
 }
 
 func (a *testAPI) doWithKey(method, path string, body any, apiKey string) (*http.Response, []byte) {
+	a.t.Helper()
+
+	headers := map[string]string{}
+	if apiKey != "" {
+		headers["X-API-Key"] = apiKey
+	}
+	return a.doWithHeaders(method, path, body, headers)
+}
+
+func (a *testAPI) doWithHeaders(method, path string, body any, headers map[string]string) (*http.Response, []byte) {
 	a.t.Helper()
 
 	var reader io.Reader
@@ -72,8 +89,8 @@ func (a *testAPI) doWithKey(method, path string, body any, apiKey string) (*http
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if apiKey != "" {
-		req.Header.Set("X-API-Key", apiKey)
+	for name, value := range headers {
+		req.Header.Set(name, value)
 	}
 
 	resp, err := http.DefaultClient.Do(req)
@@ -228,5 +245,361 @@ func TestNotificationFlow(t *testing.T) {
 	resp, _ = api.do(http.MethodGet, "/api/v1/channels/"+createdChannel.ID, nil)
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("get deleted channel status = %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestChannelSecretsAreRedactedAndPreserved(t *testing.T) {
+	api := newTestAPI(t)
+
+	resp, data := api.do(http.MethodPost, "/api/v1/channels", map[string]any{
+		"name": "mail",
+		"type": "email",
+		"config": map[string]any{
+			"host":     "smtp.example.com",
+			"port":     587,
+			"username": "notify",
+			"password": "super-secret",
+			"from":     "notify@example.com",
+			"to":       []string{"ops@example.com"},
+		},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create email channel status = %d, body = %s", resp.StatusCode, data)
+	}
+	var mailChannel struct {
+		ID     string         `json:"id"`
+		Config map[string]any `json:"config"`
+	}
+	if err := json.Unmarshal(data, &mailChannel); err != nil {
+		t.Fatalf("decode email channel: %v", err)
+	}
+	if got := mailChannel.Config["password"]; got != channel.RedactedValue {
+		t.Fatalf("password in response = %v, want %q", got, channel.RedactedValue)
+	}
+
+	// The list endpoint must not leak the password either.
+	resp, data = api.do(http.MethodGet, "/api/v1/channels", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list channels status = %d, body = %s", resp.StatusCode, data)
+	}
+	var list struct {
+		Items []struct {
+			Config map[string]any `json:"config"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(data, &list); err != nil {
+		t.Fatalf("decode channel list: %v", err)
+	}
+	if len(list.Items) != 1 || list.Items[0].Config["password"] != channel.RedactedValue {
+		t.Fatalf("channel list leaked config: %s", data)
+	}
+
+	// PATCH with the redacted marker keeps the stored secret.
+	resp, data = api.do(http.MethodPatch, "/api/v1/channels/"+mailChannel.ID, map[string]any{
+		"config": map[string]any{
+			"host":     "smtp.example.com",
+			"port":     2525,
+			"username": "notify",
+			"password": channel.RedactedValue,
+			"from":     "notify@example.com",
+			"to":       []string{"ops@example.com"},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("patch email channel status = %d, body = %s", resp.StatusCode, data)
+	}
+	stored, err := api.st.GetChannel(t.Context(), mailChannel.ID)
+	if err != nil {
+		t.Fatalf("get stored channel: %v", err)
+	}
+	var storedConfig map[string]any
+	if err := json.Unmarshal(stored.Config, &storedConfig); err != nil {
+		t.Fatalf("decode stored config: %v", err)
+	}
+	if storedConfig["password"] != "super-secret" {
+		t.Fatalf("stored password = %v, want original secret", storedConfig["password"])
+	}
+	if storedConfig["port"] != float64(2525) {
+		t.Fatalf("stored port = %v, want 2525", storedConfig["port"])
+	}
+
+	// Webhook headers are write-only too.
+	resp, data = api.do(http.MethodPost, "/api/v1/channels", map[string]any{
+		"name": "hook",
+		"type": "webhook",
+		"config": map[string]any{
+			"url":     "https://example.com/hook",
+			"headers": map[string]string{"Authorization": "Bearer token", "X-Env": "prod"},
+		},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create webhook status = %d, body = %s", resp.StatusCode, data)
+	}
+	var hookChannel struct {
+		ID     string `json:"id"`
+		Config struct {
+			Headers map[string]string `json:"headers"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(data, &hookChannel); err != nil {
+		t.Fatalf("decode webhook channel: %v", err)
+	}
+	if hookChannel.Config.Headers["Authorization"] != channel.RedactedValue ||
+		hookChannel.Config.Headers["X-Env"] != channel.RedactedValue {
+		t.Fatalf("webhook headers in response = %+v", hookChannel.Config.Headers)
+	}
+
+	resp, data = api.do(http.MethodPatch, "/api/v1/channels/"+hookChannel.ID, map[string]any{
+		"config": map[string]any{
+			"url":     "https://example.com/new-hook",
+			"headers": map[string]string{"Authorization": channel.RedactedValue, "X-Env": "staging"},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("patch webhook status = %d, body = %s", resp.StatusCode, data)
+	}
+	stored, err = api.st.GetChannel(t.Context(), hookChannel.ID)
+	if err != nil {
+		t.Fatalf("get stored webhook: %v", err)
+	}
+	var storedHook struct {
+		URL     string            `json:"url"`
+		Headers map[string]string `json:"headers"`
+	}
+	if err := json.Unmarshal(stored.Config, &storedHook); err != nil {
+		t.Fatalf("decode stored webhook config: %v", err)
+	}
+	if storedHook.URL != "https://example.com/new-hook" {
+		t.Fatalf("stored url = %q", storedHook.URL)
+	}
+	if storedHook.Headers["Authorization"] != "Bearer token" || storedHook.Headers["X-Env"] != "staging" {
+		t.Fatalf("stored headers = %+v", storedHook.Headers)
+	}
+}
+
+func TestUnknownJSONFieldsAreRejected(t *testing.T) {
+	api := newTestAPI(t)
+
+	resp, data := api.do(http.MethodPost, "/api/v1/notifications", map[string]any{
+		"title":   "typo",
+		"content": "must not broadcast",
+		"chanels": []string{"local-log"},
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("misspelled channels status = %d, want 400, body = %s", resp.StatusCode, data)
+	}
+
+	resp, data = api.do(http.MethodPost, "/api/v1/channels", map[string]any{
+		"name":    "local-log",
+		"type":    "log",
+		"enabeld": false,
+		"config":  map[string]string{"level": "info"},
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unknown channel field status = %d, want 400, body = %s", resp.StatusCode, data)
+	}
+}
+
+func TestIdempotencyKeyPreventsDuplicateSends(t *testing.T) {
+	api := newTestAPI(t)
+
+	resp, data := api.do(http.MethodPost, "/api/v1/channels", map[string]any{
+		"name":   "local-log",
+		"type":   "log",
+		"config": map[string]string{"level": "info"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create channel status = %d, body = %s", resp.StatusCode, data)
+	}
+
+	payload := map[string]any{
+		"title":    "deploy",
+		"content":  "only once",
+		"channels": []string{"local-log"},
+	}
+	headers := map[string]string{"X-API-Key": testAPIKey, "Idempotency-Key": "deploy-1"}
+
+	resp, data = api.doWithHeaders(http.MethodPost, "/api/v1/notifications", payload, headers)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("first send status = %d, body = %s", resp.StatusCode, data)
+	}
+	first := decode[model.Notification](t, data)
+
+	resp, data = api.doWithHeaders(http.MethodPost, "/api/v1/notifications", payload, headers)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("replayed send status = %d, body = %s", resp.StatusCode, data)
+	}
+	second := decode[model.Notification](t, data)
+	if first.ID != second.ID {
+		t.Fatalf("replayed notification id = %q, want %q", second.ID, first.ID)
+	}
+
+	resp, data = api.doWithHeaders(http.MethodPost, "/api/v1/notifications", map[string]any{
+		"title":    "deploy",
+		"content":  "a different payload",
+		"channels": []string{"local-log"},
+	}, headers)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("reused key with different payload status = %d, want 409, body = %s", resp.StatusCode, data)
+	}
+	if !strings.Contains(string(data), "idempotency_conflict") {
+		t.Fatalf("reused key error body = %s, want idempotency_conflict", data)
+	}
+
+	resp, data = api.do(http.MethodGet, "/api/v1/notifications", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list notifications status = %d, body = %s", resp.StatusCode, data)
+	}
+	list := decode[struct {
+		Total int `json:"total"`
+	}](t, data)
+	if list.Total != 1 {
+		t.Fatalf("notification total = %d, want 1", list.Total)
+	}
+}
+
+func TestSendOnlyAPIKeyPermissions(t *testing.T) {
+	const sendKey = "send-only-key"
+	api := newTestAPIWithConfig(t, config.Config{
+		AdminAPIKey: testAPIKey,
+		SendAPIKey:  sendKey,
+	})
+
+	resp, data := api.do(http.MethodPost, "/api/v1/channels", map[string]any{
+		"name":   "local-log",
+		"type":   "log",
+		"config": map[string]string{"level": "info"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("admin create channel status = %d, body = %s", resp.StatusCode, data)
+	}
+
+	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
+		"title":    "allowed",
+		"content":  "send key may send",
+		"channels": []string{"local-log"},
+	}, sendKey)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("send with send key status = %d, body = %s", resp.StatusCode, data)
+	}
+	notification := decode[model.Notification](t, data)
+
+	var sendView struct {
+		Deliveries []map[string]json.RawMessage `json:"deliveries"`
+	}
+	if err := json.Unmarshal(data, &sendView); err != nil {
+		t.Fatalf("decode send response: %v", err)
+	}
+	if len(sendView.Deliveries) != 1 {
+		t.Fatalf("send response deliveries = %+v", sendView.Deliveries)
+	}
+	if _, ok := sendView.Deliveries[0]["channel_config"]; ok {
+		t.Fatalf("send key response leaked channel_config: %s", data)
+	}
+
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/notifications/"+notification.ID, nil, sendKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("send key get notification status = %d, want 200", resp.StatusCode)
+	}
+	if strings.Contains(string(data), `"channel_config"`) {
+		t.Fatalf("send key notification detail leaked channel_config: %s", data)
+	}
+
+	resp, data = api.do(http.MethodGet, "/api/v1/notifications/"+notification.ID, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin get notification status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(string(data), `"channel_config"`) {
+		t.Fatalf("admin notification detail missing channel_config: %s", data)
+	}
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodGet, "/api/v1/channels", nil},
+		{http.MethodPost, "/api/v1/channels", map[string]any{
+			"name":   "forbidden",
+			"type":   "log",
+			"config": map[string]string{"level": "info"},
+		}},
+		{http.MethodGet, "/api/v1/notifications", nil},
+	} {
+		resp, data = api.doWithKey(tc.method, tc.path, tc.body, sendKey)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s %s with send key = %d, want 403, body = %s", tc.method, tc.path, resp.StatusCode, data)
+		}
+	}
+}
+
+func TestEmptyChannelListAndDeliverySnapshot(t *testing.T) {
+	api := newTestAPI(t)
+
+	resp, data := api.do(http.MethodGet, "/api/v1/channels", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list channels status = %d, body = %s", resp.StatusCode, data)
+	}
+	var rawList map[string]json.RawMessage
+	if err := json.Unmarshal(data, &rawList); err != nil {
+		t.Fatalf("decode channel list: %v", err)
+	}
+	if string(rawList["items"]) != "[]" {
+		t.Fatalf("empty channel list = %s, want []", data)
+	}
+
+	resp, data = api.do(http.MethodPost, "/api/v1/channels", map[string]any{
+		"name":   "local-log",
+		"type":   "log",
+		"config": map[string]string{"level": "info"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create channel status = %d, body = %s", resp.StatusCode, data)
+	}
+
+	resp, data = api.do(http.MethodPost, "/api/v1/notifications", map[string]any{
+		"title":    "snapshot",
+		"content":  "delivery keeps config",
+		"channels": []string{"local-log"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("send status = %d, body = %s", resp.StatusCode, data)
+	}
+	notification := decode[model.Notification](t, data)
+	if len(notification.Deliveries) != 1 {
+		t.Fatalf("deliveries = %+v", notification.Deliveries)
+	}
+	if got := string(notification.Deliveries[0].ChannelConfig); got != `{"level":"info"}` {
+		t.Fatalf("delivery channel_config = %s", got)
+	}
+}
+
+func TestReadinessAndJSONErrors(t *testing.T) {
+	api := newTestAPI(t)
+
+	resp, data := api.doWithKey(http.MethodGet, "/readyz", nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("readyz status = %d, body = %s", resp.StatusCode, data)
+	}
+
+	resp, data = api.doWithKey(http.MethodGet, "/does-not-exist", nil, "")
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown route status = %d, want 404, body = %s", resp.StatusCode, data)
+	}
+	if contentType := resp.Header.Get("Content-Type"); !strings.HasPrefix(contentType, "application/json") {
+		t.Fatalf("unknown route content type = %q", contentType)
+	}
+	var notFound struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(data, &notFound); err != nil || notFound.Error.Code != "not_found" {
+		t.Fatalf("unknown route body = %s, err = %v", data, err)
+	}
+
+	resp, data = api.doWithKey(http.MethodPost, "/healthz", nil, "")
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("wrong method status = %d, want 405, body = %s", resp.StatusCode, data)
 	}
 }

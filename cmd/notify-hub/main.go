@@ -36,8 +36,11 @@ func run() error {
 	logger := newLogger(cfg)
 	slog.SetDefault(logger)
 
-	if cfg.APIKey == "" {
-		logger.Warn("NOTIFY_API_KEY is not set; API authentication is disabled")
+	if cfg.AdminAPIKey == "" {
+		logger.Warn("NOTIFY_API_KEY/NOTIFY_ADMIN_API_KEY is not set; API authentication is disabled")
+	}
+	if cfg.SendAPIKey != "" {
+		logger.Info("send-only API key is enabled")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -58,8 +61,9 @@ func run() error {
 		Handler:           router,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      60 * time.Second,
+		WriteTimeout:      cfg.DispatchTimeout + 30*time.Second,
 		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	serverErr := make(chan error, 1)
@@ -68,7 +72,8 @@ func run() error {
 			"version", version,
 			"http_addr", cfg.HTTPAddr,
 			"db_path", cfg.DBPath,
-			"auth_enabled", cfg.APIKey != "")
+			"auth_enabled", cfg.AdminAPIKey != "",
+			"send_auth_enabled", cfg.SendAPIKey != "")
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErr <- err
 		}

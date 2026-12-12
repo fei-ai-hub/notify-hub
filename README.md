@@ -55,10 +55,12 @@ notify-hub/
 
 ```bash
 cp .env.example .env
+chmod 600 .env
 # 编辑 .env，把 NOTIFY_API_KEY 替换为足够长的随机字符串
 docker compose up -d --build
 docker compose ps
 curl http://127.0.0.1:8080/healthz
+curl http://127.0.0.1:8080/readyz
 ```
 
 创建日志渠道：
@@ -114,10 +116,11 @@ curl -s "http://127.0.0.1:8080/api/v1/notifications?limit=10" \
 ```
 
 - `method` 支持 `POST`、`PUT`、`PATCH`，默认 `POST`
+- `follow_redirects` 默认 `false`；开启后只允许跟随同一主机（含端口）的 3xx 重定向，避免自定义鉴权头被转发到其他主机
 - 请求体为 JSON：`notification_id`、`title`、`content`、`severity`、`metadata`、`sent_at`
 - HTTP 2xx 视为成功；其他状态码记录响应片段作为错误
 
-Webhook 可以访问内网地址，请按实际安全边界控制 API Key 的持有者。
+Webhook 可以访问内网地址，请按实际安全边界控制 API Key 的持有者。渠道配置中的 `headers` 在 API 响应中会被替换为 `***`，更新时原样回传 `***` 即可保留旧值。
 
 ### 邮件（SMTP）
 
@@ -140,6 +143,7 @@ Webhook 可以访问内网地址，请按实际安全边界控制 API Key 的持
 - `tls_mode`：`starttls`（默认）、`implicit`（通常配 465 端口）、`none`
 - `username` 为空时不进行 SMTP 认证
 - 邮件正文为纯文本，附带严重级别、通知 ID 和 metadata
+- `password` 是只写字段：API 响应中显示为 `***`，PATCH 时省略或回传 `***` 表示保留旧密码
 
 ### 日志
 
@@ -147,7 +151,7 @@ Webhook 可以访问内网地址，请按实际安全边界控制 API Key 的持
 {"name": "local-log", "type": "log", "config": {"level": "info"}}
 ```
 
-`level` 支持 `debug`、`info`、`warn`、`error`。日志渠道始终成功，适合联调和审计。
+`level` 支持 `debug`、`info`、`warn`、`error`。如果渠道级别低于应用日志级别（例如渠道 `debug`、应用 `info`），该次投递会返回失败，避免出现“日志被过滤但仍标记成功”的情况。
 
 ## 环境变量
 
@@ -155,13 +159,17 @@ Webhook 可以访问内网地址，请按实际安全边界控制 API Key 的持
 | --- | --- | --- |
 | `NOTIFY_HTTP_ADDR` | `:8080` | HTTP 监听地址 |
 | `NOTIFY_DB_PATH` | `./data/notify-hub.db` | SQLite 文件路径 |
-| `NOTIFY_API_KEY` | 空 | API 密钥；为空时关闭鉴权（不建议） |
+| `NOTIFY_API_KEY` | 空 | 管理员 API 密钥；为空时关闭鉴权（不建议） |
+| `NOTIFY_ADMIN_API_KEY` | 空 | 管理员密钥别名，优先级高于 `NOTIFY_API_KEY`；Compose 部署请使用 `NOTIFY_API_KEY` |
+| `NOTIFY_SEND_API_KEY` | 空 | 可选发送密钥，仅允许发送通知和查询通知详情；必须与管理员密钥不同 |
 | `NOTIFY_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 | `NOTIFY_LOG_FORMAT` | `text` | `text` / `json` |
-| `NOTIFY_SHUTDOWN_TIMEOUT` | `10s` | 优雅停机超时 |
+| `NOTIFY_SHUTDOWN_TIMEOUT` | `30s` | 优雅停机超时，必须大于 `NOTIFY_DISPATCH_TIMEOUT` |
 | `NOTIFY_DISPATCH_TIMEOUT` | `15s` | 单次通知全部渠道投递的总超时 |
 
-Compose 会读取 `.env`。容器内数据库固定为 `/data/notify-hub.db`，使用命名卷 `notify-hub-data` 持久化。
+Compose 会读取 `.env`。容器内数据库固定为 `/data/notify-hub.db`，使用命名卷 `notify-hub-data` 持久化。`compose.yaml` 的 `stop_grace_period` 固定为 `40s`；若调大 `NOTIFY_SHUTDOWN_TIMEOUT`，必须同步调大该值，否则容器会在优雅停机完成前被强制终止。
+
+> 安全提示：只设置 `NOTIFY_API_KEY` 时，该密钥同时拥有渠道管理权限，可以创建任意 Webhook/Email 目标并访问内网。若要把密钥分发给多个业务系统，请同时设置 `NOTIFY_SEND_API_KEY`，业务系统只使用发送密钥；发送密钥必须与管理员密钥不同。发送密钥可按 ID 读取通知详情，但响应中不会返回 `channel_config` 投递目标快照。
 
 ## 本地开发
 
@@ -190,7 +198,7 @@ make docker-build  # 构建镜像
 
 - 使用独立项目名 `notify-hub-e2e` 和随机宿主机端口，不影响正在运行的 `notify-hub`
 - 启动隔离的容器、Mock Webhook 和 Mock SMTP 服务
-- 验证鉴权、渠道 CRUD、多渠道投递、Webhook/邮件实际投递、查询筛选、分页和请求限制
+- 验证鉴权、发送密钥权限、幂等键、渠道 CRUD、多渠道投递、Webhook/邮件实际投递、查询筛选、分页和请求限制
 - 结束后自动删除测试容器和数据卷
 
 ```bash
@@ -238,7 +246,8 @@ SQLite 使用 WAL 模式，运行中直接复制文件可能丢失未检查点�
 - 发送为同步执行：请求会等待所有渠道返回，受 `NOTIFY_DISPATCH_TIMEOUT` 限制
 - 进程在投递过程中崩溃时，记录可能停留在 `processing` / `pending`
 - 暂无自动重试、模板、订阅和路由规则
-- 渠道配置（含邮件密码）以明文存储在 SQLite 中，请保护数据库和 API Key
+- 渠道配置（含邮件密码）以明文存储在 SQLite 中，请保护数据库和 API Key；API 响应会隐藏密码和 Webhook 鉴权头
+- 支持 `Idempotency-Key` 请求头：相同 key 且请求内容相同时返回已有通知；内容不同返回 `409`，避免误用旧结果
 
 后续计划：
 

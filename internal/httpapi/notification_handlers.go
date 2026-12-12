@@ -32,18 +32,19 @@ func (h *Handlers) sendNotification(c *gin.Context) {
 	}
 
 	notification, err := h.service.Send(c.Request.Context(), service.SendInput{
-		Title:    req.Title,
-		Content:  req.Content,
-		Severity: model.Severity(strings.TrimSpace(req.Severity)),
-		Metadata: req.Metadata,
-		Channels: req.Channels,
+		Title:          req.Title,
+		Content:        req.Content,
+		Severity:       model.Severity(strings.TrimSpace(req.Severity)),
+		Metadata:       req.Metadata,
+		Channels:       req.Channels,
+		IdempotencyKey: c.GetHeader("Idempotency-Key"),
 	})
 	if err != nil {
 		h.serviceError(c, err)
 		return
 	}
 	c.Header("Location", "/api/v1/notifications/"+notification.ID)
-	c.JSON(http.StatusCreated, notification)
+	c.JSON(http.StatusCreated, notificationForScope(c, notification))
 }
 
 func (h *Handlers) listNotifications(c *gin.Context) {
@@ -95,7 +96,20 @@ func (h *Handlers) getNotification(c *gin.Context) {
 		h.serviceError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, notification)
+	c.JSON(http.StatusOK, notificationForScope(c, notification))
+}
+
+// notificationForScope hides delivery target snapshots from send-only keys.
+// Those snapshots can include SMTP recipients and webhook URLs, which are
+// administration data rather than something a sender needs to see.
+func notificationForScope(c *gin.Context, notification *model.Notification) *model.Notification {
+	if c.GetString(authScopeKey) != authScopeSend {
+		return notification
+	}
+	for i := range notification.Deliveries {
+		notification.Deliveries[i].ChannelConfig = nil
+	}
+	return notification
 }
 
 func parseLimit(raw string) (int, error) {

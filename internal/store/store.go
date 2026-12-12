@@ -18,6 +18,7 @@ var (
 // Store persists channels, notifications and delivery results.
 type Store interface {
 	Close() error
+	Ping(ctx context.Context) error
 
 	CreateChannel(ctx context.Context, channel *model.Channel) error
 	GetChannel(ctx context.Context, id string) (*model.Channel, error)
@@ -28,6 +29,7 @@ type Store interface {
 
 	CreateNotification(ctx context.Context, notification *model.Notification, deliveries []model.Delivery) error
 	GetNotification(ctx context.Context, id string) (*model.Notification, error)
+	GetNotificationByIdempotencyKey(ctx context.Context, key string) (*model.Notification, error)
 	ListNotifications(ctx context.Context, filter model.NotificationFilter) ([]model.Notification, int, error)
 	UpdateDeliveryResult(ctx context.Context, deliveryID string, status model.DeliveryStatus, errMessage string, finishedAt time.Time) error
 	UpdateNotificationResult(ctx context.Context, id string, status model.NotificationStatus, finishedAt time.Time) error

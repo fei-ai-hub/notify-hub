@@ -181,7 +181,17 @@ class APIClient:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
 
-    def request(self, method, path, body=None, key=_DEFAULT_KEY, bearer=False, raw=None, timeout=20):
+    def request(
+        self,
+        method,
+        path,
+        body=None,
+        key=_DEFAULT_KEY,
+        bearer=False,
+        raw=None,
+        timeout=20,
+        extra_headers=None,
+    ):
         headers = {}
         data = None
         if raw is not None:
@@ -190,6 +200,8 @@ class APIClient:
         elif body is not None:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
+        if extra_headers:
+            headers.update(extra_headers)
 
         if key is _DEFAULT_KEY:
             key = self.api_key
@@ -234,8 +246,9 @@ def read_jsonl(path):
 
 
 class Suite:
-    def __init__(self, client, mocks, mock_dir):
+    def __init__(self, client, mocks, mock_dir, send_key):
         self.client = client
+        self.send_client = APIClient(client.base_url, send_key)
         self.mocks = mocks
         self.mock_dir = Path(mock_dir)
         self.suffix = str(int(time.time()))
@@ -279,6 +292,12 @@ class Suite:
         self.check(
             "healthz 无需鉴权返回 200",
             status == 200 and body == {"status": "ok"},
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request("GET", "/readyz", key=None)
+        self.check(
+            "readyz 无需鉴权返回 200",
+            status == 200 and body == {"status": "ready"},
             f"{status} {body}",
         )
         self.check("响应包含 X-Request-ID", "x-request-id" in headers, str(headers))
@@ -336,6 +355,11 @@ class Suite:
             },
         )
         self.check("创建成功 Webhook 渠道返回 201", status == 201, f"{status} {body}")
+        self.check(
+            "Webhook 响应隐藏自定义请求头",
+            body.get("config", {}).get("headers", {}).get("X-Test") == "***",
+            f"{body}",
+        )
         webhook_ok_id = body.get("id") if isinstance(body, dict) else None
 
         status, _, body = self.create_channel(
@@ -436,6 +460,92 @@ class Suite:
         )
         notification_id = body.get("id") if isinstance(body, dict) else None
 
+        # 3.5 Send-only key permissions and idempotency payload binding.
+        status, _, _ = self.send_client.request("GET", "/api/v1/channels")
+        self.check("发送密钥访问渠道列表返回 403", status == 403, str(status))
+        status, _, _ = self.send_client.request("GET", "/api/v1/notifications")
+        self.check("发送密钥访问通知列表返回 403", status == 403, str(status))
+
+        status, _, body = self.send_client.request(
+            "POST",
+            "/api/v1/notifications",
+            {
+                "title": f"发送密钥-{self.suffix}",
+                "content": "send-only key can send",
+                "channels": [log_id],
+            },
+        )
+        self.check("发送密钥可以发送通知", status == 201, f"{status} {body}")
+        send_only_id = body.get("id") if isinstance(body, dict) else None
+        send_only_deliveries = body.get("deliveries", []) if isinstance(body, dict) else []
+        self.check(
+            "发送密钥发送响应不包含渠道配置快照",
+            bool(send_only_deliveries)
+            and all("channel_config" not in item for item in send_only_deliveries),
+            f"{send_only_deliveries}",
+        )
+        status, _, body = self.send_client.request(
+            "GET", f"/api/v1/notifications/{send_only_id}"
+        )
+        self.check(
+            "发送密钥可读取通知详情但不含渠道配置快照",
+            status == 200
+            and all(
+                "channel_config" not in item
+                for item in body.get("deliveries", [])
+            ),
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "GET", f"/api/v1/notifications/{send_only_id}"
+        )
+        self.check(
+            "管理员仍可读取渠道配置快照",
+            status == 200
+            and any("channel_config" in item for item in body.get("deliveries", [])),
+            f"{status} {body}",
+        )
+
+        idempotency_payload = {
+            "title": f"幂等-{self.suffix}",
+            "content": "only once",
+            "channels": [log_id],
+        }
+        idempotency_headers = {"Idempotency-Key": f"e2e-{self.suffix}"}
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/notifications",
+            idempotency_payload,
+            extra_headers=idempotency_headers,
+        )
+        self.check("幂等键首次发送返回 201", status == 201, f"{status} {body}")
+        idempotent_id = body.get("id") if isinstance(body, dict) else None
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/notifications",
+            idempotency_payload,
+            extra_headers=idempotency_headers,
+        )
+        self.check(
+            "相同幂等键与内容返回首次通知",
+            status == 201 and body.get("id") == idempotent_id,
+            f"{status} {body}",
+        )
+        changed_payload = dict(idempotency_payload)
+        changed_payload["content"] = "different payload"
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/notifications",
+            changed_payload,
+            extra_headers=idempotency_headers,
+        )
+        self.check(
+            "相同幂等键不同内容返回 409",
+            status == 409
+            and body.get("error", {}).get("code") == "idempotency_conflict",
+            f"{status} {body}",
+        )
+
         # 4. Verify the webhook actually received the expected requests.
         webhook_records = [
             record
@@ -508,6 +618,21 @@ class Suite:
         self.check(
             "单渠道发送成功",
             status == 201 and body.get("status") == "success",
+            f"{status} {body}",
+        )
+
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/notifications",
+            {
+                "title": "typo",
+                "content": "unknown field must be rejected",
+                "chanels": [log_id],
+            },
+        )
+        self.check(
+            "未知 JSON 字段返回 400",
+            status == 400 and "unknown field" in json.dumps(body, ensure_ascii=False),
             f"{status} {body}",
         )
 
@@ -725,12 +850,14 @@ def main():
 
     mock_dir = Path(tempfile.mkdtemp(prefix="notify-hub-e2e-"))
     api_key = secrets.token_hex(24)
+    send_key = secrets.token_hex(24)
     api_port = free_port()
     base_url = f"http://127.0.0.1:{api_port}"
     env = os.environ.copy()
     env.update(
         {
             "NOTIFY_API_KEY": api_key,
+            "NOTIFY_SEND_API_KEY": send_key,
             "NOTIFY_PORT": str(api_port),
             "NOTIFY_LOG_FORMAT": "json",
             "NOTIFY_LOG_LEVEL": "info",
@@ -754,7 +881,7 @@ def main():
 
         print("==> 运行端到端测试", flush=True)
         client = APIClient(base_url, api_key)
-        suite = Suite(client, mocks, mock_dir)
+        suite = Suite(client, mocks, mock_dir, send_key)
         success = suite.run()
     except subprocess.CalledProcessError as exc:
         print(f"\n错误: 命令执行失败 (exit={exc.returncode})", file=sys.stderr)

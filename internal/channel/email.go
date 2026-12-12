@@ -28,13 +28,19 @@ type emailConfig struct {
 
 func parseEmailConfig(raw json.RawMessage) (emailConfig, error) {
 	var cfg emailConfig
-	if err := json.Unmarshal(raw, &cfg); err != nil {
+	if err := decodeConfig(raw, &cfg); err != nil {
 		return emailConfig{}, fmt.Errorf("invalid email config: %w", err)
 	}
 
 	cfg.Host = strings.TrimSpace(cfg.Host)
 	if cfg.Host == "" {
 		return emailConfig{}, fmt.Errorf("email config: host is required")
+	}
+	if strings.ContainsAny(cfg.Host, "/ \t\r\n") {
+		return emailConfig{}, fmt.Errorf("email config: host must not contain spaces or paths")
+	}
+	if strings.Contains(cfg.Host, ":") && net.ParseIP(cfg.Host) == nil {
+		return emailConfig{}, fmt.Errorf("email config: host must not include a port")
 	}
 	if cfg.Port == 0 {
 		cfg.Port = 587
@@ -193,15 +199,10 @@ func buildEmailMessage(msg Message, from *mail.Address, to []*mail.Address) ([]b
 		return nil, fmt.Errorf("encode email body: %w", err)
 	}
 
-	toHeader := make([]string, 0, len(to))
-	for _, address := range to {
-		toHeader = append(toHeader, address.String())
-	}
-
 	var message bytes.Buffer
 	fmt.Fprintf(&message, "From: %s\r\n", from.String())
-	fmt.Fprintf(&message, "To: %s\r\n", strings.Join(toHeader, ", "))
-	fmt.Fprintf(&message, "Subject: %s\r\n", mime.QEncoding.Encode("utf-8", msg.Title))
+	fmt.Fprintf(&message, "To: %s\r\n", formatAddressList(to))
+	fmt.Fprintf(&message, "Subject: %s\r\n", encodeHeaderValue(msg.Title))
 	fmt.Fprintf(&message, "Date: %s\r\n", msg.SentAt.UTC().Format(time.RFC1123Z))
 	message.WriteString("MIME-Version: 1.0\r\n")
 	message.WriteString("Content-Type: text/plain; charset=UTF-8\r\n")
@@ -210,4 +211,59 @@ func buildEmailMessage(msg Message, from *mail.Address, to []*mail.Address) ([]b
 	message.Write(quoted.Bytes())
 	message.WriteString("\r\n")
 	return message.Bytes(), nil
+}
+
+// encodeHeaderValue encodes a header value as RFC 2047 encoded words and folds
+// the result so that no physical line exceeds the RFC 5322 limit.
+func encodeHeaderValue(value string) string {
+	if value == "" {
+		return ""
+	}
+
+	const maxEncodedWordBytes = 75
+
+	words := make([]string, 0, 4)
+	var chunk strings.Builder
+	for _, r := range value {
+		candidate := chunk.String() + string(r)
+		if chunk.Len() > 0 && len(mime.QEncoding.Encode("utf-8", candidate)) > maxEncodedWordBytes {
+			words = append(words, mime.QEncoding.Encode("utf-8", chunk.String()))
+			chunk.Reset()
+		}
+		chunk.WriteRune(r)
+	}
+	if chunk.Len() > 0 {
+		words = append(words, mime.QEncoding.Encode("utf-8", chunk.String()))
+	}
+	if len(words) == 0 {
+		return ""
+	}
+	return strings.Join(words, "\r\n ")
+}
+
+// formatAddressList joins addresses and folds long recipient lists at address
+// boundaries. It leaves enough room for the header name and CRLF.
+func formatAddressList(addresses []*mail.Address) string {
+	const maxLineBytes = 900
+
+	lines := make([]string, 0, 2)
+	var current strings.Builder
+	for _, address := range addresses {
+		value := address.String()
+		separator := ""
+		if current.Len() > 0 {
+			separator = ", "
+		}
+		if current.Len() > 0 && current.Len()+len(separator)+len(value) > maxLineBytes {
+			lines = append(lines, current.String())
+			current.Reset()
+			separator = ""
+		}
+		current.WriteString(separator)
+		current.WriteString(value)
+	}
+	if current.Len() > 0 {
+		lines = append(lines, current.String())
+	}
+	return strings.Join(lines, "\r\n ")
 }

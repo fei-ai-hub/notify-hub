@@ -26,8 +26,10 @@ func (h *Handlers) serviceError(c *gin.Context, err error) {
 		respondError(c, http.StatusBadRequest, "invalid_request", err.Error())
 	case errors.Is(err, store.ErrNotFound):
 		respondError(c, http.StatusNotFound, "not_found", "resource not found")
+	case errors.Is(err, service.ErrIdempotencyConflict):
+		respondError(c, http.StatusConflict, "idempotency_conflict", err.Error())
 	case errors.Is(err, store.ErrConflict):
-		respondError(c, http.StatusConflict, "conflict", "a channel with this name already exists")
+		respondError(c, http.StatusConflict, "conflict", "resource already exists")
 	default:
 		h.logger.Error("request failed",
 			"method", c.Request.Method,

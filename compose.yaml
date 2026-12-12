@@ -12,18 +12,22 @@ services:
     restart: unless-stopped
     ports:
       - "${NOTIFY_PORT:-8080}:8080"
+    # 必须大于 NOTIFY_SHUTDOWN_TIMEOUT；调大停机超时时请同步调大该值。
+    stop_grace_period: 40s
     environment:
       GIN_MODE: "release"
       NOTIFY_HTTP_ADDR: ":8080"
       NOTIFY_DB_PATH: "/data/notify-hub.db"
       NOTIFY_API_KEY: "${NOTIFY_API_KEY:?NOTIFY_API_KEY must be set in .env}"
+      NOTIFY_SEND_API_KEY: "${NOTIFY_SEND_API_KEY:-}"
       NOTIFY_LOG_LEVEL: "${NOTIFY_LOG_LEVEL:-info}"
       NOTIFY_LOG_FORMAT: "${NOTIFY_LOG_FORMAT:-json}"
       NOTIFY_DISPATCH_TIMEOUT: "${NOTIFY_DISPATCH_TIMEOUT:-15s}"
+      NOTIFY_SHUTDOWN_TIMEOUT: "${NOTIFY_SHUTDOWN_TIMEOUT:-30s}"
     volumes:
       - notify-hub-data:/data
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/readyz"]
       interval: 30s
       timeout: 3s
       retries: 3
