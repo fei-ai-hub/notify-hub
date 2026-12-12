@@ -65,6 +65,8 @@ curl http://127.0.0.1:8080/healthz
 curl http://127.0.0.1:8080/readyz
 ```
 
+> 生产部署：API Key 和通知内容默认通过明文 HTTP 传输。不要把 `8080` 直接暴露到公网；建议把端口绑定改为 `127.0.0.1:${NOTIFY_PORT:-8080}:8080`，并在前面使用 Caddy、Nginx 等终止 TLS。
+
 创建日志渠道：
 
 ```bash
@@ -171,6 +173,7 @@ Webhook 可以访问内网地址，请按实际安全边界控制 API Key 的持
 | `NOTIFY_RATE_LIMIT_RPS` | `20` | 管理员密钥与发送密钥分别计数的令牌补充速率；`0` 关闭限流 |
 | `NOTIFY_RATE_LIMIT_BURST` | `40` | 每个令牌桶的容量；限流开启时必须大于 0 |
 | `NOTIFY_TRUSTED_PROXIES` | 空 | 可信反向代理 IP/CIDR，逗号分隔；留空时不信任 `X-Forwarded-For` |
+| `NOTIFY_MAX_CONCURRENT_DELIVERIES` | `64` | 所有通知共用的最大并发出站投递数，范围 1-4096 |
 
 Compose 会读取 `.env`。容器内数据库固定为 `/data/notify-hub.db`，使用命名卷 `notify-hub-data` 持久化。`compose.yaml` 的 `stop_grace_period` 固定为 `40s`；若调大 `NOTIFY_SHUTDOWN_TIMEOUT`，必须同步调大该值，否则容器会在优雅停机完成前被强制终止。
 

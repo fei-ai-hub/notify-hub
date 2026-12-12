@@ -178,7 +178,7 @@ Authorization: Bearer <NOTIFY_API_KEY>
 
 投递记录 `status` 为 `pending`、`success` 或 `failed`，失败时包含 `error`。`channel_config` 是投递时的脱敏配置快照，渠道后续修改或删除后仍可追溯当时的 URL、收件人等目标信息。使用 `NOTIFY_SEND_API_KEY` 调用 `POST /notifications` 时，`deliveries` 中不包含 `channel_config`；管理员密钥始终可见。
 
-服务启动时会收尾上次进程遗留的 `processing` 通知：仍为 `pending` 的投递标记为 `failed` 并写入中断原因，通知状态根据已完成的投递汇总为 `success` / `partial` / `failed`。这些记录不会自动重新投递。
+服务启动时会收尾上次进程遗留的 `processing` 通知，并修复任何仍包含 `pending` 投递的通知：`pending` 投递标记为 `failed` 并写入中断原因，通知状态根据已完成的投递重新汇总为 `success` / `partial` / `failed`。这些记录不会自动重新投递。
 
 ### `POST /notifications`
 
@@ -208,7 +208,7 @@ Authorization: Bearer <NOTIFY_API_KEY>
 - 指定已禁用的渠道返回 `400`
 - 没有任何可用渠道返回 `400`
 
-请求会等待投递完成，返回 `201 Created` 和最终通知对象，`Location` 指向通知详情。渠道投递并发执行，整体受 `NOTIFY_DISPATCH_TIMEOUT` 限制。
+请求会等待投递完成，返回 `201 Created` 和最终通知对象，`Location` 指向通知详情。渠道投递并发执行，整体受 `NOTIFY_DISPATCH_TIMEOUT` 限制；所有通知共用的并发出站投递数受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 限制。
 
 可选请求头：
 

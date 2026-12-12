@@ -24,6 +24,8 @@ type Config struct {
 	RateLimitRPS    float64
 	RateLimitBurst  int
 	TrustedProxies  []string
+
+	MaxConcurrentDeliveries int
 }
 
 // Load reads configuration from environment variables and applies defaults.
@@ -114,6 +116,16 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.TrustedProxies = trustedProxies
+
+	maxConcurrentRaw := strings.TrimSpace(getenv("NOTIFY_MAX_CONCURRENT_DELIVERIES", "64"))
+	maxConcurrent, err := strconv.Atoi(maxConcurrentRaw)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid NOTIFY_MAX_CONCURRENT_DELIVERIES: %w", err)
+	}
+	if maxConcurrent < 1 || maxConcurrent > 4096 {
+		return Config{}, fmt.Errorf("NOTIFY_MAX_CONCURRENT_DELIVERIES must be between 1 and 4096")
+	}
+	cfg.MaxConcurrentDeliveries = maxConcurrent
 
 	return cfg, nil
 }

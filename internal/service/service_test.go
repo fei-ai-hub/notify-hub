@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +23,11 @@ import (
 )
 
 func newTestService(t *testing.T, dispatchTimeout time.Duration) (*service.Service, *store.SQLiteStore) {
+	t.Helper()
+	return newTestServiceWithLimit(t, dispatchTimeout, 0)
+}
+
+func newTestServiceWithLimit(t *testing.T, dispatchTimeout time.Duration, maxConcurrent int) (*service.Service, *store.SQLiteStore) {
 	t.Helper()
 
 	st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "service.db"))
@@ -35,7 +41,7 @@ func newTestService(t *testing.T, dispatchTimeout time.Duration) (*service.Servi
 	})
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	svc := service.New(st, channel.NewRegistry(logger), logger, dispatchTimeout)
+	svc := service.New(st, channel.NewRegistry(logger), logger, dispatchTimeout, maxConcurrent)
 	return svc, st
 }
 
@@ -101,6 +107,45 @@ func TestSendAggregatesDeliveryResults(t *testing.T) {
 	}
 	if stored.Status != model.StatusPartial || len(stored.Deliveries) != 2 {
 		t.Fatalf("stored notification = %+v", stored)
+	}
+}
+
+func TestSendLimitsConcurrentDeliveries(t *testing.T) {
+	var active, maxActive atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		current := active.Add(1)
+		defer active.Add(-1)
+		for {
+			observed := maxActive.Load()
+			if current <= observed || maxActive.CompareAndSwap(observed, current) {
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	svc, _ := newTestServiceWithLimit(t, 2*time.Second, 2)
+	targets := make([]string, 6)
+	for i := range targets {
+		targets[i] = fmt.Sprintf("hook-%d", i)
+		createTestChannel(t, svc, targets[i], webhookConfig(t, server.URL, nil))
+	}
+
+	notification, err := svc.Send(t.Context(), service.SendInput{
+		Title:    "limited",
+		Content:  "fan out",
+		Channels: targets,
+	})
+	if err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if notification.Status != model.StatusSuccess {
+		t.Fatalf("status = %q, deliveries = %+v", notification.Status, notification.Deliveries)
+	}
+	if got := maxActive.Load(); got > 2 {
+		t.Fatalf("max concurrent deliveries = %d, want <= 2", got)
 	}
 }
 

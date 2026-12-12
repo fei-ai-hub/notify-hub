@@ -481,15 +481,44 @@ func (s *SQLiteStore) UpdateNotificationResult(ctx context.Context, id string, s
 const recoverInterruptedError = "delivery interrupted by process restart"
 
 // RecoverInterrupted finalizes notifications left in processing state by a
-// previous process. Deliveries that were still pending become failed, and the
-// overall notification status is derived from the results that were persisted
-// before the crash. The operation is idempotent.
+// previous process and repairs notifications that still have pending
+// deliveries (for example when persisting a delivery result failed). Pending
+// deliveries become failed, and the overall notification status is derived from
+// the results that were actually persisted. The operation is idempotent.
 func (s *SQLiteStore) RecoverInterrupted(ctx context.Context, finishedAt time.Time) (int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("begin recovery transaction: %w", err)
 	}
 	defer tx.Rollback()
+
+	// Collect affected notifications before changing delivery rows: every
+	// processing notification plus every notification that still has a pending
+	// delivery, even if its overall status was already finalized.
+	rows, err := tx.QueryContext(ctx, `
+		SELECT DISTINCT notification_id FROM deliveries WHERE status = ?
+		UNION
+		SELECT id FROM notifications WHERE status = ?`,
+		string(model.DeliveryStatusPending), string(model.StatusProcessing))
+	if err != nil {
+		return 0, fmt.Errorf("find interrupted notifications: %w", err)
+	}
+	var notificationIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("scan interrupted notification: %w", err)
+		}
+		notificationIDs = append(notificationIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, fmt.Errorf("find interrupted notifications: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, fmt.Errorf("find interrupted notifications: %w", err)
+	}
 
 	formattedFinishedAt := formatTimestamp(finishedAt)
 	if _, err := tx.ExecContext(ctx, `
@@ -504,39 +533,38 @@ func (s *SQLiteStore) RecoverInterrupted(ctx context.Context, finishedAt time.Ti
 		return 0, fmt.Errorf("fail interrupted deliveries: %w", err)
 	}
 
-	res, err := tx.ExecContext(ctx, `
-		UPDATE notifications
-		SET status = CASE
-				WHEN NOT EXISTS (
-					SELECT 1 FROM deliveries d
-					WHERE d.notification_id = notifications.id AND d.status <> ?
-				) THEN ?
-				WHEN EXISTS (
-					SELECT 1 FROM deliveries d
-					WHERE d.notification_id = notifications.id AND d.status = ?
-				) THEN ?
-				ELSE ?
-			END,
-			finished_at = ?
-		WHERE status = ?`,
-		string(model.DeliveryStatusSuccess), string(model.StatusSuccess),
-		string(model.DeliveryStatusSuccess), string(model.StatusPartial),
-		string(model.StatusFailed),
-		formattedFinishedAt,
-		string(model.StatusProcessing),
-	)
-	if err != nil {
-		return 0, fmt.Errorf("finish interrupted notifications: %w", err)
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("finish interrupted notifications: %w", err)
+	for _, id := range notificationIDs {
+		var status string
+		err := tx.QueryRowContext(ctx, `
+			SELECT CASE
+					WHEN NOT EXISTS (
+						SELECT 1 FROM deliveries
+						WHERE notification_id = ? AND status <> ?
+					) THEN ?
+					WHEN EXISTS (
+						SELECT 1 FROM deliveries
+						WHERE notification_id = ? AND status = ?
+					) THEN ?
+					ELSE ?
+				END`,
+			id, string(model.DeliveryStatusSuccess), string(model.StatusSuccess),
+			id, string(model.DeliveryStatusSuccess), string(model.StatusPartial),
+			string(model.StatusFailed),
+		).Scan(&status)
+		if err != nil {
+			return 0, fmt.Errorf("derive status for interrupted notification %s: %w", id, err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE notifications SET status = ?, finished_at = COALESCE(finished_at, ?) WHERE id = ?`,
+			status, formattedFinishedAt, id); err != nil {
+			return 0, fmt.Errorf("finish interrupted notification %s: %w", id, err)
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("commit recovery: %w", err)
 	}
-	return int(affected), nil
+	return len(notificationIDs), nil
 }
 
 func scanChannel(scanner interface{ Scan(dest ...any) error }) (*model.Channel, error) {

@@ -24,7 +24,8 @@ type webhookConfig struct {
 	TimeoutSeconds  int               `json:"timeout_seconds"`
 	FollowRedirects bool              `json:"follow_redirects"`
 
-	host string
+	scheme string
+	host   string
 }
 
 func parseWebhookConfig(raw json.RawMessage) (webhookConfig, error) {
@@ -50,6 +51,7 @@ func parseWebhookConfig(raw json.RawMessage) (webhookConfig, error) {
 	if parsed.User != nil {
 		return webhookConfig{}, fmt.Errorf("webhook config: url must not contain credentials; use headers instead")
 	}
+	cfg.scheme = parsed.Scheme
 	cfg.host = parsed.Host
 
 	cfg.Method = strings.ToUpper(strings.TrimSpace(cfg.Method))
@@ -70,6 +72,16 @@ func parseWebhookConfig(raw json.RawMessage) (webhookConfig, error) {
 		return webhookConfig{}, fmt.Errorf("webhook config: timeout_seconds must be between 1 and %d", int(maxWebhookTimeout/time.Second))
 	}
 	return cfg, nil
+}
+
+func (cfg webhookConfig) checkRedirect(req *http.Request, _ []*http.Request) error {
+	if !strings.EqualFold(req.URL.Host, cfg.host) {
+		return fmt.Errorf("webhook redirect to a different host is not allowed")
+	}
+	if !strings.EqualFold(req.URL.Scheme, cfg.scheme) {
+		return fmt.Errorf("webhook redirect must keep the original scheme")
+	}
+	return nil
 }
 
 // WebhookSender posts the notification as JSON to an HTTP endpoint.
@@ -123,13 +135,9 @@ func (s *WebhookSender) Send(ctx context.Context, raw json.RawMessage, msg Messa
 		}
 	} else {
 		// Custom headers may carry credentials, and net/http would forward them
-		// on cross-host redirects. Keep redirects on the configured host.
-		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-			if !strings.EqualFold(req.URL.Host, cfg.host) {
-				return fmt.Errorf("webhook redirect to a different host is not allowed")
-			}
-			return nil
-		}
+		// on same-host redirects. Keep redirects on the configured origin so an
+		// https target cannot silently downgrade to plaintext http.
+		client.CheckRedirect = cfg.checkRedirect
 	}
 	resp, err := client.Do(req)
 	if err != nil {

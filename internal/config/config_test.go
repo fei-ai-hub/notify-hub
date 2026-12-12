@@ -21,6 +21,7 @@ var configEnvKeys = []string{
 	"NOTIFY_RATE_LIMIT_RPS",
 	"NOTIFY_RATE_LIMIT_BURST",
 	"NOTIFY_TRUSTED_PROXIES",
+	"NOTIFY_MAX_CONCURRENT_DELIVERIES",
 }
 
 func clearConfigEnv(t *testing.T) {
@@ -64,6 +65,9 @@ func TestLoadDefaults(t *testing.T) {
 	if len(cfg.TrustedProxies) != 0 {
 		t.Fatalf("TrustedProxies = %v, want none", cfg.TrustedProxies)
 	}
+	if cfg.MaxConcurrentDeliveries != 64 {
+		t.Fatalf("MaxConcurrentDeliveries = %d, want 64", cfg.MaxConcurrentDeliveries)
+	}
 }
 
 func TestLoadRateLimitAndTrustedProxies(t *testing.T) {
@@ -71,6 +75,7 @@ func TestLoadRateLimitAndTrustedProxies(t *testing.T) {
 	t.Setenv("NOTIFY_RATE_LIMIT_RPS", "2.5")
 	t.Setenv("NOTIFY_RATE_LIMIT_BURST", "7")
 	t.Setenv("NOTIFY_TRUSTED_PROXIES", "127.0.0.1, 10.0.0.0/8")
+	t.Setenv("NOTIFY_MAX_CONCURRENT_DELIVERIES", "8")
 
 	cfg, err := Load()
 	if err != nil {
@@ -81,6 +86,9 @@ func TestLoadRateLimitAndTrustedProxies(t *testing.T) {
 	}
 	if strings.Join(cfg.TrustedProxies, ",") != "127.0.0.1,10.0.0.0/8" {
 		t.Fatalf("TrustedProxies = %v", cfg.TrustedProxies)
+	}
+	if cfg.MaxConcurrentDeliveries != 8 {
+		t.Fatalf("MaxConcurrentDeliveries = %d, want 8", cfg.MaxConcurrentDeliveries)
 	}
 
 	t.Setenv("NOTIFY_RATE_LIMIT_RPS", "0")
@@ -174,6 +182,16 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 			name:    "invalid trusted proxy",
 			env:     map[string]string{"NOTIFY_TRUSTED_PROXIES": "not-an-ip"},
 			wantErr: "NOTIFY_TRUSTED_PROXIES",
+		},
+		{
+			name:    "zero concurrent deliveries",
+			env:     map[string]string{"NOTIFY_MAX_CONCURRENT_DELIVERIES": "0"},
+			wantErr: "between 1 and 4096",
+		},
+		{
+			name:    "too many concurrent deliveries",
+			env:     map[string]string{"NOTIFY_MAX_CONCURRENT_DELIVERIES": "5000"},
+			wantErr: "between 1 and 4096",
 		},
 	}
 

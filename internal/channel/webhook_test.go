@@ -156,6 +156,27 @@ func TestWebhookRedirectsStayOnConfiguredHost(t *testing.T) {
 	}
 }
 
+func TestWebhookRedirectRejectsSchemeDowngrade(t *testing.T) {
+	cfg := webhookConfig{scheme: "https", host: "example.com"}
+
+	sameOrigin := httptest.NewRequest(http.MethodGet, "https://example.com/target", nil)
+	if err := cfg.checkRedirect(sameOrigin, nil); err != nil {
+		t.Fatalf("same-origin redirect error = %v", err)
+	}
+
+	downgrade := httptest.NewRequest(http.MethodGet, "http://example.com/target", nil)
+	err := cfg.checkRedirect(downgrade, nil)
+	if err == nil || !strings.Contains(err.Error(), "scheme") {
+		t.Fatalf("downgrade error = %v, want scheme error", err)
+	}
+
+	upgrade := httptest.NewRequest(http.MethodGet, "https://other.example.com/target", nil)
+	err = cfg.checkRedirect(upgrade, nil)
+	if err == nil || !strings.Contains(err.Error(), "host") {
+		t.Fatalf("cross-host error = %v, want host error", err)
+	}
+}
+
 func TestWebhookConfigValidation(t *testing.T) {
 	tests := []struct {
 		name    string

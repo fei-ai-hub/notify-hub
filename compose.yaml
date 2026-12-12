@@ -11,6 +11,7 @@ services:
     container_name: notify-hub
     restart: unless-stopped
     ports:
+      # 生产环境建议改为只绑定 127.0.0.1，并在前面放 TLS 反向代理。
       - "${NOTIFY_PORT:-8080}:8080"
     # 必须大于 NOTIFY_SHUTDOWN_TIMEOUT；调大停机超时时请同步调大该值。
     stop_grace_period: 40s
@@ -27,6 +28,7 @@ services:
       NOTIFY_RATE_LIMIT_RPS: "${NOTIFY_RATE_LIMIT_RPS:-20}"
       NOTIFY_RATE_LIMIT_BURST: "${NOTIFY_RATE_LIMIT_BURST:-40}"
       NOTIFY_TRUSTED_PROXIES: "${NOTIFY_TRUSTED_PROXIES:-}"
+      NOTIFY_MAX_CONCURRENT_DELIVERIES: "${NOTIFY_MAX_CONCURRENT_DELIVERIES:-64}"
     volumes:
       - notify-hub-data:/data
     healthcheck:

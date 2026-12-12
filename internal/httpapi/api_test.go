@@ -47,7 +47,7 @@ func newTestAPIWithConfig(t *testing.T, cfg config.Config) *testAPI {
 	})
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	svc := service.New(st, channel.NewRegistry(logger), logger, 5*time.Second)
+	svc := service.New(st, channel.NewRegistry(logger), logger, 5*time.Second, 0)
 	router := httpapi.NewRouter(cfg, svc, logger)
 
 	server := httptest.NewServer(router)

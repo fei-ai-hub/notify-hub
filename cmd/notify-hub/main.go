@@ -53,14 +53,14 @@ func run() error {
 	defer st.Close()
 
 	registry := channel.NewRegistry(logger)
-	svc := service.New(st, registry, logger, cfg.DispatchTimeout)
+	svc := service.New(st, registry, logger, cfg.DispatchTimeout, cfg.MaxConcurrentDeliveries)
 
 	recovered, err := svc.RecoverInterrupted(ctx)
 	if err != nil {
 		return fmt.Errorf("recover interrupted notifications: %w", err)
 	}
 	if recovered > 0 {
-		logger.Warn("finalized notifications interrupted by a previous process", "count", recovered)
+		logger.Warn("reconciled notifications left unfinished or inconsistent by a previous process", "count", recovered)
 	}
 
 	router := httpapi.NewRouter(cfg, svc, logger)

@@ -221,6 +221,7 @@ func TestRecoverInterruptedNotifications(t *testing.T) {
 	insert("ntf_partial", model.DeliveryStatusPending, model.DeliveryStatusPending)
 	insert("ntf_success", model.DeliveryStatusPending)
 	insert("ntf_done", model.DeliveryStatusSuccess)
+	insert("ntf_inconsistent", model.DeliveryStatusPending, model.DeliveryStatusPending)
 
 	if err := st.UpdateDeliveryResult(ctx, "ntf_partial-d0", model.DeliveryStatusSuccess, "", createdAt.Add(time.Second)); err != nil {
 		t.Fatalf("complete partial delivery: %v", err)
@@ -228,9 +229,16 @@ func TestRecoverInterruptedNotifications(t *testing.T) {
 	if err := st.UpdateDeliveryResult(ctx, "ntf_success-d0", model.DeliveryStatusSuccess, "", createdAt.Add(time.Second)); err != nil {
 		t.Fatalf("complete successful delivery: %v", err)
 	}
+	if err := st.UpdateDeliveryResult(ctx, "ntf_inconsistent-d0", model.DeliveryStatusSuccess, "", createdAt.Add(time.Second)); err != nil {
+		t.Fatalf("complete inconsistent delivery: %v", err)
+	}
 	completedAt := createdAt.Add(2 * time.Second)
 	if err := st.UpdateNotificationResult(ctx, "ntf_done", model.StatusSuccess, completedAt); err != nil {
 		t.Fatalf("complete notification: %v", err)
+	}
+	// Simulate a finalized notification whose delivery result write failed.
+	if err := st.UpdateNotificationResult(ctx, "ntf_inconsistent", model.StatusSuccess, completedAt); err != nil {
+		t.Fatalf("finalize inconsistent notification: %v", err)
 	}
 
 	recoveredAt := createdAt.Add(3 * time.Second)
@@ -238,8 +246,8 @@ func TestRecoverInterruptedNotifications(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RecoverInterrupted() error = %v", err)
 	}
-	if count != 3 {
-		t.Fatalf("recovered = %d, want 3", count)
+	if count != 4 {
+		t.Fatalf("recovered = %d, want 4", count)
 	}
 
 	tests := []struct {
@@ -251,6 +259,7 @@ func TestRecoverInterruptedNotifications(t *testing.T) {
 		{"ntf_partial", model.StatusPartial, recoveredAt},
 		{"ntf_success", model.StatusSuccess, recoveredAt},
 		{"ntf_done", model.StatusSuccess, completedAt},
+		{"ntf_inconsistent", model.StatusPartial, completedAt},
 	}
 	for _, tc := range tests {
 		got, err := st.GetNotification(ctx, tc.id)

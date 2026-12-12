@@ -42,6 +42,8 @@ const (
 	maxTargets           = 100
 	maxDeliveryErr       = 1000
 	maxIdempotencyKeyLen = 200
+
+	defaultMaxConcurrentDeliveries = 64
 )
 
 // Service implements notification and channel use cases.
@@ -50,22 +52,28 @@ type Service struct {
 	channels        *channel.Registry
 	logger          *slog.Logger
 	dispatchTimeout time.Duration
+	deliverySlots   chan struct{}
 	now             func() time.Time
 }
 
-// New creates a Service.
-func New(st store.Store, channels *channel.Registry, logger *slog.Logger, dispatchTimeout time.Duration) *Service {
+// New creates a Service. maxConcurrentDeliveries bounds outbound channel calls
+// across all in-flight notifications; zero selects the default.
+func New(st store.Store, channels *channel.Registry, logger *slog.Logger, dispatchTimeout time.Duration, maxConcurrentDeliveries int) *Service {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	if dispatchTimeout <= 0 {
 		dispatchTimeout = 15 * time.Second
 	}
+	if maxConcurrentDeliveries <= 0 {
+		maxConcurrentDeliveries = defaultMaxConcurrentDeliveries
+	}
 	return &Service{
 		store:           st,
 		channels:        channels,
 		logger:          logger,
 		dispatchTimeout: dispatchTimeout,
+		deliverySlots:   make(chan struct{}, maxConcurrentDeliveries),
 		now:             time.Now,
 	}
 }
@@ -197,14 +205,26 @@ func (s *Service) dispatch(ctx context.Context, notification *model.Notification
 
 			target := channels[index]
 			delivery := &deliveries[index]
-			sendErr := s.channels.Send(dispatchCtx, &target, channel.Message{
-				NotificationID: notification.ID,
-				Title:          notification.Title,
-				Content:        notification.Content,
-				Severity:       notification.Severity,
-				Metadata:       notification.Metadata,
-				SentAt:         notification.CreatedAt,
-			})
+
+			var sendErr error
+			select {
+			case s.deliverySlots <- struct{}{}:
+				if err := dispatchCtx.Err(); err != nil {
+					sendErr = fmt.Errorf("delivery skipped: %w", err)
+				} else {
+					sendErr = s.channels.Send(dispatchCtx, &target, channel.Message{
+						NotificationID: notification.ID,
+						Title:          notification.Title,
+						Content:        notification.Content,
+						Severity:       notification.Severity,
+						Metadata:       notification.Metadata,
+						SentAt:         notification.CreatedAt,
+					})
+				}
+				<-s.deliverySlots
+			case <-dispatchCtx.Done():
+				sendErr = fmt.Errorf("delivery skipped: %w", dispatchCtx.Err())
+			}
 
 			status := model.DeliveryStatusSuccess
 			errorMessage := ""
@@ -222,7 +242,7 @@ func (s *Service) dispatch(ctx context.Context, notification *model.Notification
 			delivery.Error = errorMessage
 			delivery.FinishedAt = &finishedAt
 
-			if err := s.store.UpdateDeliveryResult(baseCtx, delivery.ID, status, errorMessage, finishedAt); err != nil {
+			if err := s.persistDeliveryResult(baseCtx, delivery.ID, status, errorMessage, finishedAt); err != nil {
 				s.logger.Error("persist delivery result failed",
 					"notification_id", notification.ID,
 					"delivery_id", delivery.ID,
@@ -252,8 +272,33 @@ func (s *Service) dispatch(ctx context.Context, notification *model.Notification
 	}
 }
 
-// RecoverInterrupted finalizes notifications that were still processing when a
-// previous process exited. It returns the number of notifications recovered.
+func (s *Service) persistDeliveryResult(ctx context.Context, deliveryID string, status model.DeliveryStatus, errorMessage string, finishedAt time.Time) error {
+	const attempts = 3
+	const backoff = 25 * time.Millisecond
+
+	var err error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		err = s.store.UpdateDeliveryResult(ctx, deliveryID, status, errorMessage, finishedAt)
+		if err == nil {
+			return nil
+		}
+		if attempt == attempts {
+			break
+		}
+		timer := time.NewTimer(time.Duration(attempt) * backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return err
+}
+
+// RecoverInterrupted finalizes notifications left in processing state and
+// repairs notifications that still have pending deliveries after a previous
+// process exited. It returns the number of notifications reconciled.
 func (s *Service) RecoverInterrupted(ctx context.Context) (int, error) {
 	return s.store.RecoverInterrupted(ctx, s.now().UTC())
 }
