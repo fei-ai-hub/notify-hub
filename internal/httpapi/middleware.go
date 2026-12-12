@@ -29,6 +29,16 @@ func requestIDMiddleware() gin.HandlerFunc {
 	}
 }
 
+func securityHeadersMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		// Responses may contain notification content or channel metadata and
+		// must not be stored by shared caches keyed only on the URL.
+		c.Header("Cache-Control", "no-store")
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Next()
+	}
+}
+
 func accessLogMiddleware(logger *slog.Logger) gin.HandlerFunc {
 	if logger == nil {
 		logger = slog.Default()

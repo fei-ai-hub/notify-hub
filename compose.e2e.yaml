@@ -3,6 +3,11 @@ services:
     # Isolate the e2e container from the production compose project.
     container_name: notify-hub-e2e
     restart: "no"
+    environment:
+      # The test suite issues many requests in a burst; keep the limiter out
+      # of the way. Rate limiting is covered by unit tests.
+      NOTIFY_RATE_LIMIT_RPS: "1000"
+      NOTIFY_RATE_LIMIT_BURST: "1000"
     extra_hosts:
       # Let the container reach the mock webhook / SMTP servers on the host.
       - "host.docker.internal:host-gateway"

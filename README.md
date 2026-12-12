@@ -11,6 +11,8 @@
 - 发送审计：通知与每个渠道的投递结果落库，可查询、筛选、分页
 - SQLite 持久化：纯 Go 驱动，无需额外数据库；WAL 模式
 - API Key 鉴权：支持 `X-API-Key` 或 `Authorization: Bearer`
+- 内置限流：管理员密钥和发送密钥分别限流
+- 崩溃恢复：启动时自动收尾上次进程遗留的 `processing` / `pending` 记录
 - 结构化日志、请求 ID、优雅停机
 - 单容器部署，Docker Compose 固定版本
 
@@ -161,15 +163,20 @@ Webhook 可以访问内网地址，请按实际安全边界控制 API Key 的持
 | `NOTIFY_DB_PATH` | `./data/notify-hub.db` | SQLite 文件路径 |
 | `NOTIFY_API_KEY` | 空 | 管理员 API 密钥；为空时关闭鉴权（不建议） |
 | `NOTIFY_ADMIN_API_KEY` | 空 | 管理员密钥别名，优先级高于 `NOTIFY_API_KEY`；Compose 部署请使用 `NOTIFY_API_KEY` |
-| `NOTIFY_SEND_API_KEY` | 空 | 可选发送密钥，仅允许发送通知和查询通知详情；必须与管理员密钥不同 |
+| `NOTIFY_SEND_API_KEY` | 空 | 可选发送密钥，仅允许 `POST /notifications`；必须与管理员密钥不同 |
 | `NOTIFY_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 | `NOTIFY_LOG_FORMAT` | `text` | `text` / `json` |
 | `NOTIFY_SHUTDOWN_TIMEOUT` | `30s` | 优雅停机超时，必须大于 `NOTIFY_DISPATCH_TIMEOUT` |
 | `NOTIFY_DISPATCH_TIMEOUT` | `15s` | 单次通知全部渠道投递的总超时 |
+| `NOTIFY_RATE_LIMIT_RPS` | `20` | 管理员密钥与发送密钥分别计数的令牌补充速率；`0` 关闭限流 |
+| `NOTIFY_RATE_LIMIT_BURST` | `40` | 每个令牌桶的容量；限流开启时必须大于 0 |
+| `NOTIFY_TRUSTED_PROXIES` | 空 | 可信反向代理 IP/CIDR，逗号分隔；留空时不信任 `X-Forwarded-For` |
 
 Compose 会读取 `.env`。容器内数据库固定为 `/data/notify-hub.db`，使用命名卷 `notify-hub-data` 持久化。`compose.yaml` 的 `stop_grace_period` 固定为 `40s`；若调大 `NOTIFY_SHUTDOWN_TIMEOUT`，必须同步调大该值，否则容器会在优雅停机完成前被强制终止。
 
-> 安全提示：只设置 `NOTIFY_API_KEY` 时，该密钥同时拥有渠道管理权限，可以创建任意 Webhook/Email 目标并访问内网。若要把密钥分发给多个业务系统，请同时设置 `NOTIFY_SEND_API_KEY`，业务系统只使用发送密钥；发送密钥必须与管理员密钥不同。发送密钥可按 ID 读取通知详情，但响应中不会返回 `channel_config` 投递目标快照。
+> 安全提示：只设置 `NOTIFY_API_KEY` 时，该密钥同时拥有渠道管理权限，可以创建任意 Webhook/Email 目标并访问内网。若要把密钥分发给多个业务系统，请同时设置 `NOTIFY_SEND_API_KEY`，业务系统只使用发送密钥；发送密钥必须与管理员密钥不同。发送密钥只能发送通知，不能查询通知列表、通知详情或管理渠道；发送接口会直接返回最终投递结果，重试时配合 `Idempotency-Key` 获取首次结果。需要查询历史记录时请使用管理员密钥。
+
+限流按管理员密钥和发送密钥分别计数；未通过鉴权的请求直接返回 `401`，不进入限流桶，因此无法通过伪造 API Key 消耗或撑大限流状态。只有配置了 `NOTIFY_TRUSTED_PROXIES`，服务才会采信反向代理传入的 `X-Forwarded-For`，否则访问日志使用直连地址。
 
 ## 本地开发
 
@@ -244,17 +251,18 @@ SQLite 使用 WAL 模式，运行中直接复制文件可能丢失未检查点�
 ## 当前限制与路线图
 
 - 发送为同步执行：请求会等待所有渠道返回，受 `NOTIFY_DISPATCH_TIMEOUT` 限制
-- 进程在投递过程中崩溃时，记录可能停留在 `processing` / `pending`
+- 进程在投递过程中崩溃时，下次启动会把遗留的 `processing` 通知收尾为 `success` / `partial` / `failed`，未完成的投递标记为失败；不会自动重新投递
 - 暂无自动重试、模板、订阅和路由规则
 - 渠道配置（含邮件密码）以明文存储在 SQLite 中，请保护数据库和 API Key；API 响应会隐藏密码和 Webhook 鉴权头
 - 支持 `Idempotency-Key` 请求头：相同 key 且请求内容相同时返回已有通知；内容不同返回 `409`，避免误用旧结果
+- 限流是单进程内存实现；多副本部署需要外部共享限流（当前 SQLite 设计也面向单实例）
 
 后续计划：
 
 1. `web/` 前端管理界面
 2. 异步队列、失败重试和死信记录
 3. 通知模板与变量渲染
-4. 订阅偏好、路由规则和限流
+4. 订阅偏好、路由规则和更细粒度限流
 5. Prometheus 指标与多租户
 
 ## 文档

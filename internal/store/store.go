@@ -33,4 +33,5 @@ type Store interface {
 	ListNotifications(ctx context.Context, filter model.NotificationFilter) ([]model.Notification, int, error)
 	UpdateDeliveryResult(ctx context.Context, deliveryID string, status model.DeliveryStatus, errMessage string, finishedAt time.Time) error
 	UpdateNotificationResult(ctx context.Context, id string, status model.NotificationStatus, finishedAt time.Time) error
+	RecoverInterrupted(ctx context.Context, finishedAt time.Time) (int, error)
 }

@@ -29,7 +29,14 @@ func NewRouter(cfg config.Config, svc *service.Service, logger *slog.Logger) *gi
 
 	router := gin.New()
 	router.HandleMethodNotAllowed = true
+	// Only trust X-Forwarded-For when the operator explicitly configures
+	// proxies. Otherwise c.ClientIP() would happily log a spoofed address.
+	if err := router.SetTrustedProxies(cfg.TrustedProxies); err != nil {
+		logger.Warn("invalid trusted proxy configuration; proxy headers are ignored", "error", err)
+		_ = router.SetTrustedProxies(nil)
+	}
 	router.Use(
+		securityHeadersMiddleware(),
 		requestIDMiddleware(),
 		accessLogMiddleware(logger),
 		gin.CustomRecovery(func(c *gin.Context, recovered any) {
@@ -60,16 +67,22 @@ func NewRouter(cfg config.Config, svc *service.Service, logger *slog.Logger) *gi
 
 	adminOnly := authMiddleware(cfg.AdminAPIKey, cfg.SendAPIKey, false)
 	adminOrSend := authMiddleware(cfg.AdminAPIKey, cfg.SendAPIKey, true)
+	rateLimit := rateLimitMiddleware(cfg.RateLimitRPS, cfg.RateLimitBurst)
 
-	api.GET("/channels", adminOnly, handlers.listChannels)
-	api.POST("/channels", adminOnly, handlers.createChannel)
-	api.GET("/channels/:id", adminOnly, handlers.getChannel)
-	api.PATCH("/channels/:id", adminOnly, handlers.updateChannel)
-	api.DELETE("/channels/:id", adminOnly, handlers.deleteChannel)
+	// Rate limiting runs after authentication so the bucket is keyed by auth
+	// scope, not by an arbitrary API key supplied by the client.
+	adminAPI := api.Group("", adminOnly, rateLimit)
+	adminAPI.GET("/channels", handlers.listChannels)
+	adminAPI.POST("/channels", handlers.createChannel)
+	adminAPI.GET("/channels/:id", handlers.getChannel)
+	adminAPI.PATCH("/channels/:id", handlers.updateChannel)
+	adminAPI.DELETE("/channels/:id", handlers.deleteChannel)
+	adminAPI.GET("/notifications", handlers.listNotifications)
+	// Send-only keys get the final result from POST /notifications, including
+	// idempotent replays. Reading arbitrary notifications stays admin-only.
+	adminAPI.GET("/notifications/:id", handlers.getNotification)
 
-	api.POST("/notifications", adminOrSend, handlers.sendNotification)
-	api.GET("/notifications", adminOnly, handlers.listNotifications)
-	api.GET("/notifications/:id", adminOrSend, handlers.getNotification)
+	api.POST("/notifications", adminOrSend, rateLimit, handlers.sendNotification)
 
 	router.NoRoute(func(c *gin.Context) {
 		respondError(c, http.StatusNotFound, "not_found", "route not found")

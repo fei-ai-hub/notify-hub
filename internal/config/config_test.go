@@ -18,6 +18,9 @@ var configEnvKeys = []string{
 	"NOTIFY_LOG_FORMAT",
 	"NOTIFY_SHUTDOWN_TIMEOUT",
 	"NOTIFY_DISPATCH_TIMEOUT",
+	"NOTIFY_RATE_LIMIT_RPS",
+	"NOTIFY_RATE_LIMIT_BURST",
+	"NOTIFY_TRUSTED_PROXIES",
 }
 
 func clearConfigEnv(t *testing.T) {
@@ -54,6 +57,38 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.DispatchTimeout != 15*time.Second {
 		t.Fatalf("DispatchTimeout = %s", cfg.DispatchTimeout)
+	}
+	if cfg.RateLimitRPS != 20 || cfg.RateLimitBurst != 40 {
+		t.Fatalf("rate limit = %v/%d", cfg.RateLimitRPS, cfg.RateLimitBurst)
+	}
+	if len(cfg.TrustedProxies) != 0 {
+		t.Fatalf("TrustedProxies = %v, want none", cfg.TrustedProxies)
+	}
+}
+
+func TestLoadRateLimitAndTrustedProxies(t *testing.T) {
+	clearConfigEnv(t)
+	t.Setenv("NOTIFY_RATE_LIMIT_RPS", "2.5")
+	t.Setenv("NOTIFY_RATE_LIMIT_BURST", "7")
+	t.Setenv("NOTIFY_TRUSTED_PROXIES", "127.0.0.1, 10.0.0.0/8")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.RateLimitRPS != 2.5 || cfg.RateLimitBurst != 7 {
+		t.Fatalf("rate limit = %v/%d", cfg.RateLimitRPS, cfg.RateLimitBurst)
+	}
+	if strings.Join(cfg.TrustedProxies, ",") != "127.0.0.1,10.0.0.0/8" {
+		t.Fatalf("TrustedProxies = %v", cfg.TrustedProxies)
+	}
+
+	t.Setenv("NOTIFY_RATE_LIMIT_RPS", "0")
+	if cfg, err = Load(); err != nil {
+		t.Fatalf("load disabled limiter: %v", err)
+	}
+	if cfg.RateLimitRPS != 0 || cfg.RateLimitBurst != 0 {
+		t.Fatalf("disabled rate limit = %v/%d, want 0/0", cfg.RateLimitRPS, cfg.RateLimitBurst)
 	}
 }
 
@@ -116,6 +151,29 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 				"NOTIFY_DISPATCH_TIMEOUT": "15s",
 			},
 			wantErr: "must be greater than",
+		},
+		{
+			name:    "invalid rate limit",
+			env:     map[string]string{"NOTIFY_RATE_LIMIT_RPS": "fast"},
+			wantErr: "NOTIFY_RATE_LIMIT_RPS",
+		},
+		{
+			name:    "negative rate limit",
+			env:     map[string]string{"NOTIFY_RATE_LIMIT_RPS": "-1"},
+			wantErr: "must not be negative",
+		},
+		{
+			name: "zero burst with enabled limiter",
+			env: map[string]string{
+				"NOTIFY_RATE_LIMIT_RPS":   "10",
+				"NOTIFY_RATE_LIMIT_BURST": "0",
+			},
+			wantErr: "NOTIFY_RATE_LIMIT_BURST must be positive",
+		},
+		{
+			name:    "invalid trusted proxy",
+			env:     map[string]string{"NOTIFY_TRUSTED_PROXIES": "not-an-ip"},
+			wantErr: "NOTIFY_TRUSTED_PROXIES",
 		},
 	}
 

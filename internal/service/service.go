@@ -252,6 +252,12 @@ func (s *Service) dispatch(ctx context.Context, notification *model.Notification
 	}
 }
 
+// RecoverInterrupted finalizes notifications that were still processing when a
+// previous process exited. It returns the number of notifications recovered.
+func (s *Service) RecoverInterrupted(ctx context.Context) (int, error) {
+	return s.store.RecoverInterrupted(ctx, s.now().UTC())
+}
+
 // ListNotifications returns notifications and the total count.
 func (s *Service) ListNotifications(ctx context.Context, filter model.NotificationFilter) ([]model.Notification, int, error) {
 	return s.store.ListNotifications(ctx, filter)

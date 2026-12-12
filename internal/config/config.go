@@ -3,7 +3,10 @@ package config
 import (
 	"fmt"
 	"log/slog"
+	"math"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -18,6 +21,9 @@ type Config struct {
 	LogFormat       string
 	ShutdownTimeout time.Duration
 	DispatchTimeout time.Duration
+	RateLimitRPS    float64
+	RateLimitBurst  int
+	TrustedProxies  []string
 }
 
 // Load reads configuration from environment variables and applies defaults.
@@ -77,7 +83,68 @@ func Load() (Config, error) {
 		)
 	}
 
+	rateLimitRPS, err := parseFloat("NOTIFY_RATE_LIMIT_RPS", "20")
+	if err != nil {
+		return Config{}, err
+	}
+	if rateLimitRPS < 0 {
+		return Config{}, fmt.Errorf("NOTIFY_RATE_LIMIT_RPS must not be negative")
+	}
+	cfg.RateLimitRPS = rateLimitRPS
+
+	burstRaw := strings.TrimSpace(getenv("NOTIFY_RATE_LIMIT_BURST", "40"))
+	burst, err := strconv.Atoi(burstRaw)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid NOTIFY_RATE_LIMIT_BURST: %w", err)
+	}
+	if burst < 0 {
+		return Config{}, fmt.Errorf("NOTIFY_RATE_LIMIT_BURST must not be negative")
+	}
+	if rateLimitRPS > 0 && burst == 0 {
+		return Config{}, fmt.Errorf("NOTIFY_RATE_LIMIT_BURST must be positive when NOTIFY_RATE_LIMIT_RPS is enabled")
+	}
+	if rateLimitRPS == 0 {
+		// A zero rate disables the limiter; the burst value is irrelevant.
+		burst = 0
+	}
+	cfg.RateLimitBurst = burst
+
+	trustedProxies, err := parseTrustedProxies(getenv("NOTIFY_TRUSTED_PROXIES", ""))
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.TrustedProxies = trustedProxies
+
 	return cfg, nil
+}
+
+func parseFloat(key, fallback string) (float64, error) {
+	raw := strings.TrimSpace(getenv(key, fallback))
+	value, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s: %w", key, err)
+	}
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, fmt.Errorf("invalid %s: must be a finite number", key)
+	}
+	return value, nil
+}
+
+func parseTrustedProxies(raw string) ([]string, error) {
+	var proxies []string
+	for _, part := range strings.Split(raw, ",") {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			continue
+		}
+		if net.ParseIP(entry) == nil {
+			if _, _, err := net.ParseCIDR(entry); err != nil {
+				return nil, fmt.Errorf("invalid NOTIFY_TRUSTED_PROXIES entry %q: must be an IP address or CIDR", entry)
+			}
+		}
+		proxies = append(proxies, entry)
+	}
+	return proxies, nil
 }
 
 func getenv(key, fallback string) string {

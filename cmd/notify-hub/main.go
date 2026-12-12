@@ -54,6 +54,15 @@ func run() error {
 
 	registry := channel.NewRegistry(logger)
 	svc := service.New(st, registry, logger, cfg.DispatchTimeout)
+
+	recovered, err := svc.RecoverInterrupted(ctx)
+	if err != nil {
+		return fmt.Errorf("recover interrupted notifications: %w", err)
+	}
+	if recovered > 0 {
+		logger.Warn("finalized notifications interrupted by a previous process", "count", recovered)
+	}
+
 	router := httpapi.NewRouter(cfg, svc, logger)
 
 	server := &http.Server{

@@ -488,12 +488,8 @@ class Suite:
             "GET", f"/api/v1/notifications/{send_only_id}"
         )
         self.check(
-            "发送密钥可读取通知详情但不含渠道配置快照",
-            status == 200
-            and all(
-                "channel_config" not in item
-                for item in body.get("deliveries", [])
-            ),
+            "发送密钥访问通知详情返回 403",
+            status == 403,
             f"{status} {body}",
         )
         status, _, body = self.client.request(

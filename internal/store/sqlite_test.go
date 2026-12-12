@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -180,5 +181,116 @@ func TestNotificationLifecycle(t *testing.T) {
 
 	if _, err := st.GetNotification(ctx, "missing"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetNotification(missing) error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestRecoverInterruptedNotifications(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	createdAt := time.Now().UTC().Truncate(time.Microsecond)
+
+	insert := func(id string, statuses ...model.DeliveryStatus) {
+		t.Helper()
+		notification := &model.Notification{
+			ID:        id,
+			Title:     "interrupted",
+			Content:   "delivery was in flight",
+			Severity:  model.SeverityInfo,
+			Metadata:  json.RawMessage(`{}`),
+			Status:    model.StatusProcessing,
+			CreatedAt: createdAt,
+		}
+		deliveries := make([]model.Delivery, len(statuses))
+		for i, status := range statuses {
+			deliveries[i] = model.Delivery{
+				ID:             fmt.Sprintf("%s-d%d", id, i),
+				NotificationID: id,
+				ChannelID:      "ch_1",
+				ChannelName:    "log",
+				ChannelType:    model.ChannelTypeLog,
+				Status:         status,
+				CreatedAt:      createdAt,
+			}
+		}
+		if err := st.CreateNotification(ctx, notification, deliveries); err != nil {
+			t.Fatalf("CreateNotification(%s) error = %v", id, err)
+		}
+	}
+
+	insert("ntf_failed", model.DeliveryStatusPending, model.DeliveryStatusPending)
+	insert("ntf_partial", model.DeliveryStatusPending, model.DeliveryStatusPending)
+	insert("ntf_success", model.DeliveryStatusPending)
+	insert("ntf_done", model.DeliveryStatusSuccess)
+
+	if err := st.UpdateDeliveryResult(ctx, "ntf_partial-d0", model.DeliveryStatusSuccess, "", createdAt.Add(time.Second)); err != nil {
+		t.Fatalf("complete partial delivery: %v", err)
+	}
+	if err := st.UpdateDeliveryResult(ctx, "ntf_success-d0", model.DeliveryStatusSuccess, "", createdAt.Add(time.Second)); err != nil {
+		t.Fatalf("complete successful delivery: %v", err)
+	}
+	completedAt := createdAt.Add(2 * time.Second)
+	if err := st.UpdateNotificationResult(ctx, "ntf_done", model.StatusSuccess, completedAt); err != nil {
+		t.Fatalf("complete notification: %v", err)
+	}
+
+	recoveredAt := createdAt.Add(3 * time.Second)
+	count, err := st.RecoverInterrupted(ctx, recoveredAt)
+	if err != nil {
+		t.Fatalf("RecoverInterrupted() error = %v", err)
+	}
+	if count != 3 {
+		t.Fatalf("recovered = %d, want 3", count)
+	}
+
+	tests := []struct {
+		id           string
+		wantStatus   model.NotificationStatus
+		wantFinished time.Time
+	}{
+		{"ntf_failed", model.StatusFailed, recoveredAt},
+		{"ntf_partial", model.StatusPartial, recoveredAt},
+		{"ntf_success", model.StatusSuccess, recoveredAt},
+		{"ntf_done", model.StatusSuccess, completedAt},
+	}
+	for _, tc := range tests {
+		got, err := st.GetNotification(ctx, tc.id)
+		if err != nil {
+			t.Fatalf("GetNotification(%s) error = %v", tc.id, err)
+		}
+		if got.Status != tc.wantStatus {
+			t.Fatalf("%s status = %q, want %q", tc.id, got.Status, tc.wantStatus)
+		}
+		if got.FinishedAt == nil || !got.FinishedAt.Equal(tc.wantFinished) {
+			t.Fatalf("%s finished_at = %v, want %v", tc.id, got.FinishedAt, tc.wantFinished)
+		}
+		for _, delivery := range got.Deliveries {
+			if delivery.Status == model.DeliveryStatusSuccess {
+				continue
+			}
+			if delivery.Status != model.DeliveryStatusFailed {
+				t.Fatalf("%s delivery %s status = %q, want failed", tc.id, delivery.ID, delivery.Status)
+			}
+			if delivery.Error == "" {
+				t.Fatalf("%s delivery %s has no error", tc.id, delivery.ID)
+			}
+		}
+	}
+
+	failed, err := st.GetNotification(ctx, "ntf_failed")
+	if err != nil {
+		t.Fatalf("GetNotification(failed) error = %v", err)
+	}
+	for _, delivery := range failed.Deliveries {
+		if delivery.Error != recoverInterruptedError {
+			t.Fatalf("recovery error = %q, want %q", delivery.Error, recoverInterruptedError)
+		}
+	}
+
+	count, err = st.RecoverInterrupted(ctx, recoveredAt.Add(time.Second))
+	if err != nil {
+		t.Fatalf("second RecoverInterrupted() error = %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("second recovered = %d, want 0", count)
 	}
 }

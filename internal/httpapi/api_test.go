@@ -498,11 +498,8 @@ func TestSendOnlyAPIKeyPermissions(t *testing.T) {
 	}
 
 	resp, data = api.doWithKey(http.MethodGet, "/api/v1/notifications/"+notification.ID, nil, sendKey)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("send key get notification status = %d, want 200", resp.StatusCode)
-	}
-	if strings.Contains(string(data), `"channel_config"`) {
-		t.Fatalf("send key notification detail leaked channel_config: %s", data)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("send key get notification status = %d, want 403, body = %s", resp.StatusCode, data)
 	}
 
 	resp, data = api.do(http.MethodGet, "/api/v1/notifications/"+notification.ID, nil)
@@ -525,11 +522,49 @@ func TestSendOnlyAPIKeyPermissions(t *testing.T) {
 			"config": map[string]string{"level": "info"},
 		}},
 		{http.MethodGet, "/api/v1/notifications", nil},
+		{http.MethodGet, "/api/v1/notifications/" + notification.ID, nil},
 	} {
 		resp, data = api.doWithKey(tc.method, tc.path, tc.body, sendKey)
 		if resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("%s %s with send key = %d, want 403, body = %s", tc.method, tc.path, resp.StatusCode, data)
 		}
+	}
+}
+
+func TestRateLimitAndSecurityHeaders(t *testing.T) {
+	api := newTestAPIWithConfig(t, config.Config{
+		AdminAPIKey:    testAPIKey,
+		RateLimitRPS:   0.001,
+		RateLimitBurst: 2,
+	})
+
+	for i := 0; i < 2; i++ {
+		resp, data := api.do(http.MethodGet, "/api/v1/channels", nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("request %d status = %d, body = %s", i, resp.StatusCode, data)
+		}
+		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("Cache-Control = %q, want no-store", got)
+		}
+		if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+		}
+	}
+
+	resp, data := api.do(http.MethodGet, "/api/v1/channels", nil)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("third request status = %d, want 429, body = %s", resp.StatusCode, data)
+	}
+	if got := resp.Header.Get("Retry-After"); got != "1000" {
+		t.Fatalf("Retry-After = %q, want 1000", got)
+	}
+	body := decode[struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}](t, data)
+	if body.Error.Code != "rate_limited" {
+		t.Fatalf("error code = %q, want rate_limited", body.Error.Code)
 	}
 }
 

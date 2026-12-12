@@ -14,7 +14,7 @@ X-API-Key: <NOTIFY_API_KEY>
 Authorization: Bearer <NOTIFY_API_KEY>
 ```
 
-`NOTIFY_API_KEY` / `NOTIFY_ADMIN_API_KEY` 是管理员密钥，可访问全部接口。可选的 `NOTIFY_SEND_API_KEY` 只能调用 `POST /notifications` 和 `GET /notifications/{id}`；访问渠道管理或通知列表返回 `403`。
+`NOTIFY_API_KEY` / `NOTIFY_ADMIN_API_KEY` 是管理员密钥，可访问全部接口。可选的 `NOTIFY_SEND_API_KEY` 只能调用 `POST /notifications`；访问渠道管理、通知列表或通知详情返回 `403`。
 
 未提供或密钥错误返回 `401`。
 
@@ -22,8 +22,10 @@ Authorization: Bearer <NOTIFY_API_KEY>
 
 - 请求和响应均为 JSON，时间使用 RFC 3339 UTC 格式
 - 请求体上限 1 MiB
+- 响应不允许被缓存（`Cache-Control: no-store`）
 - 未知 JSON 字段会被拒绝并返回 `400`，避免拼写错误导致意外行为；`404` / `405` 也返回统一 JSON 错误格式
 - 空渠道列表返回 `{"items":[]}`
+- 所有 `/api/v1` 接口在鉴权后按管理员密钥/发送密钥分别限流。超过限制返回 `429`，并带 `Retry-After` 头。可通过 `NOTIFY_RATE_LIMIT_RPS` / `NOTIFY_RATE_LIMIT_BURST` 调整，`RPS=0` 关闭
 - 错误格式：
 
 ```json
@@ -45,6 +47,7 @@ Authorization: Bearer <NOTIFY_API_KEY>
 | `404` | 资源不存在 |
 | `409` | 渠道名称冲突，或 `Idempotency-Key` 被用于不同的请求内容 |
 | `413` | 请求体过大 |
+| `429` | 超过请求速率限制 |
 | `500` | 服务内部错误 |
 
 ## 健康检查
@@ -173,7 +176,9 @@ Authorization: Bearer <NOTIFY_API_KEY>
 - `partial`：部分渠道成功
 - `failed`：全部渠道失败
 
-投递记录 `status` 为 `pending`、`success` 或 `failed`，失败时包含 `error`。`channel_config` 是投递时的脱敏配置快照，渠道后续修改或删除后仍可追溯当时的 URL、收件人等目标信息。该字段只返回给管理员密钥；使用 `NOTIFY_SEND_API_KEY` 调用 `POST /notifications` 或 `GET /notifications/{id}` 时，`deliveries` 中不包含 `channel_config`。
+投递记录 `status` 为 `pending`、`success` 或 `failed`，失败时包含 `error`。`channel_config` 是投递时的脱敏配置快照，渠道后续修改或删除后仍可追溯当时的 URL、收件人等目标信息。使用 `NOTIFY_SEND_API_KEY` 调用 `POST /notifications` 时，`deliveries` 中不包含 `channel_config`；管理员密钥始终可见。
+
+服务启动时会收尾上次进程遗留的 `processing` 通知：仍为 `pending` 的投递标记为 `failed` 并写入中断原因，通知状态根据已完成的投递汇总为 `success` / `partial` / `failed`。这些记录不会自动重新投递。
 
 ### `POST /notifications`
 
@@ -239,7 +244,7 @@ Idempotency-Key: deploy-2026-12-10-api
 
 ### `GET /notifications/{id}`
 
-返回包含 `deliveries` 的通知详情；不存在返回 `404`。发送密钥可调用该接口，但响应中不包含 `channel_config` 快照。
+仅管理员密钥可用。返回包含 `deliveries` 的通知详情；不存在返回 `404`。发送密钥调用返回 `403`，请在发送响应中获取结果。
 
 ## curl 示例
 
