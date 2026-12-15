@@ -133,7 +133,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 
 `type` 支持 `webhook`、`email`、`log`。配置字段见 [README](../README.md#渠道配置)。
 
-响应中的 `config` 会隐藏敏感值：邮件 `password`、Webhook `headers` 的所有值都显示为 `***`。其他字段原样返回。
+响应中的 `config` 会隐藏敏感值：邮件 `password`、Webhook `headers` 的所有值都显示为 `***`。其他字段原样返回。数据库中的渠道配置使用 `NOTIFY_SECRET_KEY` 提供的密钥进行 AES-256-GCM 加密存储。
 
 ### `GET /channels`
 

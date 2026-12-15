@@ -25,6 +25,8 @@ import (
 
 const testAPIKey = "test-key"
 
+var testStoreKey = []byte("0123456789abcdef0123456789abcdef")
+
 type testAPI struct {
 	baseURL string
 	st      *store.SQLiteStore
@@ -56,7 +58,7 @@ func newTestCredentials(t *testing.T, st *store.SQLiteStore, cfg config.Config) 
 func newTestAPIWithConfig(t *testing.T, cfg config.Config) *testAPI {
 	t.Helper()
 
-	st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "api.db"))
+	st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "api.db"), testStoreKey)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}

@@ -16,7 +16,8 @@ internal/session     浏览器会话与 CSRF token（内存）
 internal/httpapi     Gin 路由、鉴权、限流、请求体限制、指标中间件
 internal/service     通知编排、幂等、并发投递、保留清理
 internal/channel     Webhook / SMTP / 日志渠道与 SSRF 策略
-internal/store       SQLite 连接、迁移、查询与恢复
+internal/store       SQLite 连接、迁移、查询、恢复与加密存储
+internal/secure      AES-256-GCM 加密（渠道配置密钥）
 internal/model       领域模型与状态枚举
 internal/metrics     Prometheus 指标定义
 web/                 内嵌 Web 管理台（HTML/CSS/JS，编译进二进制）
@@ -72,7 +73,7 @@ pending -> success
 - 请求体：`/api/v1` 限制 1 MiB，并拒绝未知 JSON 字段。
 - 代理：只有配置 `NOTIFY_TRUSTED_PROXIES` 时才信任 `X-Forwarded-For`。
 - SSRF：Webhook 默认只允许公网目标。配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 后，只允许列表中的主机、域名、IP 或 CIDR，并允许这些目标访问内网。未配置白名单时，DNS 解析和拨号阶段都会拒绝私网、回环、链路本地和组播地址，拨号直接使用校验后的 IP，降低 DNS rebinding 风险。
-- 渠道密钥：API 响应中隐藏邮件密码和 Webhook 头值；数据库中仍是明文，详见 `AGENTS.md` 的已知偏离。
+- 渠道密钥：API 响应中隐藏邮件密码和 Webhook 头值；数据库中的渠道配置使用 AES-256-GCM 加密存储，密钥来自 `NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE`。旧版本遗留的明文渠道配置在启动时自动加密迁移，启动时还会校验现有密文与当前密钥匹配。
 
 ## 7. 指标与健康检查
 
@@ -93,4 +94,4 @@ pending -> success
 - 同步发送，请求等待所有渠道完成；慢渠道会占用请求和并发槽位。
 - 单进程内存限流，多副本需要外部共享限流。
 - 不做自动重试，失败记录供人工或上游重试。
-- 渠道配置明文落库，依赖宿主机访问控制；后续可引入加密或外部 secret 引用。
+- 渠道配置使用应用层加密落库，加密密钥必须与数据库分开保管；密钥轮换/多密钥支持后续按需引入。

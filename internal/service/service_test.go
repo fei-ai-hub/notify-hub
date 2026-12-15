@@ -30,7 +30,7 @@ func newTestService(t *testing.T, dispatchTimeout time.Duration) (*service.Servi
 func newTestServiceWithLimit(t *testing.T, dispatchTimeout time.Duration, maxConcurrent int) (*service.Service, *store.SQLiteStore) {
 	t.Helper()
 
-	st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "service.db"))
+	st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "service.db"), []byte("0123456789abcdef0123456789abcdef"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}

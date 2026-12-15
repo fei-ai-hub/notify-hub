@@ -43,9 +43,6 @@ make test-e2e-build # 从当前源码构建后运行 E2E
 - API Key 至少 32 字符；管理员密钥和发送密钥必须不同。支持 `NOTIFY_API_KEY_FILE` / `NOTIFY_SEND_API_KEY_FILE`。
 - Web 管理台使用用户名密码登录（默认 `admin` / `notify-hub`，首次登录强制改密，新密码至少 12 字符），会话 Cookie 使用 HttpOnly + SameSite=Strict，非安全方法校验 `X-CSRF-Token`；API Key 继续用于 API 客户端。
 - 不在日志、错误响应、测试输出中打印密钥、邮件密码或 Webhook 鉴权头。
+- 渠道配置（含 SMTP 密码、Webhook 鉴权头）必须使用 `NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE` 提供的 32 字节密钥以 AES-256-GCM 加密后存入 SQLite；禁止回退到明文存储。密钥丢失后无法解密，需单独备份。
 - Webhook 默认拒绝私网、回环和链路本地目标；确需访问内网时显式配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`。
 - 修改鉴权、限流、请求体限制、SSRF 策略时必须同步更新测试和文档。
-
-## 已知偏离（待组织确认）
-
-- 渠道配置（邮件密码、Webhook 自定义鉴权头）目前以明文存储在 SQLite 中。现有单实例设计依赖宿主机文件权限和 API Key 保护数据库；加密存储或外部 secret 引用尚未实现。新增相关功能时必须重新评估，并在发布说明中提示该风险。

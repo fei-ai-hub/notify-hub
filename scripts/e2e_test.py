@@ -1012,6 +1012,8 @@ def main():
         {
             "NOTIFY_API_KEY": api_key,
             "NOTIFY_SEND_API_KEY": send_key,
+            "NOTIFY_SECRET_KEY": secrets.token_hex(32),
+            "NOTIFY_SECRET_KEY_FILE": "",
             "NOTIFY_ADMIN_USERNAME": "admin",
             "NOTIFY_ADMIN_PASSWORD": "",
             "NOTIFY_ADMIN_PASSWORD_FILE": "",

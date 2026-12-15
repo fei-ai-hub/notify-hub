@@ -1,6 +1,8 @@
 package config
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"math"
@@ -45,6 +47,10 @@ type Config struct {
 	SendAllowedChannels     []string
 	WebhookAllowedHosts     []string
 
+	// SecretKey is the 32-byte AES-256-GCM key used to encrypt channel
+	// configuration secrets (SMTP passwords, webhook auth headers) at rest.
+	SecretKey []byte
+
 	// Web UI login credentials. AdminBootstrapPassword is used only to seed
 	// or reset the stored bcrypt hash; the user-chosen password lives in
 	// SQLite after the first forced change.
@@ -81,6 +87,21 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("NOTIFY_SEND_ALLOWED_CHANNELS requires NOTIFY_SEND_API_KEY")
 	}
 
+	secretKeyRaw, err := loadSecret("NOTIFY_SECRET_KEY")
+	if err != nil {
+		return Config{}, err
+	}
+	if secretKeyRaw == "" && strings.TrimSpace(os.Getenv("NOTIFY_SECRET_KEY_FILE")) != "" {
+		return Config{}, fmt.Errorf("NOTIFY_SECRET_KEY_FILE must not be empty")
+	}
+	if secretKeyRaw == "" {
+		return Config{}, fmt.Errorf("NOTIFY_SECRET_KEY or NOTIFY_SECRET_KEY_FILE must be set")
+	}
+	secretKey, err := parseSecretKey(secretKeyRaw)
+	if err != nil {
+		return Config{}, err
+	}
+
 	adminUsername := strings.TrimSpace(getenv("NOTIFY_ADMIN_USERNAME", DefaultAdminUsername))
 	if adminUsername == "" {
 		return Config{}, fmt.Errorf("NOTIFY_ADMIN_USERNAME must not be empty")
@@ -112,6 +133,7 @@ func Load() (Config, error) {
 		DBPath:                    strings.TrimSpace(getenv("NOTIFY_DB_PATH", "./data/notify-hub.db")),
 		AdminAPIKey:               adminKey,
 		SendAPIKey:                sendKey,
+		SecretKey:                 secretKey,
 		LogFormat:                 strings.ToLower(strings.TrimSpace(getenv("NOTIFY_LOG_FORMAT", "text"))),
 		AdminUsername:             adminUsername,
 		AdminBootstrapPassword:    adminPassword,
@@ -300,6 +322,27 @@ func loadSecret(name string) (string, error) {
 		value = strings.TrimSpace(string(data))
 	}
 	return value, nil
+}
+
+func parseSecretKey(raw string) ([]byte, error) {
+	value := strings.TrimSpace(raw)
+	if len(value) == 64 {
+		if decoded, err := hex.DecodeString(value); err == nil {
+			return decoded, nil
+		}
+	}
+	encodings := []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	}
+	for _, encoding := range encodings {
+		if decoded, err := encoding.DecodeString(value); err == nil && len(decoded) == 32 {
+			return decoded, nil
+		}
+	}
+	return nil, fmt.Errorf("NOTIFY_SECRET_KEY must be 32 bytes encoded as 64 hex characters or base64")
 }
 
 func getenv(key, fallback string) string {

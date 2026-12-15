@@ -16,6 +16,7 @@
 - 崩溃恢复：启动时自动收尾上次进程遗留的 `processing` / `pending` 记录
 - 数据保留：按 `NOTIFY_RETENTION_DAYS` 每天清理过期通知
 - Webhook SSRF 防护：默认拒绝私网、回环和链路本地目标，可按主机白名单放行
+- 渠道密钥加密存储：SMTP 密码、Webhook 鉴权头等渠道配置使用 AES-256-GCM 加密后写入 SQLite，密钥由 `NOTIFY_SECRET_KEY` 提供
 - Prometheus 指标：`/metrics` 需要管理员密钥
 - 结构化日志、请求 ID、优雅停机
 - 内置零依赖 Web 管理台：用户名密码登录、首次登录强制改密、发送通知、查看投递详情、管理渠道，静态资源内嵌进二进制
@@ -70,6 +71,7 @@ cp .env.example .env
 chmod 600 .env
 # 编辑 .env：
 #   NOTIFY_API_KEY=<至少 32 字符的随机值>
+#   NOTIFY_SECRET_KEY=<openssl rand -hex 32 生成的 64 位十六进制>
 #   NOTIFY_DATA_DIR=/srv/notify-hub/data
 
 sudo mkdir -p /srv/notify-hub/data
@@ -193,6 +195,8 @@ curl -s "http://127.0.0.1:8080/api/v1/notifications?limit=10" \
 | `NOTIFY_ADMIN_API_KEY_FILE` | 无 | 从文件读取管理员密钥别名 |
 | `NOTIFY_SEND_API_KEY` | 空 | 可选发送密钥，至少 32 字符；仅允许 `POST /notifications`，必须与管理员密钥不同 |
 | `NOTIFY_SEND_API_KEY_FILE` | 空 | 从文件读取发送密钥 |
+| `NOTIFY_SECRET_KEY` | 无 | 渠道配置加密密钥，必填，32 字节（64 位十六进制或 base64）；丢失后已有渠道配置无法解密 |
+| `NOTIFY_SECRET_KEY_FILE` | 无 | 从文件读取渠道配置加密密钥；与 `NOTIFY_SECRET_KEY` 不能同时设置 |
 | `NOTIFY_ADMIN_USERNAME` | `admin` | Web 管理台登录用户名 |
 | `NOTIFY_ADMIN_PASSWORD` | 内置默认 `notify-hub` | 首次密码或重置密码，至少 12 字符；未设置时使用内置默认密码，首次登录强制修改；设置后同样强制首次修改 |
 | `NOTIFY_ADMIN_PASSWORD_FILE` | 空 | 从文件读取初始/重置密码；与 `NOTIFY_ADMIN_PASSWORD` 不能同时设置 |
@@ -320,13 +324,15 @@ docker compose start notify-hub
 
 SQLite 使用 WAL 模式，运行中直接复制文件可能丢失未检查点的数据，建议先停止容器。恢复时解压到同一目录，并执行 `chown -R 10001:10001 /srv/notify-hub/data`。
 
+数据库中的渠道配置使用 `NOTIFY_SECRET_KEY` 加密。备份数据库时不要把加密密钥放在同一个归档或可被数据备份访问的位置；恢复时必须使用同一把密钥，密钥丢失将无法解密已保存的渠道配置。
+
 ## 当前限制与路线图
 
 - 发送为同步执行：请求会等待所有渠道返回，受 `NOTIFY_DISPATCH_TIMEOUT` 限制
 - 进程在投递过程中崩溃时，下次启动会把遗留的 `processing` 通知收尾为 `success` / `partial` / `failed`，未完成的投递标记为失败；不会自动重新投递
 - 通知和投递记录默认保留 30 天，由 `NOTIFY_RETENTION_DAYS` 控制；清理会同时删除对应的幂等键，超期后用同一 key 重试会被视为新请求
 - 暂无自动重试、模板、订阅和路由规则
-- 渠道配置（含邮件密码、Webhook 鉴权头）以明文存储在 SQLite 中，请保护数据库和 API Key；API 响应会隐藏密码和鉴权头。加密存储或外部 secret 引用尚未实现，详见 [`AGENTS.md`](AGENTS.md) 的已知偏离
+- 渠道配置（含邮件密码、Webhook 鉴权头）使用 AES-256-GCM 加密后存储在 SQLite 中；API 响应仍会隐藏密码和鉴权头。加密密钥 `NOTIFY_SECRET_KEY` 丢失后无法解密恢复，请单独保管密钥并做好备份
 - 支持 `Idempotency-Key` 请求头：相同 key 且请求内容相同时返回已有通知；内容不同返回 `409`，避免误用旧结果
 - 限流和鉴权失败计数都是单进程内存实现；多副本部署需要外部共享限流（当前 SQLite 设计也面向单实例）
 

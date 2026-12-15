@@ -6,6 +6,7 @@
 - 能访问 `ghcr.io/fei-ai-hub/notify-hub`
 - 生产数据目录，例如 `/srv/notify-hub/data`
 - 至少 32 字符的 `NOTIFY_API_KEY`
+- 32 字节的 `NOTIFY_SECRET_KEY`（用于加密数据库中的渠道配置，建议用 `openssl rand -hex 32` 生成并单独备份）
 
 生产节点**只拉取已发布镜像**，不允许 `git clone`、`docker build`、`docker compose build`、`docker compose up --build` 或调用项目构建脚本。镜像拉取失败时停止部署并原样报告错误，不得改用本地构建或其他 registry。
 
@@ -17,6 +18,7 @@ cp .env.example .env
 chmod 600 .env
 # 编辑 .env：
 #   NOTIFY_API_KEY=<至少 32 字符的随机值>
+#   NOTIFY_SECRET_KEY=<openssl rand -hex 32 生成的 64 位十六进制>
 #   NOTIFY_DATA_DIR=/srv/notify-hub/data
 #   NOTIFY_BIND_ADDR=127.0.0.1
 
@@ -50,6 +52,20 @@ NOTIFY_API_KEY_FILE=/run/secrets/notify_api_key
 ```
 
 应用会读取文件内容并去掉首尾空白。`NOTIFY_API_KEY` 与 `NOTIFY_API_KEY_FILE` 不能同时设置；管理员密钥和发送密钥必须不同且至少 32 字符。
+
+### 渠道配置加密密钥
+
+`NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE` 必须是 32 字节密钥（64 位十六进制或 base64），用于 AES-256-GCM 加密 SQLite 中的渠道配置（包括 SMTP 密码、Webhook 鉴权头）。
+
+```dotenv
+# 生成：openssl rand -hex 32
+NOTIFY_SECRET_KEY=<64 位十六进制密钥>
+# NOTIFY_SECRET_KEY_FILE=/run/secrets/notify_secret_key
+```
+
+- 密钥丢失或更换会导致已有渠道配置无法解密；升级/恢复时必须使用同一把密钥。
+- 旧版本遗留的明文渠道配置会在首次使用新版本启动时自动加密迁移。
+- 备份数据库时请将密钥单独保管，不要把密钥和数据库备份放在同一位置。
 
 ### Web 管理台登录
 
@@ -92,6 +108,8 @@ docker compose logs --tail=100 notify-hub
 
 升级只允许修改固定 tag，然后 `pull` + `up -d`，不得在部署节点重新构建。
 
+升级前确认 `.env` 已配置 `NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE`。从早期版本首次升级到包含加密存储的版本时，服务启动会自动把遗留的明文渠道配置加密迁移；迁移后请确认备份和密钥分开保存。
+
 ## 5. 回滚
 
 1. 把 `compose.yaml` 中的镜像 tag 改回上一个固定版本。
@@ -118,7 +136,7 @@ sudo chown -R 10001:10001 /srv/notify-hub/data
 docker compose start notify-hub
 ```
 
-SQLite 使用 WAL 模式，运行中复制文件可能丢失未检查点的数据；优先停容器后打包整个目录。恢复后必须验证 `/readyz` 和一次测试通知。
+SQLite 使用 WAL 模式，运行中复制文件可能丢失未检查点的数据；优先停容器后打包整个目录。恢复后必须验证 `/readyz` 和一次测试通知。恢复时必须使用与加密数据相同的 `NOTIFY_SECRET_KEY`，请将密钥与数据库备份分开保管。
 
 ## 7. 日志、健康检查与指标
 
@@ -160,9 +178,11 @@ curl -H "X-API-Key: $NOTIFY_API_KEY" http://127.0.0.1:8080/metrics
 | --- | --- |
 | `docker compose pull` 返回 401/403 | 检查 GHCR 包可见性和部署节点登录凭据；不要改为本地构建 |
 | tag 不存在 | 检查 Release 是否成功、tag 是否以 `v` 开头 |
-| 容器启动即退出 | 查看日志；通常是 API Key 缺失、短于 32 字符或密钥文件不可读 |
+| 容器启动即退出 | 查看日志；通常是 API Key/加密密钥缺失或格式错误，或密钥文件不可读 |
 | `/readyz` 返回 503 | 检查数据目录权限是否为 `10001:10001` 且可写 |
 | 容器无法写数据库 | bind mount 目录属主/权限错误；不要改成命名卷绕过 |
+| 渠道查询报解密失败 | `NOTIFY_SECRET_KEY` 与数据库加密时使用的密钥不一致；恢复原密钥，不要覆盖数据库 |
+| 升级后启动提示 `decrypt existing channel config` | 使用了错误的 `NOTIFY_SECRET_KEY`；恢复原密钥后再启动 |
 | Webhook 返回私网地址被拒绝 | 如确需访问内网，把目标主机/IP/CIDR 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` |
 | 指标 401 | `/metrics` 只接受管理员密钥或管理员会话，发送密钥无效 |
 | Web 登录提示需要修改密码 | 首次登录或通过环境变量重置了密码，先修改密码再进入管理台 |

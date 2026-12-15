@@ -14,7 +14,7 @@ import (
 
 func newAuthTestManager(t *testing.T) (*Manager, *store.SQLiteStore) {
 	t.Helper()
-	st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "auth.db"))
+	st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "auth.db"), []byte("0123456789abcdef0123456789abcdef"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}

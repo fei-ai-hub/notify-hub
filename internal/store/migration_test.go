@@ -5,8 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"notify-hub/internal/secure"
 )
 
 func TestMigrationUpgradesInitialSchema(t *testing.T) {
@@ -49,7 +52,7 @@ func TestMigrationUpgradesInitialSchema(t *testing.T) {
 		t.Fatalf("close legacy database: %v", err)
 	}
 
-	st, err := Open(ctx, path)
+	st, err := Open(ctx, path, testStoreKey)
 	if err != nil {
 		t.Fatalf("upgrade database: %v", err)
 	}
@@ -79,5 +82,20 @@ func TestMigrationUpgradesInitialSchema(t *testing.T) {
 
 	if _, err := st.GetNotificationByIdempotencyKey(ctx, "missing"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("idempotency lookup on upgraded database = %v, want ErrNotFound", err)
+	}
+
+	var rawConfig string
+	if err := st.db.QueryRowContext(ctx, `SELECT config FROM channels WHERE id = 'ch_old'`).Scan(&rawConfig); err != nil {
+		t.Fatalf("read encrypted legacy channel config: %v", err)
+	}
+	if !secure.IsEncrypted(rawConfig) || strings.Contains(rawConfig, "legacy-log") || strings.Contains(rawConfig, `"level"`) {
+		t.Fatalf("legacy channel config was not encrypted during migration: %q", rawConfig)
+	}
+	channel, err := st.GetChannel(ctx, "ch_old")
+	if err != nil {
+		t.Fatalf("get upgraded channel: %v", err)
+	}
+	if string(channel.Config) != `{"level":"info"}` {
+		t.Fatalf("decrypted legacy channel config = %s", channel.Config)
 	}
 }

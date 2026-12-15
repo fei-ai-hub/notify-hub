@@ -21,7 +21,7 @@ func TestChannelAuditLogOmitsSecrets(t *testing.T) {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 
-	st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "audit.db"))
+	st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "audit.db"), testStoreKey)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}

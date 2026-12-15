@@ -6,15 +6,19 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"notify-hub/internal/model"
+	"notify-hub/internal/secure"
 )
+
+var testStoreKey = []byte("0123456789abcdef0123456789abcdef")
 
 func newTestStore(t *testing.T) *SQLiteStore {
 	t.Helper()
-	st, err := Open(context.Background(), filepath.Join(t.TempDir(), "notify.db"))
+	st, err := Open(context.Background(), filepath.Join(t.TempDir(), "notify.db"), testStoreKey)
 	if err != nil {
 		t.Fatalf("Open() error = %v", err)
 	}
@@ -88,6 +92,96 @@ func TestChannelLifecycle(t *testing.T) {
 	}
 	if err := st.DeleteChannel(ctx, "ch_1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("DeleteChannel() error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestChannelConfigEncryptedAtRest(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	config := json.RawMessage(`{"host":"smtp.example.com","username":"notify","password":"super-secret-password"}`)
+
+	created := &model.Channel{
+		ID:        "ch_secret",
+		Name:      "mail",
+		Type:      model.ChannelTypeEmail,
+		Enabled:   true,
+		Config:    config,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := st.CreateChannel(ctx, created); err != nil {
+		t.Fatalf("CreateChannel() error = %v", err)
+	}
+
+	var rawConfig string
+	if err := st.db.QueryRowContext(ctx, `SELECT config FROM channels WHERE id = ?`, created.ID).Scan(&rawConfig); err != nil {
+		t.Fatalf("read raw channel config: %v", err)
+	}
+	if !secure.IsEncrypted(rawConfig) {
+		t.Fatalf("raw channel config is not encrypted: %q", rawConfig)
+	}
+	if strings.Contains(rawConfig, "super-secret-password") || strings.Contains(rawConfig, "smtp.example.com") {
+		t.Fatalf("raw channel config leaked plaintext: %q", rawConfig)
+	}
+
+	got, err := st.GetChannel(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetChannel() error = %v", err)
+	}
+	if string(got.Config) != string(config) {
+		t.Fatalf("decrypted config = %s, want %s", got.Config, config)
+	}
+
+	updatedConfig := json.RawMessage(`{"host":"smtp.example.com","username":"notify","password":"new-secret-password"}`)
+	got.Config = updatedConfig
+	got.UpdatedAt = now.Add(time.Minute)
+	if err := st.UpdateChannel(ctx, got); err != nil {
+		t.Fatalf("UpdateChannel() error = %v", err)
+	}
+	if err := st.db.QueryRowContext(ctx, `SELECT config FROM channels WHERE id = ?`, created.ID).Scan(&rawConfig); err != nil {
+		t.Fatalf("read updated raw channel config: %v", err)
+	}
+	if !secure.IsEncrypted(rawConfig) || strings.Contains(rawConfig, "new-secret-password") {
+		t.Fatalf("updated raw channel config is not encrypted: %q", rawConfig)
+	}
+	got, err = st.GetChannel(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetChannel() after update error = %v", err)
+	}
+	if string(got.Config) != string(updatedConfig) {
+		t.Fatalf("updated decrypted config = %s, want %s", got.Config, updatedConfig)
+	}
+}
+
+func TestChannelConfigEncryptionRequiresMatchingKey(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "key-check.db")
+	keyA := []byte("0123456789abcdef0123456789abcdef")
+	keyB := []byte("fedcba9876543210fedcba9876543210")
+
+	st, err := Open(ctx, path, keyA)
+	if err != nil {
+		t.Fatalf("Open(keyA) error = %v", err)
+	}
+	now := time.Now().UTC()
+	if err := st.CreateChannel(ctx, &model.Channel{
+		ID: "ch_key", Name: "log", Type: model.ChannelTypeLog, Enabled: true,
+		Config: json.RawMessage(`{"level":"info"}`), CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("CreateChannel() error = %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	bad, err := Open(ctx, path, keyB)
+	if err == nil {
+		bad.Close()
+		t.Fatal("Open() with wrong encryption key succeeded")
+	}
+	if !strings.Contains(err.Error(), "NOTIFY_SECRET_KEY") {
+		t.Fatalf("Open() wrong key error = %v, want NOTIFY_SECRET_KEY hint", err)
 	}
 }
 

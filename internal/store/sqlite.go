@@ -17,6 +17,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"notify-hub/internal/model"
+	"notify-hub/internal/secure"
 )
 
 //go:embed migrations/*.sql
@@ -29,13 +30,19 @@ const timestampLayout = "2006-01-02T15:04:05.000000000Z07:00"
 
 // SQLiteStore implements Store on top of SQLite.
 type SQLiteStore struct {
-	db *sql.DB
+	db     *sql.DB
+	cipher *secure.Cipher
 }
 
-// Open opens (and migrates) a SQLite database at path.
-func Open(ctx context.Context, path string) (*SQLiteStore, error) {
+// Open opens (and migrates) a SQLite database at path. secretKey is the
+// 32-byte key used to encrypt/decrypt persisted channel configuration secrets.
+func Open(ctx context.Context, path string, secretKey []byte) (*SQLiteStore, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("database path is required")
+	}
+	secretCipher, err := secure.NewCipher(secretKey)
+	if err != nil {
+		return nil, fmt.Errorf("initialize channel config encryption: %w", err)
 	}
 
 	absPath, err := filepath.Abs(path)
@@ -64,10 +71,14 @@ func Open(ctx context.Context, path string) (*SQLiteStore, error) {
 		return nil, fmt.Errorf("ping database: %w", err)
 	}
 
-	s := &SQLiteStore{db: db}
+	s := &SQLiteStore{db: db, cipher: secretCipher}
 	if err := s.migrate(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate database: %w", err)
+	}
+	if err := s.encryptLegacyChannelConfigs(ctx); err != nil {
+		db.Close()
+		return nil, err
 	}
 	// SQLite creates the database and WAL/SHM files using the process umask.
 	// Tighten them because channel configs can contain SMTP passwords and
@@ -167,14 +178,18 @@ func (s *SQLiteStore) Ping(ctx context.Context) error {
 
 // CreateChannel inserts a channel.
 func (s *SQLiteStore) CreateChannel(ctx context.Context, channel *model.Channel) error {
-	_, err := s.db.ExecContext(ctx, `
+	encryptedConfig, err := s.encryptChannelConfig(channel.Config)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO channels (id, name, type, enabled, config, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		channel.ID,
 		channel.Name,
 		string(channel.Type),
 		boolToInt(channel.Enabled),
-		jsonOrEmpty(channel.Config),
+		encryptedConfig,
 		formatTimestamp(channel.CreatedAt),
 		formatTimestamp(channel.UpdatedAt),
 	)
@@ -193,6 +208,9 @@ func (s *SQLiteStore) GetChannel(ctx context.Context, id string) (*model.Channel
 	if err != nil {
 		return nil, fmt.Errorf("get channel: %w", err)
 	}
+	if err := s.decryptChannelConfig(channel); err != nil {
+		return nil, fmt.Errorf("get channel: %w", err)
+	}
 	return channel, nil
 }
 
@@ -206,6 +224,9 @@ func (s *SQLiteStore) GetChannelByName(ctx context.Context, name string) (*model
 		return nil, ErrNotFound
 	}
 	if err != nil {
+		return nil, fmt.Errorf("get channel by name: %w", err)
+	}
+	if err := s.decryptChannelConfig(channel); err != nil {
 		return nil, fmt.Errorf("get channel by name: %w", err)
 	}
 	return channel, nil
@@ -227,6 +248,9 @@ func (s *SQLiteStore) ListChannels(ctx context.Context) ([]model.Channel, error)
 		if err != nil {
 			return nil, fmt.Errorf("scan channel: %w", err)
 		}
+		if err := s.decryptChannelConfig(channel); err != nil {
+			return nil, fmt.Errorf("list channels: %w", err)
+		}
 		channels = append(channels, *channel)
 	}
 	if err := rows.Err(); err != nil {
@@ -237,6 +261,10 @@ func (s *SQLiteStore) ListChannels(ctx context.Context) ([]model.Channel, error)
 
 // UpdateChannel replaces a channel's mutable fields.
 func (s *SQLiteStore) UpdateChannel(ctx context.Context, channel *model.Channel) error {
+	encryptedConfig, err := s.encryptChannelConfig(channel.Config)
+	if err != nil {
+		return err
+	}
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE channels
 		SET name = ?, type = ?, enabled = ?, config = ?, updated_at = ?
@@ -244,7 +272,7 @@ func (s *SQLiteStore) UpdateChannel(ctx context.Context, channel *model.Channel)
 		channel.Name,
 		string(channel.Type),
 		boolToInt(channel.Enabled),
-		jsonOrEmpty(channel.Config),
+		encryptedConfig,
 		formatTimestamp(channel.UpdatedAt),
 		channel.ID,
 	)
