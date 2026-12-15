@@ -332,3 +332,4 @@ SQLite 使用 WAL 模式，运行中直接复制文件可能丢失未检查点�
 - [API 文档](docs/api.md)
 - [设计说明](docs/design.md)
 - [部署与运维](docs/operations.md)
+- [Release notes 模板](docs/release-notes-template.md)

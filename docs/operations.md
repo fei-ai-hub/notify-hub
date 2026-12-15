@@ -119,13 +119,14 @@ curl -H "X-API-Key: $NOTIFY_API_KEY" http://127.0.0.1:8080/metrics
    git tag -a v0.1.0 -m "notify-hub v0.1.0"
    git push origin v0.1.0
    ```
-3. 创建并发布 GitHub Release（非 draft、非 prerelease）。
-4. 组织 reusable workflow 发布 `ghcr.io/fei-ai-hub/notify-hub:v0.1.0` 和 `latest`，并校验包可见性。
-5. 在未登录 GHCR 的环境验证匿名拉取：
+3. 按 [`release-notes-template.md`](release-notes-template.md) 编写 Release notes：分类小节、上一个 Release 到当前 tag 的 commit 列表、完整对比链接和镜像地址。
+4. 创建并发布 GitHub Release（非 draft、非 prerelease）。
+5. 组织 reusable workflow 发布 `ghcr.io/fei-ai-hub/notify-hub:v0.1.0` 和 `latest`，并校验包可见性。
+6. 在未登录 GHCR 的环境验证匿名拉取：
    ```bash
    DOCKER_CONFIG=$(mktemp -d) docker pull ghcr.io/fei-ai-hub/notify-hub:v0.1.0
    ```
-6. 生产只部署固定版本 tag，不部署 `latest`。
+7. 生产只部署固定版本 tag，不部署 `latest`。
 
 ## 9. 常见故障
 

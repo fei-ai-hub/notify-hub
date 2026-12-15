@@ -35,6 +35,7 @@ make test-e2e-build # 从当前源码构建后运行 E2E
 - 持久化数据必须 bind mount 到宿主机目录，默认 `/srv/notify-hub/data`，通过 `NOTIFY_DATA_DIR` 覆盖。禁止命名卷和匿名卷。
 - 数据目录属主为容器用户 `10001:10001`。
 - 发布使用组织 reusable workflow `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main`，发布 `vX.Y.Z` annotated tag 和 GitHub Release。
+- Release notes 按 `docs/release-notes-template.md`（参考 tickd 格式）编写：分类小节、commit 列表、完整对比链接和镜像地址。
 
 ## 安全约定
 
