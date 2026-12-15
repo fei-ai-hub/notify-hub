@@ -38,9 +38,10 @@ test-e2e-build:
 docker-build:
 	$(COMPOSE) build
 
-# 本地开发：允许从源码构建镜像。
+# 本地开发：允许从源码构建镜像，并以当前用户身份写入 ./data。
 up:
-	$(COMPOSE) up -d --build
+	@mkdir -p data
+	NOTIFY_DEV_UID=$$(id -u) NOTIFY_DEV_GID=$$(id -g) $(COMPOSE) up -d --build
 
 # 生产部署：只拉取 GHCR 上已发布的固定版本镜像，禁止本地构建。
 deploy:

@@ -3,6 +3,8 @@
 services:
   notify-hub:
     image: notify-hub:v0.1.0
+    # make up 会传入当前用户的 UID/GID，使本地 ./data 目录可写。
+    user: "${NOTIFY_DEV_UID:-10001}:${NOTIFY_DEV_GID:-10001}"
     build:
       context: .
       dockerfile: Dockerfile

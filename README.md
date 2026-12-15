@@ -226,10 +226,12 @@ make run
 本地 Docker 开发使用开发覆盖文件，允许从源码构建；生产 `compose.yaml` 不包含 `build:`：
 
 ```bash
-make up          # docker compose -f compose.yaml -f compose.dev.yaml up -d --build
+make up          # 构建并以当前用户身份启动，自动创建可写的 ./data
 make down
 make logs
 ```
+
+`make up` 使用 `compose.dev.yaml` 覆盖生产配置，并传入当前 UID/GID；生产部署仍以镜像内的 `10001:10001` 运行，数据目录需要 `chown 10001:10001`。
 
 常用命令：
 
