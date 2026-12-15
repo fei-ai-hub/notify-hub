@@ -1,9 +1,11 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -31,7 +33,9 @@ func TestMigrationUpgradesInitialSchema(t *testing.T) {
 	createdAt := "2026-12-10T12:00:00.123456789Z"
 	if _, err := db.ExecContext(ctx, `
 		INSERT INTO channels (id, name, type, enabled, config, created_at, updated_at)
-		VALUES ('ch_old', 'legacy-log', 'log', 1, '{"level":"info"}', ?, ?)`,
+		VALUES ('ch_old', 'legacy-mail', 'email', 1,
+			'{"host":"smtp.legacy.example","username":"legacy","password":"legacy-secret-password","from":"legacy@example.com","to":["ops@example.com"]}',
+			?, ?)`,
 		createdAt, createdAt); err != nil {
 		t.Fatalf("insert legacy channel: %v", err)
 	}
@@ -88,14 +92,41 @@ func TestMigrationUpgradesInitialSchema(t *testing.T) {
 	if err := st.db.QueryRowContext(ctx, `SELECT config FROM channels WHERE id = 'ch_old'`).Scan(&rawConfig); err != nil {
 		t.Fatalf("read encrypted legacy channel config: %v", err)
 	}
-	if !secure.IsEncrypted(rawConfig) || strings.Contains(rawConfig, "legacy-log") || strings.Contains(rawConfig, `"level"`) {
+	if !secure.IsEncrypted(rawConfig) || strings.Contains(rawConfig, "legacy-secret-password") || strings.Contains(rawConfig, "smtp.legacy.example") {
 		t.Fatalf("legacy channel config was not encrypted during migration: %q", rawConfig)
 	}
 	channel, err := st.GetChannel(ctx, "ch_old")
 	if err != nil {
 		t.Fatalf("get upgraded channel: %v", err)
 	}
-	if string(channel.Config) != `{"level":"info"}` {
-		t.Fatalf("decrypted legacy channel config = %s", channel.Config)
+	wantConfig := `{"host":"smtp.legacy.example","username":"legacy","password":"legacy-secret-password","from":"legacy@example.com","to":["ops@example.com"]}`
+	if string(channel.Config) != wantConfig {
+		t.Fatalf("decrypted legacy channel config = %s, want %s", channel.Config, wantConfig)
+	}
+
+	// The old plaintext pages must not remain in the main database, free
+	// pages, WAL or SHM after migration cleanup.
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		data, err := os.ReadFile(path + suffix)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("read database file %s: %v", path+suffix, err)
+		}
+		for _, plaintext := range []string{"legacy-secret-password", "smtp.legacy.example", "ops@example.com"} {
+			if bytes.Contains(data, []byte(plaintext)) {
+				t.Fatalf("database file %s still contains plaintext %q after migration cleanup", path+suffix, plaintext)
+			}
+		}
+	}
+
+	var markerCount int
+	if err := st.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM storage_meta WHERE key = ?`, channelConfigCleanupMarker).Scan(&markerCount); err != nil {
+		t.Fatalf("read cleanup marker: %v", err)
+	}
+	if markerCount != 1 {
+		t.Fatalf("cleanup marker count = %d, want 1", markerCount)
 	}
 }

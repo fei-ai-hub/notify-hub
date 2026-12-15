@@ -76,7 +76,12 @@ func Open(ctx context.Context, path string, secretKey []byte) (*SQLiteStore, err
 		db.Close()
 		return nil, fmt.Errorf("migrate database: %w", err)
 	}
-	if err := s.encryptLegacyChannelConfigs(ctx); err != nil {
+	migratedChannelConfigs, err := s.encryptLegacyChannelConfigs(ctx)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := s.cleanupChannelConfigRemnants(ctx, migratedChannelConfigs); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -107,6 +112,7 @@ func buildDSN(absPath string) (string, error) {
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "foreign_keys(1)")
 	q.Add("_pragma", "synchronous(NORMAL)")
+	q.Add("_pragma", "secure_delete(1)")
 	u.RawQuery = q.Encode()
 	return u.String(), nil
 }

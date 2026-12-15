@@ -108,7 +108,7 @@ docker compose logs --tail=100 notify-hub
 
 升级只允许修改固定 tag，然后 `pull` + `up -d`，不得在部署节点重新构建。
 
-升级前确认 `.env` 已配置 `NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE`。从早期版本首次升级到包含加密存储的版本时，服务启动会自动把遗留的明文渠道配置加密迁移；迁移后请确认备份和密钥分开保存。
+升级前确认 `.env` 已配置 `NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE`。从早期版本首次升级到包含加密存储的版本时，服务启动会自动把遗留的明文渠道配置加密迁移，并通过 SQLite `secure_delete`、`VACUUM` 和 WAL 截断清理旧明文页；迁移后请确认备份和密钥分开保存。
 
 ## 5. 回滚
 

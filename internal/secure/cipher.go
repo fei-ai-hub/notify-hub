@@ -68,7 +68,7 @@ func (c *Cipher) Decrypt(value string) ([]byte, error) {
 	if !IsEncrypted(value) {
 		return nil, errors.New("value is not encrypted")
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(value, Prefix))
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(strings.TrimPrefix(value, Prefix))
 	if err != nil {
 		return nil, fmt.Errorf("decode encrypted value: %w", err)
 	}

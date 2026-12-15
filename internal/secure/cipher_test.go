@@ -45,10 +45,11 @@ func TestEncryptDecryptAndTamper(t *testing.T) {
 
 	// Tampering with ciphertext must fail authentication.
 	tampered := []byte(encrypted)
-	if tampered[len(tampered)-1] == 'A' {
-		tampered[len(tampered)-1] = 'B'
+	mid := len(Prefix) + (len(tampered)-len(Prefix))/2
+	if tampered[mid] == 'A' {
+		tampered[mid] = 'B'
 	} else {
-		tampered[len(tampered)-1] = 'A'
+		tampered[mid] = 'A'
 	}
 	if _, err := c.Decrypt(string(tampered)); err == nil {
 		t.Fatal("tampered ciphertext decrypted successfully")
