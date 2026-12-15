@@ -225,7 +225,7 @@ func TestNotificationFlow(t *testing.T) {
 	// Send to the channel by name.
 	resp, data = api.do(http.MethodPost, "/api/v1/notifications", map[string]any{
 		"title":    "部署完成",
-		"content":  "notify-hub v0.1.0 已上线",
+		"content":  "notify-hub v0.2.0 已上线",
 		"severity": "warning",
 		"metadata": map[string]string{"env": "test"},
 		"channels": []string{"local-log"},

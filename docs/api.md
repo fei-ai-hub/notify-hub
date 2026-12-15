@@ -165,7 +165,7 @@ Authorization: Bearer <NOTIFY_API_KEY>
 {
   "id": "0199c0a2-...",
   "title": "部署完成",
-  "content": "v0.1.0 已上线",
+  "content": "v0.2.0 已上线",
   "severity": "info",
   "metadata": {"env": "prod"},
   "status": "success",
@@ -205,7 +205,7 @@ Authorization: Bearer <NOTIFY_API_KEY>
 ```json
 {
   "title": "部署完成",
-  "content": "v0.1.0 已上线",
+  "content": "v0.2.0 已上线",
   "severity": "warning",
   "metadata": {"env": "prod", "service": "api"},
   "channels": ["ops-webhook", "ops-mail"]
