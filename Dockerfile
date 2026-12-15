@@ -12,7 +12,7 @@ COPY . .
 
 ARG TARGETOS=linux
 ARG TARGETARCH
-ARG VERSION=v0.3.2
+ARG VERSION=v0.4.0
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     GOOS=$TARGETOS GOARCH=$TARGETARCH \
