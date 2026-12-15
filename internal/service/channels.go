@@ -60,6 +60,11 @@ func (s *Service) CreateChannel(ctx context.Context, in ChannelInput) (*model.Ch
 	if err := s.channels.ValidateConfig(in.Type, in.Config); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
+	if in.Type == model.ChannelTypeEmail {
+		if err := s.ensureSenderExists(ctx, in.Config); err != nil {
+			return nil, err
+		}
+	}
 
 	enabled := true
 	if in.Enabled != nil {
@@ -114,6 +119,11 @@ func (s *Service) UpdateChannel(ctx context.Context, id string, patch ChannelPat
 		}
 		if err := s.channels.ValidateConfig(existing.Type, merged); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		}
+		if existing.Type == model.ChannelTypeEmail {
+			if err := s.ensureSenderExists(ctx, merged); err != nil {
+				return nil, err
+			}
 		}
 		existing.Config = merged
 	}

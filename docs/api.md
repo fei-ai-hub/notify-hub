@@ -78,7 +78,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 | `401` | API Key/登录凭据缺失或错误、会话无效 |
 | `403` | 发送密钥访问了仅管理员可用的接口、使用了未授权渠道、会话需要先改密或 CSRF token 无效 |
 | `404` | 资源不存在 |
-| `409` | 渠道名称冲突，或 `Idempotency-Key` 被用于不同的请求内容 |
+| `409` | 渠道/发信配置名称冲突、发信配置仍被渠道引用（`sender_in_use`），或 `Idempotency-Key` 被用于不同的请求内容 |
 | `413` | 请求体过大 |
 | `429` | 超过请求速率限制，或同一 IP 的鉴权失败次数过多 |
 | `500` | 服务内部错误 |
@@ -115,6 +115,75 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 - `notify_hub_deliveries_total{type,status}`
 - `notify_hub_deliveries_in_flight`
 
+## 发信配置
+
+发信配置是可复用的 SMTP 发送端，多个邮件渠道可以共享同一发信配置。仅管理员可访问。
+
+发信配置对象：
+
+```json
+{
+  "id": "0199c0a4-...",
+  "name": "163 发件配置",
+  "config": {
+    "host": "smtp.163.com",
+    "port": 465,
+    "username": "notify@163.com",
+    "password": "***",
+    "from": "notify@163.com",
+    "tls_mode": "implicit"
+  },
+  "created_at": "2026-12-15T12:00:00Z",
+  "updated_at": "2026-12-15T12:00:00Z"
+}
+```
+
+- `config.host` 必填且不能带端口；`port` 默认 587，范围 1-65535
+- `config.tls_mode`：`starttls`（默认）、`implicit`、`none`；`none` 且配置认证时只允许 localhost/回环地址
+- `config.username` 与 `config.password` 必须同时设置或同时为空
+- `config.from` 必须是合法邮件地址
+- `config.password` 是只写字段：响应中显示为 `***`；PATCH 时省略或回传 `***` 表示保留旧密码
+- 发信配置密码使用 AES-256-GCM 加密落库，错误日志与审计日志不包含配置内容
+
+### `GET /senders`
+
+返回全部发信配置：
+
+```json
+{"items": [/* 发信配置对象 */]}
+```
+
+### `POST /senders`
+
+```json
+{
+  "name": "163 发件配置",
+  "config": {
+    "host": "smtp.163.com",
+    "port": 465,
+    "username": "notify@163.com",
+    "password": "smtp-auth-code",
+    "from": "notify@163.com",
+    "tls_mode": "implicit"
+  }
+}
+```
+
+- `name` 必填且唯一，最长 100 个字符
+- 成功返回 `201 Created`，`Location` 指向 `/api/v1/senders/{id}`；名称冲突返回 `409`
+
+### `GET /senders/{id}`
+
+成功返回发信配置对象；不存在返回 `404 sender_not_found`。
+
+### `PATCH /senders/{id}`
+
+部分更新，字段均可选：`name`、`config`。密码保留规则与渠道一致：省略或 `***` 保留原密码；修改后所有引用该发信配置的邮件渠道立即使用新配置。成功返回更新后的发信配置对象。
+
+### `DELETE /senders/{id}`
+
+成功返回 `204 No Content`。仍被任一邮件渠道引用时返回 `409 sender_in_use`，必须先修改或删除相关渠道。
+
 ## 渠道
 
 渠道对象：
@@ -131,9 +200,9 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 }
 ```
 
-`type` 支持 `webhook`、`email`、`log`。配置字段见 [README](../README.md#渠道配置)。
+`type` 支持 `webhook`、`email`、`log`。配置字段见 [README](../README.md#渠道配置)。邮件渠道的 `config` 只包含 `sender_id` 和 `to`；SMTP 账号与密码存放在独立发信配置中。
 
-响应中的 `config` 会隐藏敏感值：邮件 `password`、Webhook `headers` 的所有值都显示为 `***`。其他字段原样返回。数据库中的渠道配置使用 `NOTIFY_SECRET_KEY` 提供的密钥进行 AES-256-GCM 加密存储。
+响应中的 `config` 会隐藏敏感值：Webhook `headers` 的所有值显示为 `***`；发信配置的 `password` 显示为 `***`。其他字段原样返回。数据库中的渠道配置与发信配置使用 `NOTIFY_SECRET_KEY` 提供的密钥进行 AES-256-GCM 加密存储。
 
 ### `GET /channels`
 
@@ -160,7 +229,8 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 - `config` 必填，按渠道类型校验；渠道配置内的未知字段同样返回 `400`
 - Webhook 自定义 `headers` 会校验名称和值，并禁止覆盖 `Host`、`Content-Length` 等客户端管理的头
 - 配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 后，Webhook URL 的主机必须在白名单内，否则创建/更新返回 `400`
-- 邮件 `username` 和 `password` 必须同时设置；`tls_mode=none` 时只有 localhost 允许带认证，避免凭据明文外发
+- 邮件渠道 `config` 为 `{"sender_id":"...","to":["..."]}`：`sender_id` 必须引用已存在的发信配置，`to` 至少包含一个合法收件地址；多个收件人属于同一渠道
+- 邮件渠道禁止内联 SMTP 字段；旧版本内联配置会在升级启动时自动迁移为共享发信配置
 
 成功返回 `201 Created` 和渠道对象，`Location` 头指向新资源。名称重复返回 `409`。
 
@@ -181,7 +251,8 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 ```
 
 - 修改 `config` 时按原渠道类型重新校验
-- 敏感字段保留旧值：省略 `password` / `headers`，或把值原样回传 `***`；其他字段按整体替换处理
+- Webhook 敏感字段保留旧值：省略 `headers`，或把值原样回传 `***`；其他字段按整体替换处理
+- 邮件渠道修改 `config` 时按整体替换 `sender_id` / `to`，并校验发信配置存在
 - 试图修改 `type` 返回 `400`
 - 成功返回更新后的渠道对象
 
@@ -226,7 +297,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 - `partial`：部分渠道成功
 - `failed`：全部渠道失败
 
-投递记录 `status` 为 `pending`、`success` 或 `failed`，失败时包含 `error`。`channel_config` 是投递时的脱敏配置快照，渠道后续修改或删除后仍可追溯当时的 URL、收件人等目标信息。使用 `NOTIFY_SEND_API_KEY` 调用 `POST /notifications` 时，`deliveries` 中不包含 `channel_config`；管理员密钥始终可见。
+投递记录 `status` 为 `pending`、`success` 或 `failed`，失败时包含 `error`。`channel_config` 是投递时的脱敏配置快照，渠道后续修改或删除后仍可追溯当时的 URL、收件人等目标信息；邮件渠道快照包含解析后的 SMTP 主机、发件人、收件人和脱敏密码 `***`。使用 `NOTIFY_SEND_API_KEY` 调用 `POST /notifications` 时，`deliveries` 中不包含 `channel_config`；管理员密钥始终可见。
 
 服务启动时会收尾上次进程遗留的 `processing` 通知，并修复任何仍包含 `pending` 投递的通知：`pending` 投递标记为 `failed` 并写入中断原因，通知状态根据已完成的投递重新汇总为 `success` / `partial` / `failed`。这些记录不会自动重新投递。
 

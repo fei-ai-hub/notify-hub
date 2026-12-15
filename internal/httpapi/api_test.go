@@ -330,16 +330,84 @@ func TestNotificationFlow(t *testing.T) {
 func TestChannelSecretsAreRedactedAndPreserved(t *testing.T) {
 	api := newTestAPI(t)
 
-	resp, data := api.do(http.MethodPost, "/api/v1/channels", map[string]any{
-		"name": "mail",
-		"type": "email",
+	resp, data := api.do(http.MethodPost, "/api/v1/senders", map[string]any{
+		"name": "mail-sender",
 		"config": map[string]any{
 			"host":     "smtp.example.com",
 			"port":     587,
 			"username": "notify",
 			"password": "super-secret",
 			"from":     "notify@example.com",
-			"to":       []string{"ops@example.com"},
+			"tls_mode": "starttls",
+		},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create sender status = %d, body = %s", resp.StatusCode, data)
+	}
+	var senderResp struct {
+		ID     string         `json:"id"`
+		Config map[string]any `json:"config"`
+	}
+	if err := json.Unmarshal(data, &senderResp); err != nil {
+		t.Fatalf("decode sender: %v", err)
+	}
+	if got := senderResp.Config["password"]; got != channel.RedactedValue {
+		t.Fatalf("sender password in response = %v, want %q", got, channel.RedactedValue)
+	}
+
+	// The sender list endpoint must not leak the password either.
+	resp, data = api.do(http.MethodGet, "/api/v1/senders", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list senders status = %d, body = %s", resp.StatusCode, data)
+	}
+	var senderList struct {
+		Items []struct {
+			Config map[string]any `json:"config"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(data, &senderList); err != nil {
+		t.Fatalf("decode sender list: %v", err)
+	}
+	if len(senderList.Items) != 1 || senderList.Items[0].Config["password"] != channel.RedactedValue {
+		t.Fatalf("sender list leaked config: %s", data)
+	}
+
+	// PATCH with the redacted marker keeps the stored sender secret.
+	resp, data = api.do(http.MethodPatch, "/api/v1/senders/"+senderResp.ID, map[string]any{
+		"config": map[string]any{
+			"host":     "smtp.example.com",
+			"port":     2525,
+			"username": "notify",
+			"password": channel.RedactedValue,
+			"from":     "notify@example.com",
+			"tls_mode": "starttls",
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("patch sender status = %d, body = %s", resp.StatusCode, data)
+	}
+	storedSender, err := api.st.GetSender(t.Context(), senderResp.ID)
+	if err != nil {
+		t.Fatalf("get stored sender: %v", err)
+	}
+	var storedSenderConfig map[string]any
+	if err := json.Unmarshal(storedSender.Config, &storedSenderConfig); err != nil {
+		t.Fatalf("decode stored sender config: %v", err)
+	}
+	if storedSenderConfig["password"] != "super-secret" {
+		t.Fatalf("stored sender password = %v, want original secret", storedSenderConfig["password"])
+	}
+	if storedSenderConfig["port"] != float64(2525) {
+		t.Fatalf("stored sender port = %v, want 2525", storedSenderConfig["port"])
+	}
+
+	// Email channels now reference the shared sender and own only recipients.
+	resp, data = api.do(http.MethodPost, "/api/v1/channels", map[string]any{
+		"name": "mail",
+		"type": "email",
+		"config": map[string]any{
+			"sender_id": senderResp.ID,
+			"to":        []string{"ops@example.com"},
 		},
 	})
 	if resp.StatusCode != http.StatusCreated {
@@ -352,54 +420,30 @@ func TestChannelSecretsAreRedactedAndPreserved(t *testing.T) {
 	if err := json.Unmarshal(data, &mailChannel); err != nil {
 		t.Fatalf("decode email channel: %v", err)
 	}
-	if got := mailChannel.Config["password"]; got != channel.RedactedValue {
-		t.Fatalf("password in response = %v, want %q", got, channel.RedactedValue)
+	if mailChannel.Config["sender_id"] != senderResp.ID {
+		t.Fatalf("channel sender_id = %v, want %q", mailChannel.Config["sender_id"], senderResp.ID)
+	}
+	if _, leaked := mailChannel.Config["password"]; leaked {
+		t.Fatalf("email channel config unexpectedly contains password: %s", data)
 	}
 
-	// The list endpoint must not leak the password either.
-	resp, data = api.do(http.MethodGet, "/api/v1/channels", nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("list channels status = %d, body = %s", resp.StatusCode, data)
-	}
-	var list struct {
-		Items []struct {
-			Config map[string]any `json:"config"`
-		} `json:"items"`
-	}
-	if err := json.Unmarshal(data, &list); err != nil {
-		t.Fatalf("decode channel list: %v", err)
-	}
-	if len(list.Items) != 1 || list.Items[0].Config["password"] != channel.RedactedValue {
-		t.Fatalf("channel list leaked config: %s", data)
+	// A sender referenced by a channel cannot be deleted.
+	resp, data = api.do(http.MethodDelete, "/api/v1/senders/"+senderResp.ID, nil)
+	if resp.StatusCode != http.StatusConflict || errorCode(t, data) != "sender_in_use" {
+		t.Fatalf("delete in-use sender = %d %s, want 409 sender_in_use", resp.StatusCode, data)
 	}
 
-	// PATCH with the redacted marker keeps the stored secret.
-	resp, data = api.do(http.MethodPatch, "/api/v1/channels/"+mailChannel.ID, map[string]any{
+	// Unknown sender reference is rejected.
+	resp, data = api.do(http.MethodPost, "/api/v1/channels", map[string]any{
+		"name": "missing-sender-mail",
+		"type": "email",
 		"config": map[string]any{
-			"host":     "smtp.example.com",
-			"port":     2525,
-			"username": "notify",
-			"password": channel.RedactedValue,
-			"from":     "notify@example.com",
-			"to":       []string{"ops@example.com"},
+			"sender_id": "missing-sender",
+			"to":        []string{"ops@example.com"},
 		},
 	})
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("patch email channel status = %d, body = %s", resp.StatusCode, data)
-	}
-	stored, err := api.st.GetChannel(t.Context(), mailChannel.ID)
-	if err != nil {
-		t.Fatalf("get stored channel: %v", err)
-	}
-	var storedConfig map[string]any
-	if err := json.Unmarshal(stored.Config, &storedConfig); err != nil {
-		t.Fatalf("decode stored config: %v", err)
-	}
-	if storedConfig["password"] != "super-secret" {
-		t.Fatalf("stored password = %v, want original secret", storedConfig["password"])
-	}
-	if storedConfig["port"] != float64(2525) {
-		t.Fatalf("stored port = %v, want 2525", storedConfig["port"])
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("channel with missing sender = %d %s, want 400", resp.StatusCode, data)
 	}
 
 	// Webhook headers are write-only too.
@@ -437,7 +481,7 @@ func TestChannelSecretsAreRedactedAndPreserved(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("patch webhook status = %d, body = %s", resp.StatusCode, data)
 	}
-	stored, err = api.st.GetChannel(t.Context(), hookChannel.ID)
+	stored, err := api.st.GetChannel(t.Context(), hookChannel.ID)
 	if err != nil {
 		t.Fatalf("get stored webhook: %v", err)
 	}

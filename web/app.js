@@ -50,12 +50,15 @@
     changePasswordError: '',
     route: 'send',
     channels: [],
+    senders: [],
     channelsLoading: false,
     channelsLoaded: false,
     channelsError: '',
+    channelTab: 'channels',
     notifications: emptyNotificationState(),
     sendResult: null,
     channelEditor: null,
+    senderEditor: null,
     detail: { id: null, loading: false, data: null, error: '' },
   };
 
@@ -253,12 +256,15 @@
     state.authenticated = false;
     state.route = 'send';
     state.channels = [];
+    state.senders = [];
     state.channelsLoading = false;
     state.channelsLoaded = false;
     state.channelsError = '';
+    state.channelTab = 'channels';
     state.notifications = emptyNotificationState();
     state.sendResult = null;
     state.channelEditor = null;
+    state.senderEditor = null;
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.loginError = message || '';
     state.changePasswordError = '';
@@ -302,8 +308,12 @@
     state.channelsLoading = true;
     if (routeAtStart === 'channels' || routeAtStart === 'send') render();
     try {
-      const data = await apiRequest('/channels');
-      state.channels = (data && data.items) || [];
+      const [channelData, senderData] = await Promise.all([
+        apiRequest('/channels'),
+        apiRequest('/senders'),
+      ]);
+      state.channels = (channelData && channelData.items) || [];
+      state.senders = (senderData && senderData.items) || [];
       state.channelsError = '';
       state.channelsLoaded = true;
     } catch (err) {
@@ -351,6 +361,7 @@
   function openNotificationDetail(id) {
     if (!id) return;
     state.channelEditor = null;
+    state.senderEditor = null;
     state.detail = { id, loading: true, data: null, error: '' };
     renderModal();
     apiRequest('/notifications/' + encodeURIComponent(id))
@@ -369,6 +380,7 @@
 
   function openChannelEditor(channel) {
     state.detail = { id: null, loading: false, data: null, error: '' };
+    state.senderEditor = null;
     state.channelEditor = {
       mode: channel ? 'edit' : 'create',
       type: channel ? channel.type : 'webhook',
@@ -382,9 +394,25 @@
     });
   }
 
+  function openSenderEditor(sender) {
+    state.detail = { id: null, loading: false, data: null, error: '' };
+    state.channelEditor = null;
+    state.senderEditor = {
+      mode: sender ? 'edit' : 'create',
+      sender: sender || null,
+      error: '',
+    };
+    renderModal();
+    window.requestAnimationFrame(() => {
+      const name = byId('sender-name');
+      if (name) name.focus();
+    });
+  }
+
   function closeModal() {
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.channelEditor = null;
+    state.senderEditor = null;
     renderModal();
   }
 
@@ -420,14 +448,22 @@
       case 'webhook':
         return `${cfg.method || 'POST'} ${cfg.url || ''}`;
       case 'email': {
+        const sender = (state.senders || []).find((item) => item.id === cfg.sender_id);
+        const senderName = sender ? sender.name : (cfg.sender_id || '未指定发信配置');
         const recipients = Array.isArray(cfg.to) ? cfg.to.join(', ') : '';
-        return `${cfg.host || ''}:${cfg.port || 587} → ${recipients}`;
+        return `${senderName} → ${recipients}`;
       }
       case 'log':
         return `level=${cfg.level || 'info'}`;
       default:
         return '—';
     }
+  }
+
+  function summarizeSenderConfig(sender) {
+    const cfg = channelConfigObject(sender);
+    const tls = cfg.tls_mode || 'starttls';
+    return `${cfg.host || ''}:${cfg.port || 587} · ${cfg.from || '未设置发件人'} · ${tls}`;
   }
 
   // ---------------------------------------------------------------------------
@@ -830,6 +866,19 @@
   }
 
   function renderChannelsPage() {
+    const isSenders = state.channelTab === 'senders';
+    return `
+      <div class="page-stack">
+        <div class="tabs" role="tablist" aria-label="渠道管理分类">
+          <button class="tab ${!isSenders ? 'active' : ''}" type="button" role="tab" aria-selected="${!isSenders}" data-action="switch-channel-tab" data-tab="channels">渠道</button>
+          <button class="tab ${isSenders ? 'active' : ''}" type="button" role="tab" aria-selected="${isSenders}" data-action="switch-channel-tab" data-tab="senders">发信配置</button>
+        </div>
+        ${isSenders ? renderSendersPanel() : renderChannelsPanel()}
+      </div>
+    `;
+  }
+
+  function renderChannelsPanel() {
     const enabled = state.channels.filter((c) => c.enabled).length;
     let body = '';
 
@@ -883,19 +932,81 @@
     }
 
     return `
-      <div class="page-stack">
-        <div class="toolbar">
-          <div>
-            <h2>渠道</h2>
-            <p class="muted small">共 ${state.channels.length} 个渠道，${enabled} 个启用</p>
-          </div>
-          <div class="toolbar-actions">
-            <button class="btn btn-ghost" type="button" data-action="refresh-channels" ${state.channelsLoading ? 'disabled' : ''}>刷新</button>
-            <button class="btn btn-primary" type="button" data-action="new-channel">新建渠道</button>
-          </div>
+      <div class="toolbar">
+        <div>
+          <h2>渠道</h2>
+          <p class="muted small">共 ${state.channels.length} 个渠道，${enabled} 个启用；邮件渠道通过“发信配置”复用 SMTP 发送端</p>
         </div>
-        <div class="card table-card">${body}</div>
+        <div class="toolbar-actions">
+          <button class="btn btn-ghost" type="button" data-action="refresh-channels" ${state.channelsLoading ? 'disabled' : ''}>刷新</button>
+          <button class="btn btn-primary" type="button" data-action="new-channel">新建渠道</button>
+        </div>
       </div>
+      <div class="card table-card">${body}</div>
+    `;
+  }
+
+  function renderSendersPanel() {
+    const senders = state.senders || [];
+    let body = '';
+    if (state.channelsLoading && !senders.length) {
+      body = renderLoading('正在加载发信配置…');
+    } else if (state.channelsError && !senders.length) {
+      body = renderError(state.channelsError, 'refresh-channels');
+    } else if (!senders.length) {
+      body = renderEmpty('还没有发信配置', '创建共享 SMTP 发信配置后，多个邮件渠道可以复用它向不同收件人发送。');
+    } else {
+      const rows = senders.map((sender) => {
+        const used = state.channels.filter((channel) => {
+          if (channel.type !== 'email') return false;
+          return (channelConfigObject(channel).sender_id || '') === sender.id;
+        }).length;
+        return `
+          <tr>
+            <td>
+              <div class="cell-title">${esc(sender.name)}</div>
+              <div class="cell-sub mono">${esc(truncate(sender.id, 18))}</div>
+            </td>
+            <td><div class="config-summary">${esc(summarizeSenderConfig(sender))}</div></td>
+            <td><span class="badge ${used ? 'badge-success' : 'badge-muted'}">${used} 个渠道</span></td>
+            <td class="nowrap">${esc(formatTime(sender.updated_at))}</td>
+            <td class="cell-actions">
+              <button class="btn btn-sm btn-ghost" type="button" data-action="edit-sender" data-id="${esc(sender.id)}" ${state.channelsLoading ? 'disabled' : ''}>编辑</button>
+              <button class="btn btn-sm btn-danger-ghost" type="button" data-action="delete-sender" data-id="${esc(sender.id)}" ${state.channelsLoading ? 'disabled' : ''}>删除</button>
+            </td>
+          </tr>
+        `;
+      }).join('');
+      body = `
+        ${state.channelsError ? `<div class="inline-error table-error"><span>${esc(state.channelsError)}</span></div>` : ''}
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>名称</th>
+                <th>SMTP 发信摘要</th>
+                <th>引用渠道</th>
+                <th>更新时间</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+      `;
+    }
+    return `
+      <div class="toolbar">
+        <div>
+          <h2>发信配置</h2>
+          <p class="muted small">共享 SMTP 发送端，共 ${senders.length} 个；密码加密保存，修改后所有引用它的邮件渠道立即生效</p>
+        </div>
+        <div class="toolbar-actions">
+          <button class="btn btn-ghost" type="button" data-action="refresh-channels" ${state.channelsLoading ? 'disabled' : ''}>刷新</button>
+          <button class="btn btn-primary" type="button" data-action="new-sender">新建发信配置</button>
+        </div>
+      </div>
+      <div class="card table-card">${body}</div>
     `;
   }
 
@@ -935,6 +1046,8 @@
         html = renderDetailModal();
       } else if (state.channelEditor) {
         html = renderChannelEditorModal();
+      } else if (state.senderEditor) {
+        html = renderSenderEditorModal();
       }
     }
     root.innerHTML = html;
@@ -1061,48 +1174,89 @@
     `;
   }
 
+  function renderSenderEditorModal() {
+    const editor = state.senderEditor;
+    const isEdit = editor.mode === 'edit';
+    const sender = editor.sender || {};
+    const cfg = channelConfigObject(sender);
+    const hasPassword = Boolean(cfg.password);
+    const passwordHint = isEdit && hasPassword
+      ? '已设置密码，留空或保持 *** 会保留原密码；输入新值会替换。清空用户名会同时清除认证信息。'
+      : '用户名和密码必须同时设置；无认证时可都留空。';
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="sender-modal-title">
+          <div class="modal-header">
+            <h2 id="sender-modal-title">${isEdit ? '编辑发信配置' : '新建发信配置'}</h2>
+            <button class="icon-btn" type="button" data-action="close-modal" aria-label="关闭">×</button>
+          </div>
+          <form data-form="sender" class="modal-body form-stack" novalidate>
+            <div class="field">
+              <label for="sender-name">名称</label>
+              <input id="sender-name" type="text" maxlength="100" value="${esc(sender.name || '')}" placeholder="例如：163 发件配置" required>
+            </div>
+            <div class="form-row">
+              <div class="field">
+                <label for="sender-host">SMTP 主机</label>
+                <input id="sender-host" type="text" value="${esc(cfg.host || '')}" placeholder="smtp.163.com" required>
+              </div>
+              <div class="field">
+                <label for="sender-port">端口</label>
+                <input id="sender-port" type="number" min="1" max="65535" value="${esc(cfg.port || 587)}">
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="field">
+                <label for="sender-tls">TLS 模式</label>
+                <select id="sender-tls">
+                  ${TLS_MODES.map((mode) => option(mode.value, mode.label, cfg.tls_mode || 'starttls')).join('')}
+                </select>
+              </div>
+              <div class="field">
+                <label for="sender-username">用户名（可选）</label>
+                <input id="sender-username" type="text" value="${esc(cfg.username || '')}" autocomplete="off">
+              </div>
+            </div>
+            <div class="field">
+              <label for="sender-password">密码（可选）</label>
+              <input id="sender-password" type="password" value="" autocomplete="new-password" placeholder="${isEdit && hasPassword ? '留空保留原密码' : '无认证可留空'}">
+              <p class="hint">${esc(passwordHint)}</p>
+            </div>
+            <div class="field">
+              <label for="sender-from">发件人</label>
+              <input id="sender-from" type="text" value="${esc(cfg.from || '')}" placeholder="notify@example.com" required>
+            </div>
+            <div class="form-error" id="sender-error" ${editor.error ? '' : 'hidden'}>${esc(editor.error)}</div>
+            <div class="form-actions">
+              <button class="btn btn-ghost" type="button" data-action="close-modal">取消</button>
+              <button class="btn btn-primary" type="submit">${isEdit ? '保存修改' : '创建发信配置'}</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+  }
+
   function renderChannelConfigFields(type, config, isEdit) {
     const cfg = config || {};
     if (type === 'email') {
-      const hasPassword = Boolean(cfg.password);
-      const passwordHint = isEdit && hasPassword
-        ? '已设置密码，留空表示保留原密码；输入新值会替换。清空用户名会同时清除认证信息。'
-        : '用户名和密码必须同时设置；无认证时可都留空。';
+      const selected = cfg.sender_id || '';
+      const senderOptions = (state.senders || [])
+        .map((sender) => option(sender.id, sender.name, selected))
+        .join('');
       return `
-        <div class="form-row">
-          <div class="field">
-            <label for="channel-email-host">SMTP 主机</label>
-            <input id="channel-email-host" type="text" value="${esc(cfg.host || '')}" placeholder="smtp.example.com" required>
-          </div>
-          <div class="field">
-            <label for="channel-email-port">端口</label>
-            <input id="channel-email-port" type="number" min="1" max="65535" value="${esc(cfg.port || 587)}">
-          </div>
-        </div>
-        <div class="form-row">
-          <div class="field">
-            <label for="channel-email-tls">TLS 模式</label>
-            <select id="channel-email-tls">
-              ${TLS_MODES.map((mode) => option(mode.value, mode.label, cfg.tls_mode || 'starttls')).join('')}
-            </select>
-          </div>
-          <div class="field">
-            <label for="channel-email-username">用户名（可选）</label>
-            <input id="channel-email-username" type="text" value="${esc(cfg.username || '')}" autocomplete="off">
-          </div>
-        </div>
         <div class="field">
-          <label for="channel-email-password">密码（可选）</label>
-          <input id="channel-email-password" type="password" value="" autocomplete="new-password" placeholder="${isEdit && hasPassword ? '留空保留原密码' : '无认证可留空'}">
-          <p class="hint">${esc(passwordHint)}</p>
-        </div>
-        <div class="field">
-          <label for="channel-email-from">发件人</label>
-          <input id="channel-email-from" type="text" value="${esc(cfg.from || '')}" placeholder="notify@example.com" required>
+          <label for="channel-email-sender">发信配置</label>
+          <select id="channel-email-sender" required>
+            <option value="">请选择发信配置</option>
+            ${senderOptions}
+          </select>
+          <p class="hint">SMTP 主机、账号和密码由共享发信配置维护；修改发信配置会对所有引用它的邮件渠道生效。${(state.senders || []).length ? '' : '还没有发信配置，请先到「渠道管理 → 发信配置」创建。'}</p>
         </div>
         <div class="field">
           <label for="channel-email-to">收件人（逗号或换行分隔）</label>
           <textarea id="channel-email-to" rows="2" placeholder="ops@example.com" required>${esc(Array.isArray(cfg.to) ? cfg.to.join(', ') : '')}</textarea>
+          <p class="hint">一个邮件渠道允许填写多个收件人；需要分别统计时，可拆分为多个邮件渠道分别选择同一发信配置。</p>
         </div>
       `;
     }
@@ -1188,8 +1342,7 @@
     };
   }
 
-  function readChannelConfig(type, existingChannel) {
-    const isEdit = Boolean(existingChannel);
+  function readChannelConfig(type) {
     if (type === 'webhook') {
       const url = valueOf('channel-webhook-url').trim();
       if (!url) throw new Error('请填写 Webhook URL');
@@ -1225,45 +1378,107 @@
     }
 
     if (type === 'email') {
-      const host = valueOf('channel-email-host').trim();
-      if (!host) throw new Error('请填写 SMTP 主机');
-      const portRaw = valueOf('channel-email-port').trim();
-      const port = portRaw ? Number(portRaw) : 587;
-      if (!Number.isInteger(port) || port < 1 || port > 65535) {
-        throw new Error('SMTP 端口必须是 1-65535 的整数');
-      }
-      const username = valueOf('channel-email-username').trim();
-      const passwordInput = valueOf('channel-email-password');
-      const from = valueOf('channel-email-from').trim();
-      if (!from) throw new Error('请填写发件人');
+      const senderId = valueOf('channel-email-sender').trim();
+      if (!senderId) throw new Error('请选择发信配置');
       const to = splitList(valueOf('channel-email-to'));
       if (!to.length) throw new Error('请至少填写一个收件人');
-
-      const config = {
-        host,
-        port,
-        tls_mode: valueOf('channel-email-tls') || 'starttls',
-        username,
-        from,
-        to,
-      };
-      const existingHasPassword = isEdit && Boolean(channelConfigObject(existingChannel).password);
-      if (passwordInput) {
-        config.password = passwordInput;
-      } else if (!username) {
-        if (existingHasPassword) config.password = '';
-      } else if (existingHasPassword) {
-        // Omit password so the server preserves the existing value.
-      } else {
-        throw new Error('填写了用户名时必须填写密码');
-      }
-      return config;
+      return { sender_id: senderId, to };
     }
 
     if (type === 'log') {
       return { level: valueOf('channel-log-level') || 'info' };
     }
     throw new Error('不支持的渠道类型');
+  }
+
+  function readSenderConfig(existingSender) {
+    const host = valueOf('sender-host').trim();
+    if (!host) throw new Error('请填写 SMTP 主机');
+    const portRaw = valueOf('sender-port').trim();
+    const port = portRaw ? Number(portRaw) : 587;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error('SMTP 端口必须是 1-65535 的整数');
+    }
+    const username = valueOf('sender-username').trim();
+    const passwordInput = valueOf('sender-password');
+    const from = valueOf('sender-from').trim();
+    if (!from) throw new Error('请填写发件人');
+
+    const config = {
+      host,
+      port,
+      tls_mode: valueOf('sender-tls') || 'starttls',
+      username,
+      from,
+    };
+    const existingHasPassword = Boolean(existingSender && channelConfigObject(existingSender).password);
+    if (passwordInput) {
+      config.password = passwordInput;
+    } else if (!username) {
+      if (existingHasPassword) config.password = '';
+    } else if (existingHasPassword) {
+      // Omit password so the server preserves the existing value.
+    } else {
+      throw new Error('填写了用户名时必须填写密码');
+    }
+    return config;
+  }
+
+  async function handleSenderSubmit(form) {
+    const editor = state.senderEditor;
+    if (!editor) return;
+    const name = valueOf('sender-name').trim();
+    if (!name) {
+      showFormError('sender-error', '请输入发信配置名称');
+      return;
+    }
+    let config;
+    try {
+      config = readSenderConfig(editor.mode === 'edit' ? editor.sender : null);
+    } catch (err) {
+      showFormError('sender-error', err.message);
+      return;
+    }
+    const button = form.querySelector('button[type="submit"]');
+    setButtonLoading(button, true, editor.mode === 'edit' ? '保存中…' : '创建中…');
+    showFormError('sender-error', '');
+    try {
+      if (editor.mode === 'edit') {
+        await apiRequest('/senders/' + encodeURIComponent(editor.sender.id), {
+          method: 'PATCH',
+          body: { name, config },
+        });
+      } else {
+        await apiRequest('/senders', { method: 'POST', body: { name, config } });
+      }
+      const wasEdit = editor.mode === 'edit';
+      state.senderEditor = null;
+      renderModal();
+      showToast(wasEdit ? '发信配置已更新' : '发信配置已创建', 'success');
+      await loadChannels();
+    } catch (err) {
+      setButtonLoading(button, false);
+      if (handleUnauthorized(err)) return;
+      showFormError('sender-error', err.message);
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function deleteSender(button) {
+    const sender = state.senders.find((item) => item.id === button.dataset.id);
+    if (!sender) return;
+    if (!window.confirm(`确定删除发信配置「${sender.name}」吗？被渠道引用的发信配置无法删除。`)) return;
+    setButtonLoading(button, true, '删除中…');
+    try {
+      await apiRequest('/senders/' + encodeURIComponent(sender.id), { method: 'DELETE' });
+      showToast('发信配置已删除', 'success');
+      await loadChannels();
+    } catch (err) {
+      setButtonLoading(button, false);
+      if (handleUnauthorized(err)) return;
+      showToast(err.message, 'error');
+      render();
+    }
   }
 
   async function handleLoginSubmit(form) {
@@ -1422,7 +1637,7 @@
     }
     let config;
     try {
-      config = readChannelConfig(type, editor.mode === 'edit' ? editor.channel : null);
+      config = readChannelConfig(type);
     } catch (err) {
       showFormError('channel-error', err.message);
       return;
@@ -1529,6 +1744,10 @@
       case 'refresh-channels':
         loadChannels();
         break;
+      case 'switch-channel-tab':
+        state.channelTab = element.dataset.tab === 'senders' ? 'senders' : 'channels';
+        render();
+        break;
       case 'new-channel':
         openChannelEditor(null);
         break;
@@ -1542,6 +1761,17 @@
         break;
       case 'toggle-channel':
         toggleChannel(element);
+        break;
+      case 'new-sender':
+        openSenderEditor(null);
+        break;
+      case 'edit-sender': {
+        const sender = state.senders.find((item) => item.id === element.dataset.id);
+        if (sender) openSenderEditor(sender);
+        break;
+      }
+      case 'delete-sender':
+        deleteSender(element);
         break;
       case 'close-modal':
         closeModal();
@@ -1575,6 +1805,7 @@
     else if (formType === 'send') handleSendSubmit(form);
     else if (formType === 'notifications-filter') handleFilterSubmit(form);
     else if (formType === 'channel') handleChannelSubmit(form);
+    else if (formType === 'sender') handleSenderSubmit(form);
   });
 
   document.addEventListener('change', (event) => {
@@ -1586,7 +1817,7 @@
   });
 
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && (state.detail.id !== null || state.channelEditor)) {
+    if (event.key === 'Escape' && (state.detail.id !== null || state.channelEditor || state.senderEditor)) {
       closeModal();
     }
   });

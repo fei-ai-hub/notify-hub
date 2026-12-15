@@ -112,6 +112,16 @@ type Delivery struct {
 	FinishedAt     *time.Time      `json:"finished_at,omitempty"`
 }
 
+// Sender is a reusable outbound email sender configuration shared by multiple
+// email channels. Its SMTP password is encrypted at rest.
+type Sender struct {
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Config    json.RawMessage `json:"config"`
+	CreatedAt time.Time       `json:"created_at"`
+	UpdatedAt time.Time       `json:"updated_at"`
+}
+
 // User is the persisted Web UI administrator credential. The password hash is
 // stored as bcrypt; the environment-provided password is only a bootstrap or
 // reset secret.

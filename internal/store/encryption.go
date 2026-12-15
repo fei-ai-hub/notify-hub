@@ -2,14 +2,185 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
 
 	"notify-hub/internal/model"
 	"notify-hub/internal/secure"
 )
 
 const channelConfigCleanupMarker = "channel_config_encryption_cleaned_v1"
+
+type legacyEmailConfig struct {
+	Host     string   `json:"host"`
+	Port     int      `json:"port"`
+	Username string   `json:"username"`
+	Password string   `json:"password"`
+	From     string   `json:"from"`
+	To       []string `json:"to"`
+	TLSMode  string   `json:"tls_mode"`
+}
+
+// migrateLegacyEmailChannels converts email channels that still embed SMTP
+// credentials into a shared sender plus a sender_id/to channel target. It
+// handles both plaintext configs (old releases) and encrypted inline configs
+// (v0.3.1/v0.3.2), and deduplicates identical sender settings within the
+// migration.
+func (s *SQLiteStore) migrateLegacyEmailChannels(ctx context.Context) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin legacy email channel migration: %w", err)
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `SELECT id, name, config FROM channels WHERE type = 'email'`)
+	if err != nil {
+		return false, fmt.Errorf("read email channels: %w", err)
+	}
+	type emailChannelRow struct {
+		id     string
+		name   string
+		config string
+	}
+	var channels []emailChannelRow
+	for rows.Next() {
+		var item emailChannelRow
+		if err := rows.Scan(&item.id, &item.name, &item.config); err != nil {
+			rows.Close()
+			return false, fmt.Errorf("scan email channel: %w", err)
+		}
+		channels = append(channels, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return false, fmt.Errorf("read email channels: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return false, fmt.Errorf("close email channel rows: %w", err)
+	}
+
+	migrated := false
+	senderByConfig := make(map[string]string)
+	now := time.Now().UTC()
+	for _, item := range channels {
+		plaintext, err := s.decryptStoredConfig(item.config)
+		if err != nil {
+			return false, fmt.Errorf("decrypt email channel %s config: %w", item.id, err)
+		}
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(plaintext, &obj); err != nil {
+			return false, fmt.Errorf("parse email channel %s config: %w", item.id, err)
+		}
+		if _, ok := obj["sender_id"]; ok {
+			continue
+		}
+
+		var legacy legacyEmailConfig
+		if err := json.Unmarshal(plaintext, &legacy); err != nil {
+			return false, fmt.Errorf("parse legacy email channel %s config: %w", item.id, err)
+		}
+		if strings.TrimSpace(legacy.Host) == "" || len(legacy.To) == 0 {
+			return false, fmt.Errorf("legacy email channel %s config is missing host or recipients", item.id)
+		}
+		if legacy.Port == 0 {
+			legacy.Port = 587
+		}
+		if strings.TrimSpace(legacy.TLSMode) == "" {
+			legacy.TLSMode = "starttls"
+		}
+		senderObject := map[string]any{
+			"host":     legacy.Host,
+			"port":     legacy.Port,
+			"from":     legacy.From,
+			"tls_mode": legacy.TLSMode,
+		}
+		if legacy.Username != "" || legacy.Password != "" {
+			senderObject["username"] = legacy.Username
+			senderObject["password"] = legacy.Password
+		}
+		senderConfig, err := json.Marshal(senderObject)
+		if err != nil {
+			return false, fmt.Errorf("encode migrated sender config for channel %s: %w", item.id, err)
+		}
+
+		key := string(senderConfig)
+		senderID, ok := senderByConfig[key]
+		if !ok {
+			senderID = uuid.NewString()
+			senderName, err := uniqueSenderNameTx(ctx, tx, item.name)
+			if err != nil {
+				return false, err
+			}
+			encryptedSender, err := s.cipher.Encrypt(senderConfig)
+			if err != nil {
+				return false, fmt.Errorf("encrypt migrated sender config: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO senders (id, name, config, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?)`,
+				senderID,
+				senderName,
+				encryptedSender,
+				formatTimestamp(now),
+				formatTimestamp(now),
+			); err != nil {
+				return false, mapConstraintError(err)
+			}
+			senderByConfig[key] = senderID
+		}
+
+		targetConfig, err := json.Marshal(map[string]any{
+			"sender_id": senderID,
+			"to":        legacy.To,
+		})
+		if err != nil {
+			return false, fmt.Errorf("encode migrated email target for channel %s: %w", item.id, err)
+		}
+		encryptedTarget, err := s.cipher.Encrypt(targetConfig)
+		if err != nil {
+			return false, fmt.Errorf("encrypt migrated email target for channel %s: %w", item.id, err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE channels SET config = ? WHERE id = ?`, encryptedTarget, item.id); err != nil {
+			return false, fmt.Errorf("update migrated email channel %s: %w", item.id, err)
+		}
+		migrated = true
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit legacy email channel migration: %w", err)
+	}
+	return migrated, nil
+}
+
+func uniqueSenderNameTx(ctx context.Context, tx *sql.Tx, base string) (string, error) {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		base = "sender"
+	}
+	candidate := base
+	for i := 1; ; i++ {
+		var count int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM senders WHERE name = ?`, candidate).Scan(&count); err != nil {
+			return "", fmt.Errorf("check sender name %q: %w", candidate, err)
+		}
+		if count == 0 {
+			return candidate, nil
+		}
+		candidate = fmt.Sprintf("%s-%d", base, i+1)
+	}
+}
+
+func (s *SQLiteStore) decryptStoredConfig(raw string) ([]byte, error) {
+	if secure.IsEncrypted(raw) {
+		return s.cipher.Decrypt(raw)
+	}
+	return []byte(raw), nil
+}
 
 // encryptLegacyChannelConfigs encrypts plaintext channel configs left by
 // versions before at-rest encryption was introduced. Existing encrypted
@@ -101,13 +272,17 @@ func (s *SQLiteStore) cleanupChannelConfigRemnants(ctx context.Context, force bo
 	return nil
 }
 
-func (s *SQLiteStore) encryptChannelConfig(raw json.RawMessage) (string, error) {
+func (s *SQLiteStore) encryptConfigValue(raw json.RawMessage) (string, error) {
 	plaintext := jsonOrEmpty(raw)
 	encrypted, err := s.cipher.Encrypt([]byte(plaintext))
 	if err != nil {
-		return "", fmt.Errorf("encrypt channel config: %w", err)
+		return "", fmt.Errorf("encrypt config: %w", err)
 	}
 	return encrypted, nil
+}
+
+func (s *SQLiteStore) encryptChannelConfig(raw json.RawMessage) (string, error) {
+	return s.encryptConfigValue(raw)
 }
 
 func (s *SQLiteStore) decryptChannelConfig(channel *model.Channel) error {

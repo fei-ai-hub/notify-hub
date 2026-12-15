@@ -16,6 +16,25 @@ import (
 	"time"
 )
 
+// emailSenderConfig is the reusable SMTP sender configuration shared by
+// multiple email channels. Passwords are write-only in API responses.
+type emailSenderConfig struct {
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+	From     string `json:"from"`
+	TLSMode  string `json:"tls_mode"`
+}
+
+// emailChannelConfig is the target-specific email channel configuration. It
+// references a shared sender and owns only the recipient list.
+type emailChannelConfig struct {
+	SenderID string   `json:"sender_id"`
+	To       []string `json:"to"`
+}
+
+// emailConfig is the resolved runtime configuration passed to EmailSender.
 type emailConfig struct {
 	Host     string   `json:"host"`
 	Port     int      `json:"port"`
@@ -26,27 +45,22 @@ type emailConfig struct {
 	TLSMode  string   `json:"tls_mode"`
 }
 
-func parseEmailConfig(raw json.RawMessage) (emailConfig, error) {
-	var cfg emailConfig
-	if err := decodeConfig(raw, &cfg); err != nil {
-		return emailConfig{}, fmt.Errorf("invalid email config: %w", err)
-	}
-
+func normalizeEmailSender(cfg *emailSenderConfig) error {
 	cfg.Host = strings.TrimSpace(cfg.Host)
 	if cfg.Host == "" {
-		return emailConfig{}, fmt.Errorf("email config: host is required")
+		return fmt.Errorf("email config: host is required")
 	}
 	if strings.ContainsAny(cfg.Host, "/ \t\r\n") {
-		return emailConfig{}, fmt.Errorf("email config: host must not contain spaces or paths")
+		return fmt.Errorf("email config: host must not contain spaces or paths")
 	}
 	if strings.Contains(cfg.Host, ":") && net.ParseIP(cfg.Host) == nil {
-		return emailConfig{}, fmt.Errorf("email config: host must not include a port")
+		return fmt.Errorf("email config: host must not include a port")
 	}
 	if cfg.Port == 0 {
 		cfg.Port = 587
 	}
 	if cfg.Port < 1 || cfg.Port > 65535 {
-		return emailConfig{}, fmt.Errorf("email config: port must be between 1 and 65535")
+		return fmt.Errorf("email config: port must be between 1 and 65535")
 	}
 
 	cfg.TLSMode = strings.ToLower(strings.TrimSpace(cfg.TLSMode))
@@ -56,32 +70,135 @@ func parseEmailConfig(raw json.RawMessage) (emailConfig, error) {
 	switch cfg.TLSMode {
 	case "starttls", "implicit", "none":
 	default:
-		return emailConfig{}, fmt.Errorf("email config: tls_mode must be starttls, implicit or none")
+		return fmt.Errorf("email config: tls_mode must be starttls, implicit or none")
 	}
 
 	from, err := mail.ParseAddress(strings.TrimSpace(cfg.From))
 	if err != nil {
-		return emailConfig{}, fmt.Errorf("email config: invalid from address: %w", err)
+		return fmt.Errorf("email config: invalid from address: %w", err)
 	}
 	cfg.From = from.String()
 
 	if (cfg.Username == "") != (cfg.Password == "") {
-		return emailConfig{}, fmt.Errorf("email config: username and password must be set together")
+		return fmt.Errorf("email config: username and password must be set together")
 	}
 	if cfg.Username != "" && cfg.TLSMode == "none" && !isLocalSMTPHost(cfg.Host) {
-		return emailConfig{}, fmt.Errorf("email config: authentication requires tls_mode starttls or implicit")
+		return fmt.Errorf("email config: authentication requires tls_mode starttls or implicit")
 	}
+	return nil
+}
 
-	if len(cfg.To) == 0 {
-		return emailConfig{}, fmt.Errorf("email config: at least one recipient is required")
+func normalizeEmailRecipients(to []string) ([]string, error) {
+	if len(to) == 0 {
+		return nil, fmt.Errorf("email config: at least one recipient is required")
 	}
-	for i, recipient := range cfg.To {
+	normalized := make([]string, len(to))
+	for i, recipient := range to {
 		address, err := mail.ParseAddress(strings.TrimSpace(recipient))
 		if err != nil {
-			return emailConfig{}, fmt.Errorf("email config: invalid recipient %q: %w", recipient, err)
+			return nil, fmt.Errorf("email config: invalid recipient %q: %w", recipient, err)
 		}
-		cfg.To[i] = address.String()
+		normalized[i] = address.String()
 	}
+	return normalized, nil
+}
+
+func parseEmailSenderConfig(raw json.RawMessage) (emailSenderConfig, error) {
+	var cfg emailSenderConfig
+	if err := decodeConfig(raw, &cfg); err != nil {
+		return emailSenderConfig{}, fmt.Errorf("invalid email sender config: %w", err)
+	}
+	if err := normalizeEmailSender(&cfg); err != nil {
+		return emailSenderConfig{}, err
+	}
+	return cfg, nil
+}
+
+func parseEmailChannelConfig(raw json.RawMessage) (emailChannelConfig, error) {
+	var cfg emailChannelConfig
+	if err := decodeConfig(raw, &cfg); err != nil {
+		return emailChannelConfig{}, fmt.Errorf("invalid email channel config: %w", err)
+	}
+	cfg.SenderID = strings.TrimSpace(cfg.SenderID)
+	if cfg.SenderID == "" {
+		return emailChannelConfig{}, fmt.Errorf("email config: sender_id is required")
+	}
+	if len(cfg.SenderID) > 128 {
+		return emailChannelConfig{}, fmt.Errorf("email config: sender_id is too long")
+	}
+	recipients, err := normalizeEmailRecipients(cfg.To)
+	if err != nil {
+		return emailChannelConfig{}, err
+	}
+	cfg.To = recipients
+	return cfg, nil
+}
+
+// ValidateSenderConfig validates a reusable email sender configuration.
+func ValidateSenderConfig(raw json.RawMessage) error {
+	_, err := parseEmailSenderConfig(raw)
+	return err
+}
+
+// EmailSenderID returns the sender ID referenced by an email channel config.
+func EmailSenderID(raw json.RawMessage) (string, error) {
+	cfg, err := parseEmailChannelConfig(raw)
+	if err != nil {
+		return "", err
+	}
+	return cfg.SenderID, nil
+}
+
+// BuildEmailRuntimeConfig combines a channel target with its shared sender
+// into the complete SMTP configuration consumed by EmailSender.
+func BuildEmailRuntimeConfig(channelRaw, senderRaw json.RawMessage) (json.RawMessage, error) {
+	target, err := parseEmailChannelConfig(channelRaw)
+	if err != nil {
+		return nil, err
+	}
+	sender, err := parseEmailSenderConfig(senderRaw)
+	if err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(emailConfig{
+		Host:     sender.Host,
+		Port:     sender.Port,
+		Username: sender.Username,
+		Password: sender.Password,
+		From:     sender.From,
+		To:       target.To,
+		TLSMode:  sender.TLSMode,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encode resolved email config: %w", err)
+	}
+	return json.RawMessage(encoded), nil
+}
+
+// parseEmailConfig validates the fully resolved runtime email configuration.
+func parseEmailConfig(raw json.RawMessage) (emailConfig, error) {
+	var cfg emailConfig
+	if err := decodeConfig(raw, &cfg); err != nil {
+		return emailConfig{}, fmt.Errorf("invalid email config: %w", err)
+	}
+	sender := emailSenderConfig{
+		Host: cfg.Host, Port: cfg.Port, Username: cfg.Username,
+		Password: cfg.Password, From: cfg.From, TLSMode: cfg.TLSMode,
+	}
+	if err := normalizeEmailSender(&sender); err != nil {
+		return emailConfig{}, err
+	}
+	recipients, err := normalizeEmailRecipients(cfg.To)
+	if err != nil {
+		return emailConfig{}, err
+	}
+	cfg.Host = sender.Host
+	cfg.Port = sender.Port
+	cfg.Username = sender.Username
+	cfg.Password = sender.Password
+	cfg.From = sender.From
+	cfg.TLSMode = sender.TLSMode
+	cfg.To = recipients
 	return cfg, nil
 }
 

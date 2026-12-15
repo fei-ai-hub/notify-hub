@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -13,6 +14,71 @@ import (
 
 	"notify-hub/internal/secure"
 )
+
+func TestMigrationConvertsEncryptedLegacyEmailChannelsAndDeduplicatesSender(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v032.db")
+	key := []byte("0123456789abcdef0123456789abcdef")
+
+	st, err := Open(ctx, path, key)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	secretCipher, err := secure.NewCipher(key)
+	if err != nil {
+		t.Fatalf("NewCipher() error = %v", err)
+	}
+	legacyA := `{"host":"smtp.legacy.example","port":465,"username":"legacy","password":"legacy-secret-password","from":"legacy@example.com","to":["a@example.com"],"tls_mode":"implicit"}`
+	legacyB := `{"host":"smtp.legacy.example","port":465,"username":"legacy","password":"legacy-secret-password","from":"legacy@example.com","to":["b@example.com"],"tls_mode":"implicit"}`
+	encA, _ := secretCipher.Encrypt([]byte(legacyA))
+	encB, _ := secretCipher.Encrypt([]byte(legacyB))
+	now := formatTimestamp(time.Now().UTC())
+	for _, item := range []struct {
+		id, name, config string
+	}{
+		{"ch_a", "mail-a", encA},
+		{"ch_b", "mail-b", encB},
+	} {
+		if _, err := st.db.ExecContext(ctx, `
+			INSERT INTO channels (id, name, type, enabled, config, created_at, updated_at)
+			VALUES (?, ?, 'email', 1, ?, ?, ?)`,
+			item.id, item.name, item.config, now, now); err != nil {
+			t.Fatalf("insert encrypted legacy email channel %s: %v", item.id, err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	st, err = Open(ctx, path, key)
+	if err != nil {
+		t.Fatalf("reopen/migrate error = %v", err)
+	}
+	defer st.Close()
+	senders, err := st.ListSenders(ctx)
+	if err != nil {
+		t.Fatalf("ListSenders() error = %v", err)
+	}
+	if len(senders) != 1 {
+		t.Fatalf("senders = %+v, want deduplicated single sender", senders)
+	}
+	for _, id := range []string{"ch_a", "ch_b"} {
+		channel, err := st.GetChannel(ctx, id)
+		if err != nil {
+			t.Fatalf("GetChannel(%s) error = %v", id, err)
+		}
+		var target struct {
+			SenderID string   `json:"sender_id"`
+			To       []string `json:"to"`
+		}
+		if err := json.Unmarshal(channel.Config, &target); err != nil {
+			t.Fatalf("decode channel %s target: %v", id, err)
+		}
+		if target.SenderID != senders[0].ID || len(target.To) != 1 {
+			t.Fatalf("channel %s target = %+v, sender=%s", id, target, senders[0].ID)
+		}
+	}
+}
 
 func TestMigrationUpgradesInitialSchema(t *testing.T) {
 	ctx := context.Background()
@@ -99,9 +165,46 @@ func TestMigrationUpgradesInitialSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get upgraded channel: %v", err)
 	}
-	wantConfig := `{"host":"smtp.legacy.example","username":"legacy","password":"legacy-secret-password","from":"legacy@example.com","to":["ops@example.com"]}`
-	if string(channel.Config) != wantConfig {
-		t.Fatalf("decrypted legacy channel config = %s, want %s", channel.Config, wantConfig)
+	var target struct {
+		SenderID string   `json:"sender_id"`
+		To       []string `json:"to"`
+	}
+	if err := json.Unmarshal(channel.Config, &target); err != nil {
+		t.Fatalf("decode migrated email target: %v\n%s", err, channel.Config)
+	}
+	if target.SenderID == "" || len(target.To) != 1 || target.To[0] != "ops@example.com" {
+		t.Fatalf("migrated email target = %+v", target)
+	}
+	if strings.Contains(string(channel.Config), "legacy-secret-password") || strings.Contains(string(channel.Config), "smtp.legacy.example") {
+		t.Fatalf("migrated email channel still contains SMTP sender fields: %s", channel.Config)
+	}
+
+	senders, err := st.ListSenders(ctx)
+	if err != nil {
+		t.Fatalf("ListSenders() error = %v", err)
+	}
+	if len(senders) != 1 || senders[0].ID != target.SenderID || senders[0].Name != "legacy-mail" {
+		t.Fatalf("migrated senders = %+v, want one sender for channel", senders)
+	}
+	var senderCfg struct {
+		Host     string `json:"host"`
+		Username string `json:"username"`
+		Password string `json:"password"`
+		From     string `json:"from"`
+		To       []string
+	}
+	if err := json.Unmarshal(senders[0].Config, &senderCfg); err != nil {
+		t.Fatalf("decode migrated sender config: %v", err)
+	}
+	if senderCfg.Host != "smtp.legacy.example" || senderCfg.Password != "legacy-secret-password" || senderCfg.From != "legacy@example.com" || len(senderCfg.To) != 0 {
+		t.Fatalf("migrated sender config = %+v", senderCfg)
+	}
+	var rawSenderConfig string
+	if err := st.db.QueryRowContext(ctx, `SELECT config FROM senders WHERE id = ?`, senders[0].ID).Scan(&rawSenderConfig); err != nil {
+		t.Fatalf("read raw sender config: %v", err)
+	}
+	if !secure.IsEncrypted(rawSenderConfig) || strings.Contains(rawSenderConfig, "legacy-secret-password") {
+		t.Fatalf("sender config is not encrypted at rest: %q", rawSenderConfig)
 	}
 
 	// The old plaintext pages must not remain in the main database, free

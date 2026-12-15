@@ -76,12 +76,17 @@ func Open(ctx context.Context, path string, secretKey []byte) (*SQLiteStore, err
 		db.Close()
 		return nil, fmt.Errorf("migrate database: %w", err)
 	}
+	migratedEmailChannels, err := s.migrateLegacyEmailChannels(ctx)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
 	migratedChannelConfigs, err := s.encryptLegacyChannelConfigs(ctx)
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
-	if err := s.cleanupChannelConfigRemnants(ctx, migratedChannelConfigs); err != nil {
+	if err := s.cleanupChannelConfigRemnants(ctx, migratedEmailChannels || migratedChannelConfigs); err != nil {
 		db.Close()
 		return nil, err
 	}

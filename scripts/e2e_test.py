@@ -313,6 +313,13 @@ class Suite:
             {"name": name, "type": kind, "config": config},
         )
 
+    def create_sender(self, name, config):
+        return self.client.request(
+            "POST",
+            "/api/v1/senders",
+            {"name": name, "config": config},
+        )
+
     def send(self, channels, title=None, severity="warning"):
         return self.client.request(
             "POST",
@@ -468,34 +475,46 @@ class Suite:
         )
         self.check("非法 Webhook 请求头返回 400", status == 400, str(status))
 
-        status, _, _ = self.create_channel(
+        status, _, _ = self.create_sender(
             f"bad-email-auth-{self.suffix}",
-            "email",
             {
                 "host": "smtp.example.com",
                 "port": 587,
                 "username": "notify",
                 "password": "secret",
                 "from": "notify@example.com",
-                "to": ["ops@example.com"],
                 "tls_mode": "none",
             },
         )
         self.check(
-            "tls_mode=none 配认证返回 400", status == 400, str(status)
+            "发信配置 tls_mode=none 配认证返回 400", status == 400, str(status)
         )
+
+        status, _, body = self.create_sender(
+            f"mock-smtp-{self.suffix}",
+            {
+                "host": mock_host,
+                "port": self.mocks.smtp_port,
+                "from": "Notify Hub <notify@example.com>",
+                "tls_mode": "none",
+            },
+        )
+        self.check("创建共享发信配置返回 201", status == 201, f"{status} {body}")
+        email_sender_id = body.get("id") if isinstance(body, dict) else None
 
         status, _, _ = self.create_channel(
             f"bad-email-{self.suffix}",
             "email",
-            {
-                "host": "127.0.0.1",
-                "port": 2525,
-                "from": "notify@example.com",
-                "to": [],
-            },
+            {"sender_id": email_sender_id, "to": []},
         )
         self.check("邮件缺少收件人返回 400", status == 400, str(status))
+
+        status, _, _ = self.create_channel(
+            f"bad-email-sender-{self.suffix}",
+            "email",
+            {"sender_id": "missing-sender", "to": ["ops@example.com"]},
+        )
+        self.check("邮件引用不存在发信配置返回 400", status == 400, str(status))
 
         status, _, body = self.create_channel(
             f"webhook-ok-{self.suffix}",
@@ -528,16 +547,26 @@ class Suite:
         status, _, body = self.create_channel(
             f"email-{self.suffix}",
             "email",
-            {
-                "host": mock_host,
-                "port": self.mocks.smtp_port,
-                "from": "Notify Hub <notify@example.com>",
-                "to": ["ops@example.com"],
-                "tls_mode": "none",
-            },
+            {"sender_id": email_sender_id, "to": ["ops@example.com"]},
         )
         self.check("创建邮件渠道返回 201", status == 201, f"{status} {body}")
         email_id = body.get("id") if isinstance(body, dict) else None
+        self.check(
+            "邮件渠道响应引用共享发信配置",
+            isinstance(body, dict)
+            and body.get("config", {}).get("sender_id") == email_sender_id
+            and "password" not in body.get("config", {}),
+            f"{body}",
+        )
+
+        status, _, body = self.client.request(
+            "DELETE", f"/api/v1/senders/{email_sender_id}"
+        )
+        self.check(
+            "被渠道引用的发信配置禁止删除",
+            status == 409 and body.get("error", {}).get("code") == "sender_in_use",
+            f"{status} {body}",
+        )
 
         status, _, body = self.client.request(
             "PATCH",

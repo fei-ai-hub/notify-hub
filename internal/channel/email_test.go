@@ -113,6 +113,42 @@ func TestParseEmailConfigRejectsInsecureAuthentication(t *testing.T) {
 	}
 }
 
+func TestEmailSenderAndChannelValidationAndRuntimeBuild(t *testing.T) {
+	if err := ValidateSenderConfig(json.RawMessage(`{"host":"smtp.example.com","port":465,"username":"u","password":"p","from":"a@example.com","tls_mode":"implicit"}`)); err != nil {
+		t.Fatalf("valid sender rejected: %v", err)
+	}
+	if err := ValidateSenderConfig(json.RawMessage(`{"host":"smtp.example.com","port":587,"from":"a@example.com","to":["b@example.com"]}`)); err == nil {
+		t.Fatal("sender config with target field to was accepted")
+	}
+	if err := ValidateConfig(model.ChannelTypeEmail, json.RawMessage(`{"sender_id":"sender_1","to":["ops@example.com"]}`)); err != nil {
+		t.Fatalf("valid email channel target rejected: %v", err)
+	}
+	if err := ValidateConfig(model.ChannelTypeEmail, json.RawMessage(`{"sender_id":"sender_1","to":[]}`)); err == nil {
+		t.Fatal("email channel without recipients was accepted")
+	}
+	if err := ValidateConfig(model.ChannelTypeEmail, json.RawMessage(`{"host":"smtp.example.com","to":["ops@example.com"]}`)); err == nil {
+		t.Fatal("legacy inline SMTP config was accepted as an email channel")
+	}
+
+	sender := json.RawMessage(`{"host":"smtp.example.com","port":587,"username":"u","password":"p","from":"a@example.com","tls_mode":"starttls"}`)
+	target := json.RawMessage(`{"sender_id":"sender_1","to":["ops@example.com"]}`)
+	resolved, err := BuildEmailRuntimeConfig(target, sender)
+	if err != nil {
+		t.Fatalf("BuildEmailRuntimeConfig() error = %v", err)
+	}
+	cfg, err := parseEmailConfig(resolved)
+	if err != nil {
+		t.Fatalf("resolved config rejected: %v", err)
+	}
+	if cfg.Host != "smtp.example.com" || cfg.Password != "p" || len(cfg.To) != 1 || !strings.Contains(cfg.To[0], "ops@example.com") {
+		t.Fatalf("resolved config = %+v", cfg)
+	}
+	id, err := EmailSenderID(target)
+	if err != nil || id != "sender_1" {
+		t.Fatalf("EmailSenderID() = %q/%v", id, err)
+	}
+}
+
 func TestParseEmailConfigRejectsHostWithPort(t *testing.T) {
 	base := `{"host":%q,"port":587,"from":"a@example.com","to":["b@example.com"]}`
 

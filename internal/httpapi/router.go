@@ -111,6 +111,11 @@ func NewRouter(cfg config.Config, svc *service.Service, creds *auth.Manager, log
 	adminAPI.GET("/channels/:id", handlers.getChannel)
 	adminAPI.PATCH("/channels/:id", handlers.updateChannel)
 	adminAPI.DELETE("/channels/:id", handlers.deleteChannel)
+	adminAPI.GET("/senders", handlers.listSenders)
+	adminAPI.POST("/senders", handlers.createSender)
+	adminAPI.GET("/senders/:id", handlers.getSender)
+	adminAPI.PATCH("/senders/:id", handlers.updateSender)
+	adminAPI.DELETE("/senders/:id", handlers.deleteSender)
 	adminAPI.GET("/notifications", handlers.listNotifications)
 	// Send-only keys get the final result from POST /notifications, including
 	// idempotent replays. Reading arbitrary notifications stays admin-only.

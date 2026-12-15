@@ -27,6 +27,12 @@ type Store interface {
 	UpdateChannel(ctx context.Context, channel *model.Channel) error
 	DeleteChannel(ctx context.Context, id string) error
 
+	CreateSender(ctx context.Context, sender *model.Sender) error
+	GetSender(ctx context.Context, id string) (*model.Sender, error)
+	ListSenders(ctx context.Context) ([]model.Sender, error)
+	UpdateSender(ctx context.Context, sender *model.Sender) error
+	DeleteSender(ctx context.Context, id string) error
+
 	CreateNotification(ctx context.Context, notification *model.Notification, deliveries []model.Delivery) error
 	GetNotification(ctx context.Context, id string) (*model.Notification, error)
 	GetNotificationByIdempotencyKey(ctx context.Context, key string) (*model.Notification, error)

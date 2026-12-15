@@ -99,7 +99,7 @@ func ValidateConfig(channelType model.ChannelType, raw json.RawMessage) error {
 		_, err := parseWebhookConfig(raw)
 		return err
 	case model.ChannelTypeEmail:
-		_, err := parseEmailConfig(raw)
+		_, err := parseEmailChannelConfig(raw)
 		return err
 	case model.ChannelTypeLog:
 		_, err := parseLogConfig(raw)

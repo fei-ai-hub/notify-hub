@@ -37,6 +37,10 @@ var (
 	ErrIdempotencyConflict = errors.New("idempotency key was already used for a different request")
 	// ErrChannelForbidden marks a channel that the caller's scope may not use.
 	ErrChannelForbidden = errors.New("channel is not allowed for this API key")
+	// ErrSenderNotFound marks an unknown reusable email sender.
+	ErrSenderNotFound = errors.New("sender not found")
+	// ErrSenderInUse marks a sender still referenced by one or more channels.
+	ErrSenderInUse = errors.New("sender is in use")
 )
 
 const (
@@ -144,6 +148,10 @@ func (s *Service) Send(ctx context.Context, in SendInput) (*model.Notification, 
 	}
 
 	channels, err := s.resolveChannels(ctx, in.Channels, in.AllowedChannels)
+	if err != nil {
+		return nil, err
+	}
+	channels, err = s.resolveDeliveryConfigs(ctx, channels)
 	if err != nil {
 		return nil, err
 	}
@@ -335,6 +343,37 @@ func (s *Service) Ready(ctx context.Context) error {
 // GetNotification returns one notification with deliveries.
 func (s *Service) GetNotification(ctx context.Context, id string) (*model.Notification, error) {
 	return s.store.GetNotification(ctx, id)
+}
+
+// resolveDeliveryConfigs combines email channel targets with their shared
+// sender configuration before delivery. Redacted snapshots are built from the
+// resolved config after this step, so recipients and sender details remain
+// traceable while the SMTP password is masked.
+func (s *Service) resolveDeliveryConfigs(ctx context.Context, channels []model.Channel) ([]model.Channel, error) {
+	resolved := make([]model.Channel, len(channels))
+	copy(resolved, channels)
+	for i := range resolved {
+		if resolved[i].Type != model.ChannelTypeEmail {
+			continue
+		}
+		senderID, err := channel.EmailSenderID(resolved[i].Config)
+		if err != nil {
+			return nil, fmt.Errorf("%w: channel %q: %v", ErrChannelUnavailable, resolved[i].Name, err)
+		}
+		sender, err := s.store.GetSender(ctx, senderID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, fmt.Errorf("%w: email sender %q for channel %q not found", ErrChannelUnavailable, senderID, resolved[i].Name)
+			}
+			return nil, fmt.Errorf("load email sender %q: %w", senderID, err)
+		}
+		runtimeConfig, err := channel.BuildEmailRuntimeConfig(resolved[i].Config, sender.Config)
+		if err != nil {
+			return nil, fmt.Errorf("%w: channel %q: %v", ErrChannelUnavailable, resolved[i].Name, err)
+		}
+		resolved[i].Config = runtimeConfig
+	}
+	return resolved, nil
 }
 
 func (s *Service) resolveChannels(ctx context.Context, targets, allowed []string) ([]model.Channel, error) {

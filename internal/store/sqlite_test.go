@@ -154,6 +154,37 @@ func TestChannelConfigEncryptedAtRest(t *testing.T) {
 	}
 }
 
+func TestSenderConfigEncryptedAtRest(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	config := json.RawMessage(`{"host":"smtp.163.com","username":"notify","password":"sender-secret"}`)
+	sender := &model.Sender{
+		ID:        "snd_secret",
+		Name:      "163 sender",
+		Config:    config,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := st.CreateSender(ctx, sender); err != nil {
+		t.Fatalf("CreateSender() error = %v", err)
+	}
+	var rawConfig string
+	if err := st.db.QueryRowContext(ctx, `SELECT config FROM senders WHERE id = ?`, sender.ID).Scan(&rawConfig); err != nil {
+		t.Fatalf("read raw sender config: %v", err)
+	}
+	if !secure.IsEncrypted(rawConfig) || strings.Contains(rawConfig, "sender-secret") || strings.Contains(rawConfig, "smtp.163.com") {
+		t.Fatalf("raw sender config is not encrypted: %q", rawConfig)
+	}
+	got, err := st.GetSender(ctx, sender.ID)
+	if err != nil {
+		t.Fatalf("GetSender() error = %v", err)
+	}
+	if string(got.Config) != string(config) {
+		t.Fatalf("decrypted sender config = %s, want %s", got.Config, config)
+	}
+}
+
 func TestChannelConfigEncryptionRequiresMatchingKey(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "key-check.db")

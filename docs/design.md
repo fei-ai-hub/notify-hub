@@ -14,9 +14,9 @@ internal/config      环境变量解析与启动校验
 internal/auth        Web 登录凭据（bcrypt）、首次改密与密码策略
 internal/session     浏览器会话与 CSRF token（内存）
 internal/httpapi     Gin 路由、鉴权、限流、请求体限制、指标中间件
-internal/service     通知编排、幂等、并发投递、保留清理
-internal/channel     Webhook / SMTP / 日志渠道与 SSRF 策略
-internal/store       SQLite 连接、迁移、查询、恢复与加密存储
+internal/channel     Webhook / SMTP / 日志渠道、共享发信配置校验与 SSRF 策略
+internal/service     通知编排、发信配置解析、幂等、并发投递、保留清理
+internal/store       SQLite 连接、迁移（含旧内联邮件渠道迁移）、查询、恢复与加密存储
 internal/secure      AES-256-GCM 加密（渠道配置密钥）
 internal/model       领域模型与状态枚举
 internal/metrics     Prometheus 指标定义
@@ -30,13 +30,14 @@ web/                 内嵌 Web 管理台（HTML/CSS/JS，编译进二进制）
 1. 校验标题、内容、严重级别、metadata、渠道数量和幂等键。
 2. 如果带 `Idempotency-Key`，先查已有记录；内容指纹一致则直接返回，不一致返回 `409`。
 3. 解析目标渠道：显式 ID/名称，或所有启用渠道；发送密钥还会受 `NOTIFY_SEND_ALLOWED_CHANNELS` 限制。
-4. 在一个事务中写入 `processing` 通知和 `pending` 投递记录。
-5. 并发调用各渠道，受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 限制，整体受 `NOTIFY_DISPATCH_TIMEOUT` 限制。
-6. 每个投递结果写回 `success` / `failed`，最后汇总通知状态：
+4. 解析邮件渠道的共享发信配置：邮件渠道只保存 `sender_id` 和收件人 `to`，投递前加载发信配置并合并为完整 SMTP 运行时配置，再生成脱敏投递快照。
+5. 在一个事务中写入 `processing` 通知和 `pending` 投递记录。
+6. 并发调用各渠道，受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 限制，整体受 `NOTIFY_DISPATCH_TIMEOUT` 限制。
+7. 每个投递结果写回 `success` / `failed`，最后汇总通知状态：
    - 全部成功：`success`
    - 部分成功：`partial`
    - 全部失败：`failed`
-7. 重新读取通知并返回最终结果。
+8. 重新读取通知并返回最终结果。
 
 请求取消不会中断已经开始的落库；投递使用 `context.WithoutCancel` 加独立超时，避免客户端断开导致记录停在中间状态。
 
@@ -73,7 +74,7 @@ pending -> success
 - 请求体：`/api/v1` 限制 1 MiB，并拒绝未知 JSON 字段。
 - 代理：只有配置 `NOTIFY_TRUSTED_PROXIES` 时才信任 `X-Forwarded-For`。
 - SSRF：Webhook 默认只允许公网目标。配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 后，只允许列表中的主机、域名、IP 或 CIDR，并允许这些目标访问内网。未配置白名单时，DNS 解析和拨号阶段都会拒绝私网、回环、链路本地和组播地址，拨号直接使用校验后的 IP，降低 DNS rebinding 风险。
-- 渠道密钥：API 响应中隐藏邮件密码和 Webhook 头值；数据库中的渠道配置使用 AES-256-GCM 加密存储，密钥来自 `NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE`。旧版本遗留的明文渠道配置在启动时自动加密迁移，启动时还会校验现有密文与当前密钥匹配。
+- 渠道密钥：API 响应中隐藏发信配置密码和 Webhook 头值；数据库中的发信配置与渠道配置使用 AES-256-GCM 加密存储，密钥来自 `NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE`。旧版本遗留的明文渠道配置在启动时自动加密迁移，旧内联 SMTP 邮件渠道自动迁移为共享发信配置（相同 SMTP 配置去重），仍被渠道引用的发信配置禁止删除；启动时还会校验现有密文与当前密钥匹配。
 - 迁移清理：SQLite 启用 `secure_delete`；首次加密迁移或清理标记缺失时执行 `VACUUM` 与 `PRAGMA wal_checkpoint(TRUNCATE)`，清除主库、空闲页和 WAL 中的旧明文残留，并在 `storage_meta` 记录一次性清理标记。
 
 ## 7. 指标与健康检查

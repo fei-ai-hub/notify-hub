@@ -8,6 +8,7 @@
 
 - 统一发送接口：一次请求可同时投递多个渠道
 - 渠道管理：Webhook、SMTP 邮件、本地日志三种内置渠道
+- 共享发信配置：多个邮件渠道可复用同一 SMTP 发送端（账号/密码只保存一份），每个收件目标作为独立邮件渠道管理
 - 发送审计：通知与每个渠道的投递结果落库，可查询、筛选、分页
 - SQLite 持久化：纯 Go 驱动，无需额外数据库；WAL 模式
 - API Key 鉴权：支持 `X-API-Key` 或 `Authorization: Bearer`，用于程序化 API 客户端
@@ -152,28 +153,54 @@ curl -s "http://127.0.0.1:8080/api/v1/notifications?limit=10" \
 
 未配置白名单时，DNS 解析和拨号阶段都会检查目标 IP，并直接拨号到校验后的公网地址，避免 DNS rebinding。渠道配置中的 `headers` 在 API 响应中会被替换为 `***`，更新时原样回传 `***` 即可保留旧值。
 
+### 发信配置（共享 SMTP）
+
+多个邮件渠道可以共享同一个 SMTP 发信配置；发信配置保存发送端账号、密码和发件人，邮件渠道只保存引用和收件人列表。
+
+先创建发信配置（`POST /api/v1/senders`）：
+
+```json
+{
+  "name": "163 发件配置",
+  "config": {
+    "host": "smtp.163.com",
+    "port": 465,
+    "username": "notify@163.com",
+    "password": "smtp-auth-code",
+    "from": "notify@163.com",
+    "tls_mode": "implicit"
+  }
+}
+```
+
+- `tls_mode`：`starttls`（默认）、`implicit`（通常配 465 端口）、`none`
+- `username` 为空时不进行 SMTP 认证；用户名和密码必须同时设置
+- `password` 是只写字段：API 响应中显示为 `***`，PATCH 时省略或回传 `***` 表示保留旧密码；密码使用 AES-256-GCM 加密落库
+- 修改发信配置会影响所有引用它的邮件渠道；仍被渠道引用的发信配置禁止删除（返回 `409 sender_in_use`）
+- Web 管理台的「渠道管理 → 发信配置」可管理共享发送端
+
 ### 邮件（SMTP）
+
+邮件渠道通过 `sender_id` 引用发信配置，并填写自己的收件人列表：
 
 ```json
 {
   "name": "ops-mail",
   "type": "email",
   "config": {
-    "host": "smtp.example.com",
-    "port": 587,
-    "username": "notify@example.com",
-    "password": "smtp-password",
-    "from": "notify@example.com",
-    "to": ["ops@example.com"],
-    "tls_mode": "starttls"
+    "sender_id": "sender-id-from-api",
+    "to": ["ops@example.com"]
   }
 }
 ```
 
-- `tls_mode`：`starttls`（默认）、`implicit`（通常配 465 端口）、`none`
-- `username` 为空时不进行 SMTP 认证
+- 一个邮件渠道允许填写一个或多个收件人；多个收件人仍属于同一渠道、同一条投递记录
+- 多个收件目标需要分别统计时，创建多个邮件渠道并引用同一 `sender_id` 即可，例如 `163-运维` 和 `163-开发` 是两个独立渠道
+- 每个邮件渠道可单独启用/禁用、修改收件人、被发送密钥白名单单独控制
+- `sender_id` 不存在时创建/更新渠道返回 `400`
 - 邮件正文为纯文本，附带严重级别、通知 ID 和 metadata
-- `password` 是只写字段：API 响应中显示为 `***`，PATCH 时省略或回传 `***` 表示保留旧密码
+- 投递快照记录解析后的脱敏配置（含 SMTP 主机、发件人、收件人和 `"password":"***"`）
+- 升级时旧版本的内联 SMTP 邮件渠道会自动迁移为共享发信配置 + 原邮件渠道，保留渠道 ID 和名称
 
 ### 日志
 
@@ -332,7 +359,7 @@ SQLite 使用 WAL 模式，运行中直接复制文件可能丢失未检查点�
 - 进程在投递过程中崩溃时，下次启动会把遗留的 `processing` 通知收尾为 `success` / `partial` / `failed`，未完成的投递标记为失败；不会自动重新投递
 - 通知和投递记录默认保留 30 天，由 `NOTIFY_RETENTION_DAYS` 控制；清理会同时删除对应的幂等键，超期后用同一 key 重试会被视为新请求
 - 暂无自动重试、模板、订阅和路由规则
-- 渠道配置（含邮件密码、Webhook 鉴权头）使用 AES-256-GCM 加密后存储在 SQLite 中；API 响应仍会隐藏密码和鉴权头。升级时旧明文配置会自动加密迁移，并清理数据库/WAL 中的旧明文页。加密密钥 `NOTIFY_SECRET_KEY` 丢失后无法解密恢复，请单独保管密钥并做好备份
+- 渠道配置（共享发信配置中的邮件密码、Webhook 鉴权头）使用 AES-256-GCM 加密后存储在 SQLite 中；API 响应仍会隐藏密码和鉴权头。升级时旧明文配置会自动加密迁移，旧邮件渠道会自动迁移为共享发信配置，并清理数据库/WAL 中的旧明文页。加密密钥 `NOTIFY_SECRET_KEY` 丢失后无法解密恢复，请单独保管密钥并做好备份
 - 支持 `Idempotency-Key` 请求头：相同 key 且请求内容相同时返回已有通知；内容不同返回 `409`，避免误用旧结果
 - 限流和鉴权失败计数都是单进程内存实现；多副本部署需要外部共享限流（当前 SQLite 设计也面向单实例）
 

@@ -2,6 +2,8 @@ package httpapi_test
 
 import (
 	"bytes"
+	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -37,19 +39,43 @@ func TestChannelAuditLogOmitsSecrets(t *testing.T) {
 	server := httptest.NewServer(httpapi.NewRouter(cfg, svc, creds, logger))
 	t.Cleanup(server.Close)
 
-	body := `{"name":"mail","type":"email","config":{
+	senderBody := `{"name":"mail-sender","config":{
 		"host":"smtp.example.com","port":587,
 		"username":"notify","password":"super-secret",
-		"from":"notify@example.com","to":["ops@example.com"]
+		"from":"notify@example.com","tls_mode":"starttls"
 	}}`
-	req, err := http.NewRequest(http.MethodPost, server.URL+"/api/v1/channels", bytes.NewReader([]byte(body)))
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/api/v1/senders", bytes.NewReader([]byte(senderBody)))
+	if err != nil {
+		t.Fatalf("build sender request: %v", err)
+	}
+	req.Header.Set("X-API-Key", testAPIKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("create sender: %v", err)
+	}
+	senderPayload, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create sender status = %d, body = %s, want 201", resp.StatusCode, senderPayload)
+	}
+	var sender struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(senderPayload, &sender); err != nil || sender.ID == "" {
+		t.Fatalf("decode sender: %v body=%s", err, senderPayload)
+	}
+
+	body := `{"name":"mail","type":"email","config":{"sender_id":"` + sender.ID + `","to":["ops@example.com"]}}`
+	req, err = http.NewRequest(http.MethodPost, server.URL+"/api/v1/channels", bytes.NewReader([]byte(body)))
 	if err != nil {
 		t.Fatalf("build request: %v", err)
 	}
 	req.Header.Set("X-API-Key", testAPIKey)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("create channel: %v", err)
 	}
@@ -59,10 +85,11 @@ func TestChannelAuditLogOmitsSecrets(t *testing.T) {
 	}
 
 	logged := logs.String()
-	if !strings.Contains(logged, "channel audit") || !strings.Contains(logged, "action=create") {
+	if !strings.Contains(logged, "sender audit") || !strings.Contains(logged, "channel audit") ||
+		!strings.Contains(logged, "action=create") {
 		t.Fatalf("audit log missing: %s", logged)
 	}
 	if strings.Contains(logged, "super-secret") {
-		t.Fatalf("audit log leaked the channel password: %s", logged)
+		t.Fatalf("audit log leaked the sender password: %s", logged)
 	}
 }
