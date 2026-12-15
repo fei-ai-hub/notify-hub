@@ -1,7 +1,6 @@
 (() => {
   'use strict';
 
-  const STORAGE_KEY = 'notify-hub.ui.api-key';
   const ROUTES = ['send', 'notifications', 'channels'];
   const NOTIFICATION_STATUS_LABELS = {
     processing: '处理中',
@@ -42,13 +41,17 @@
   });
 
   const state = {
-    apiKey: '',
-    role: null,
+    username: '',
+    csrfToken: '',
+    mustChangePassword: false,
+    authenticated: false,
     booting: true,
     loginError: '',
+    changePasswordError: '',
     route: 'send',
     channels: [],
     channelsLoading: false,
+    channelsLoaded: false,
     channelsError: '',
     notifications: emptyNotificationState(),
     sendResult: null,
@@ -120,30 +123,6 @@
     return text.slice(0, max) + '…';
   }
 
-  function storageGet() {
-    try {
-      return window.sessionStorage.getItem(STORAGE_KEY) || '';
-    } catch (err) {
-      return '';
-    }
-  }
-
-  function storageSet(value) {
-    try {
-      window.sessionStorage.setItem(STORAGE_KEY, value);
-    } catch (err) {
-      // Ignore blocked storage; the key still works for this page lifetime.
-    }
-  }
-
-  function storageRemove() {
-    try {
-      window.sessionStorage.removeItem(STORAGE_KEY);
-    } catch (err) {
-      // Ignore blocked storage.
-    }
-  }
-
   function showToast(message, type) {
     const root = byId('toast-root');
     if (!root) return;
@@ -196,16 +175,19 @@
 
   async function apiRequest(path, options) {
     const opts = options || {};
+    const method = opts.method || 'GET';
     const headers = Object.assign({ Accept: 'application/json' }, opts.headers || {});
-    const apiKey = opts.apiKey !== undefined ? opts.apiKey : state.apiKey;
-    if (apiKey) headers['X-API-Key'] = apiKey;
+    if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && state.csrfToken) {
+      headers['X-CSRF-Token'] = state.csrfToken;
+    }
     const fetchOptions = {
-      method: opts.method || 'GET',
+      method,
       headers,
       cache: 'no-store',
+      credentials: 'same-origin',
     };
     if (opts.body !== undefined) {
-      headers['Content-Type'] = 'application/json';
       fetchOptions.body = JSON.stringify(opts.body);
     }
 
@@ -236,42 +218,62 @@
     return data;
   }
 
-  async function authenticate(key) {
-    try {
-      const data = await apiRequest('/channels', { apiKey: key });
-      return { role: 'admin', channels: (data && data.items) || [] };
-    } catch (err) {
-      if (err.status === 403) {
-        return { role: 'send', channels: [] };
-      }
-      throw err;
-    }
-  }
-
   function handleUnauthorized(err) {
-    if (err && err.status === 401) {
-      clearSession('API 密钥无效或已失效，请重新登录');
+    if (!err) return false;
+    if (err.status === 401) {
+      clearSession('登录已失效，请重新登录');
+      return true;
+    }
+    if (err.status === 403 && err.code === 'password_change_required') {
+      state.mustChangePassword = true;
+      render();
+      return true;
+    }
+    if (err.status === 403 && err.code === 'csrf_invalid') {
+      clearSession('会话校验失败，请重新登录');
       return true;
     }
     return false;
   }
 
+  function applySession(data) {
+    state.username = (data && data.username) || '';
+    state.csrfToken = (data && data.csrf_token) || '';
+    state.mustChangePassword = !!(data && data.must_change_password);
+    state.authenticated = true;
+    state.loginError = '';
+    state.changePasswordError = '';
+  }
+
   function clearSession(message) {
     notificationsSeq += 1;
-    storageRemove();
-    state.apiKey = '';
-    state.role = null;
+    state.username = '';
+    state.csrfToken = '';
+    state.mustChangePassword = false;
+    state.authenticated = false;
     state.route = 'send';
     state.channels = [];
     state.channelsLoading = false;
+    state.channelsLoaded = false;
     state.channelsError = '';
     state.notifications = emptyNotificationState();
     state.sendResult = null;
     state.channelEditor = null;
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.loginError = message || '';
+    state.changePasswordError = '';
     state.booting = false;
     render();
+  }
+
+  function enterApp() {
+    state.booting = false;
+    state.route = parseRoute();
+    if (window.location.hash !== '#/' + state.route) {
+      window.location.hash = '#/' + state.route;
+    }
+    render();
+    ensureRouteData();
   }
 
   // ---------------------------------------------------------------------------
@@ -284,15 +286,18 @@
   }
 
   function ensureRouteData() {
-    if (state.route === 'notifications' && state.role === 'admin') {
+    if (!state.authenticated || state.mustChangePassword) return;
+    if (state.route === 'notifications') {
       loadNotifications();
-    } else if (state.route === 'channels' && state.role === 'admin') {
+    } else if (state.route === 'channels') {
+      loadChannels();
+    } else if (state.route === 'send' && !state.channelsLoaded && !state.channelsLoading) {
       loadChannels();
     }
   }
 
   async function loadChannels() {
-    if (state.role !== 'admin') return;
+    if (!state.authenticated) return;
     const routeAtStart = state.route;
     state.channelsLoading = true;
     if (routeAtStart === 'channels' || routeAtStart === 'send') render();
@@ -300,9 +305,11 @@
       const data = await apiRequest('/channels');
       state.channels = (data && data.items) || [];
       state.channelsError = '';
+      state.channelsLoaded = true;
     } catch (err) {
       if (handleUnauthorized(err)) return;
       state.channelsError = err.message;
+      state.channelsLoaded = true;
     } finally {
       state.channelsLoading = false;
       if (state.route === routeAtStart && (routeAtStart === 'channels' || routeAtStart === 'send')) render();
@@ -310,7 +317,7 @@
   }
 
   async function loadNotifications() {
-    if (state.role !== 'admin') return;
+    if (!state.authenticated) return;
     const seq = ++notificationsSeq;
     state.notifications.loading = true;
     state.notifications.error = '';
@@ -432,8 +439,10 @@
     if (!app) return;
     if (state.booting) {
       app.innerHTML = '<div class="boot-screen"><div class="spinner" aria-hidden="true"></div><p>正在加载 notify-hub…</p></div>';
-    } else if (!state.apiKey || !state.role) {
+    } else if (!state.authenticated) {
       app.innerHTML = renderLogin();
+    } else if (state.mustChangePassword) {
+      app.innerHTML = renderChangePassword();
     } else {
       app.innerHTML = renderShell();
     }
@@ -454,16 +463,58 @@
               <h1>统一通知网关</h1>
             </div>
           </div>
-          <p class="login-lead">输入 API Key 进入管理台。管理员密钥可管理渠道和查看历史记录；发送密钥仅可发送通知。</p>
+          <p class="login-lead">使用用户名和密码登录管理台。首次登录后需要修改初始密码。</p>
           <form data-form="login" class="form-stack" novalidate>
             <div class="field">
-              <label for="login-key">API Key</label>
-              <input id="login-key" name="apiKey" type="password" autocomplete="current-password" placeholder="至少 32 个字符" required autofocus>
+              <label for="login-username">用户名</label>
+              <input id="login-username" name="username" type="text" autocomplete="username" placeholder="admin" required autofocus>
+            </div>
+            <div class="field">
+              <label for="login-password">密码</label>
+              <input id="login-password" name="password" type="password" autocomplete="current-password" placeholder="请输入密码" required>
             </div>
             ${error}
-            <button class="btn btn-primary btn-block" type="submit">进入管理台</button>
+            <button class="btn btn-primary btn-block" type="submit">登录</button>
           </form>
-          <p class="login-foot">密钥仅保存在当前浏览器会话中，关闭标签页后清除。</p>
+          <p class="login-foot">登录状态由 HttpOnly Cookie 保护，退出登录会清除会话。</p>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderChangePassword() {
+    const error = state.changePasswordError
+      ? `<div class="form-error" id="change-password-error">${esc(state.changePasswordError)}</div>`
+      : '<div class="form-error" id="change-password-error" hidden></div>';
+    return `
+      <div class="login-page">
+        <div class="login-card">
+          <div class="login-brand">
+            <div class="brand-mark brand-mark-lg" aria-hidden="true">N</div>
+            <div>
+              <div class="eyebrow">notify-hub</div>
+              <h1>修改初始密码</h1>
+            </div>
+          </div>
+          <p class="login-lead">首次登录需要先修改密码，完成之后才能使用管理台。</p>
+          <div class="notice">当前账号：${esc(state.username)}</div>
+          <form data-form="change-password" class="form-stack" novalidate>
+            <div class="field">
+              <label for="change-current-password">当前密码</label>
+              <input id="change-current-password" name="current_password" type="password" autocomplete="current-password" placeholder="请输入当前密码" required autofocus>
+            </div>
+            <div class="field">
+              <label for="change-new-password">新密码</label>
+              <input id="change-new-password" name="new_password" type="password" autocomplete="new-password" minlength="12" placeholder="至少 12 个字符" required>
+            </div>
+            <div class="field">
+              <label for="change-confirm-password">确认新密码</label>
+              <input id="change-confirm-password" name="confirm_password" type="password" autocomplete="new-password" minlength="12" placeholder="再次输入新密码" required>
+            </div>
+            ${error}
+            <button class="btn btn-primary btn-block" type="submit">修改密码并进入管理台</button>
+            <button class="btn btn-ghost btn-block" type="button" data-action="logout">退出登录</button>
+          </form>
         </div>
       </div>
     `;
@@ -476,15 +527,11 @@
       channels: { title: '渠道管理', subtitle: '配置 Webhook、SMTP 邮件和日志渠道' },
     };
     const page = pages[state.route] || pages.send;
-    let nav = [{ id: 'send', label: '发送通知', glyph: '↗' }];
-    if (state.role === 'admin') {
-      nav = nav.concat([
-        { id: 'notifications', label: '通知记录', glyph: '☰' },
-        { id: 'channels', label: '渠道管理', glyph: '⚙' },
-      ]);
-    }
-    const roleName = state.role === 'admin' ? '管理员密钥' : '发送密钥';
-    const roleSub = state.role === 'admin' ? '完整管理权限' : '仅发送通知';
+    const nav = [
+      { id: 'send', label: '发送通知', glyph: '↗' },
+      { id: 'notifications', label: '通知记录', glyph: '☰' },
+      { id: 'channels', label: '渠道管理', glyph: '⚙' },
+    ];
 
     return `
       <div class="app-shell">
@@ -506,10 +553,10 @@
           </nav>
           <div class="sidebar-footer">
             <div class="role-box">
-              <span class="role-dot ${esc(state.role)}" aria-hidden="true"></span>
+              <span class="role-dot admin" aria-hidden="true"></span>
               <div>
-                <div class="role-label">${roleName}</div>
-                <div class="role-sub">${roleSub}</div>
+                <div class="role-label">${esc(state.username || '管理员')}</div>
+                <div class="role-sub">管理员</div>
               </div>
             </div>
             <button class="btn btn-sidebar" type="button" data-action="logout">退出登录</button>
@@ -521,7 +568,7 @@
               <h1>${page.title}</h1>
               <p class="topbar-sub">${page.subtitle}</p>
             </div>
-            <div class="topbar-badge">${state.role === 'admin' ? '管理员' : '仅发送'}</div>
+            <div class="topbar-badge">管理员</div>
           </header>
           <div class="content">${renderPage()}</div>
         </main>
@@ -546,9 +593,8 @@
               <h2>新建通知</h2>
               <p class="muted small">一次请求可同时投递到多个渠道，投递完成后返回最终结果。</p>
             </div>
-            ${state.role === 'admin' ? `<span class="badge badge-muted">${state.channels.filter((c) => c.enabled).length} 个启用渠道</span>` : '<span class="badge badge-muted">发送密钥</span>'}
+            <span class="badge badge-muted">${state.channels.filter((c) => c.enabled).length} 个启用渠道</span>
           </div>
-          ${state.role === 'send' ? '<div class="notice">当前使用发送密钥，只能发送通知，不能管理渠道或查看历史记录。渠道可用范围由服务端配置决定。</div>' : ''}
           <form data-form="send" class="form-stack" novalidate>
             <div class="field">
               <label for="send-title">标题</label>
@@ -589,16 +635,14 @@
   }
 
   function renderSendChannelSelector() {
-    if (state.role === 'send') {
+    if (state.channelsLoading && !state.channelsLoaded) {
       return `
         <div class="field">
-          <label for="send-channels-manual">目标渠道（可选）</label>
-          <input id="send-channels-manual" type="text" placeholder="留空广播到允许的启用渠道；多个渠道用逗号分隔" autocomplete="off">
-          <p class="hint">可填写渠道 ID 或名称。发送密钥只能使用服务端允许的渠道。</p>
+          <label>目标渠道</label>
+          <div class="empty-inline">正在加载渠道…</div>
         </div>
       `;
     }
-
     if (state.channelsError) {
       return `
         <div class="field">
@@ -667,7 +711,7 @@
         </div>
         <div class="form-actions">
           <button class="btn btn-ghost" type="button" data-action="clear-send-result">继续发送</button>
-          ${state.role === 'admin' ? `<button class="btn btn-secondary" type="button" data-action="open-notification" data-id="${esc(notification.id)}">查看详情</button>` : ''}
+          <button class="btn btn-secondary" type="button" data-action="open-notification" data-id="${esc(notification.id)}">查看详情</button>
         </div>
       </div>
     `;
@@ -886,10 +930,12 @@
     const root = byId('modal-root');
     if (!root) return;
     let html = '';
-    if (state.detail.id !== null) {
-      html = renderDetailModal();
-    } else if (state.channelEditor) {
-      html = renderChannelEditorModal();
+    if (state.authenticated && !state.mustChangePassword) {
+      if (state.detail.id !== null) {
+        html = renderDetailModal();
+      } else if (state.channelEditor) {
+        html = renderChannelEditorModal();
+      }
     }
     root.innerHTML = html;
     document.body.classList.toggle('modal-open', Boolean(html));
@@ -1130,12 +1176,7 @@
       }
     }
 
-    let channels = [];
-    if (state.role === 'admin') {
-      channels = Array.from(form.querySelectorAll('input[name="send-channel"]:checked')).map((input) => input.value);
-    } else {
-      channels = splitList(valueOf('send-channels-manual'));
-    }
+    const channels = Array.from(form.querySelectorAll('input[name="send-channel"]:checked')).map((input) => input.value);
 
     const idempotencyKey = valueOf('send-idempotency').trim();
     const body = { title, content, severity };
@@ -1226,33 +1267,32 @@
   }
 
   async function handleLoginSubmit(form) {
-    const key = valueOf('login-key').trim();
-    if (!key) {
+    const username = valueOf('login-username').trim();
+    const password = valueOf('login-password');
+    if (!username || !password) {
       const errorEl = byId('login-error');
       if (errorEl) {
-        errorEl.textContent = '请输入 API Key';
+        errorEl.textContent = '请输入用户名和密码';
         errorEl.hidden = false;
       }
       return;
     }
     const button = form.querySelector('button[type="submit"]');
-    setButtonLoading(button, true, '验证中…');
+    setButtonLoading(button, true, '登录中…');
     try {
-      const result = await authenticate(key);
-      state.apiKey = key;
-      state.role = result.role;
-      state.channels = result.channels || [];
-      state.channelsError = '';
-      state.loginError = '';
-      state.booting = false;
-      storageSet(key);
-      const route = parseRoute();
-      state.route = (result.role === 'send' && route !== 'send') ? 'send' : route;
-      if (window.location.hash !== '#/' + state.route) {
-        window.location.hash = '#/' + state.route;
+      const data = await apiRequest('/session', {
+        method: 'POST',
+        body: { username, password },
+      });
+      applySession(data);
+      if (state.mustChangePassword) {
+        state.booting = false;
+        render();
+        return;
       }
-      render();
-      ensureRouteData();
+      state.channels = [];
+      state.channelsLoaded = false;
+      enterApp();
     } catch (err) {
       setButtonLoading(button, false);
       state.loginError = err.message;
@@ -1262,6 +1302,68 @@
         errorEl.hidden = false;
       }
     }
+  }
+
+  async function handleChangePasswordSubmit(form) {
+    const currentPassword = valueOf('change-current-password');
+    const newPassword = valueOf('change-new-password');
+    const confirmPassword = valueOf('change-confirm-password');
+    if (!currentPassword || !newPassword || !confirmPassword) {
+      const errorEl = byId('change-password-error');
+      if (errorEl) {
+        errorEl.textContent = '请填写当前密码、新密码和确认密码';
+        errorEl.hidden = false;
+      }
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      const errorEl = byId('change-password-error');
+      if (errorEl) {
+        errorEl.textContent = '两次输入的新密码不一致';
+        errorEl.hidden = false;
+      }
+      return;
+    }
+    if (newPassword.length < 12) {
+      const errorEl = byId('change-password-error');
+      if (errorEl) {
+        errorEl.textContent = '新密码至少需要 12 个字符';
+        errorEl.hidden = false;
+      }
+      return;
+    }
+    const button = form.querySelector('button[type="submit"]');
+    setButtonLoading(button, true, '提交中…');
+    try {
+      const data = await apiRequest('/session/password', {
+        method: 'POST',
+        body: { current_password: currentPassword, new_password: newPassword },
+      });
+      applySession(data);
+      state.channels = [];
+      state.channelsLoaded = false;
+      enterApp();
+      showToast('密码已修改', 'success');
+    } catch (err) {
+      setButtonLoading(button, false);
+      if (handleUnauthorized(err)) return;
+      state.changePasswordError = err.message;
+      const errorEl = byId('change-password-error');
+      if (errorEl) {
+        errorEl.textContent = err.message;
+        errorEl.hidden = false;
+      }
+    }
+  }
+
+  async function performLogout() {
+    try {
+      await apiRequest('/session', { method: 'DELETE' });
+    } catch (err) {
+      // Clear the local view even if the session is already gone.
+    }
+    clearSession('');
+    showToast('已退出登录', 'info');
   }
 
   async function handleSendSubmit(form) {
@@ -1388,8 +1490,7 @@
   async function handleAction(action, element, event) {
     switch (action) {
       case 'logout':
-        clearSession('');
-        showToast('已退出登录', 'info');
+        performLogout();
         break;
       case 'refresh-notifications':
         loadNotifications();
@@ -1464,6 +1565,7 @@
     event.preventDefault();
     const formType = form.dataset.form;
     if (formType === 'login') handleLoginSubmit(form);
+    else if (formType === 'change-password') handleChangePasswordSubmit(form);
     else if (formType === 'send') handleSendSubmit(form);
     else if (formType === 'notifications-filter') handleFilterSubmit(form);
     else if (formType === 'channel') handleChannelSubmit(form);
@@ -1484,12 +1586,8 @@
   });
 
   window.addEventListener('hashchange', () => {
-    if (!state.role) return;
+    if (!state.authenticated || state.mustChangePassword) return;
     const route = parseRoute();
-    if (state.role === 'send' && route !== 'send') {
-      window.location.hash = '#/send';
-      return;
-    }
     if (route === state.route) return;
     state.route = route;
     render();
@@ -1499,31 +1597,18 @@
   async function boot() {
     state.booting = true;
     render();
-    const saved = storageGet();
-    if (!saved) {
-      state.booting = false;
-      render();
-      return;
-    }
     try {
-      const result = await authenticate(saved);
-      state.apiKey = saved;
-      state.role = result.role;
-      state.channels = result.channels || [];
-      state.channelsError = '';
-      state.loginError = '';
-      state.booting = false;
-      const route = parseRoute();
-      state.route = (result.role === 'send' && route !== 'send') ? 'send' : route;
-      if (window.location.hash !== '#/' + state.route) {
-        window.location.hash = '#/' + state.route;
+      const data = await apiRequest('/session');
+      applySession(data);
+      if (state.mustChangePassword) {
+        state.booting = false;
+        render();
+        return;
       }
-      render();
-      ensureRouteData();
+      enterApp();
     } catch (err) {
-      storageRemove();
       state.booting = false;
-      state.loginError = err.status === 401 ? '会话已失效，请重新输入 API 密钥' : err.message;
+      state.loginError = err.status === 401 ? '' : err.message;
       render();
     }
   }

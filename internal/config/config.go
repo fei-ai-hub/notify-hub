@@ -11,7 +11,19 @@ import (
 	"time"
 )
 
-const minAPIKeyLength = 32
+const (
+	minAPIKeyLength = 32
+
+	// DefaultAdminUsername is the initial Web UI username.
+	DefaultAdminUsername = "admin"
+	// DefaultAdminPassword is the initial Web UI password. It is only a
+	// bootstrap credential: the first login forces the user to change it.
+	DefaultAdminPassword = "notify-hub"
+	// MinPasswordLength is the minimum accepted Web UI password length.
+	MinPasswordLength = 12
+	// MaxPasswordLength is the bcrypt input limit in bytes.
+	MaxPasswordLength = 72
+)
 
 // Config holds runtime configuration loaded from environment variables.
 type Config struct {
@@ -32,6 +44,13 @@ type Config struct {
 	AuthFailureLimit        int
 	SendAllowedChannels     []string
 	WebhookAllowedHosts     []string
+
+	// Web UI login credentials. AdminBootstrapPassword is used only to seed
+	// or reset the stored bcrypt hash; the user-chosen password lives in
+	// SQLite after the first forced change.
+	AdminUsername             string
+	AdminBootstrapPassword    string
+	AdminUsingDefaultPassword bool
 }
 
 // Load reads configuration from environment variables and applies defaults.
@@ -62,12 +81,38 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("NOTIFY_SEND_ALLOWED_CHANNELS requires NOTIFY_SEND_API_KEY")
 	}
 
+	adminUsername := strings.TrimSpace(getenv("NOTIFY_ADMIN_USERNAME", DefaultAdminUsername))
+	if adminUsername == "" {
+		return Config{}, fmt.Errorf("NOTIFY_ADMIN_USERNAME must not be empty")
+	}
+	if len(adminUsername) > 64 {
+		return Config{}, fmt.Errorf("NOTIFY_ADMIN_USERNAME must be at most 64 bytes")
+	}
+	adminPassword, err := loadSecret("NOTIFY_ADMIN_PASSWORD")
+	if err != nil {
+		return Config{}, err
+	}
+	usingDefaultAdminPassword := false
+	if adminPassword == "" {
+		adminPassword = DefaultAdminPassword
+		usingDefaultAdminPassword = true
+	}
+	if len(adminPassword) > MaxPasswordLength {
+		return Config{}, fmt.Errorf("NOTIFY_ADMIN_PASSWORD must not exceed %d bytes", MaxPasswordLength)
+	}
+	if !usingDefaultAdminPassword && len(adminPassword) < MinPasswordLength {
+		return Config{}, fmt.Errorf("NOTIFY_ADMIN_PASSWORD must be at least %d characters", MinPasswordLength)
+	}
+
 	cfg := Config{
-		HTTPAddr:    strings.TrimSpace(getenv("NOTIFY_HTTP_ADDR", ":8080")),
-		DBPath:      strings.TrimSpace(getenv("NOTIFY_DB_PATH", "./data/notify-hub.db")),
-		AdminAPIKey: adminKey,
-		SendAPIKey:  sendKey,
-		LogFormat:   strings.ToLower(strings.TrimSpace(getenv("NOTIFY_LOG_FORMAT", "text"))),
+		HTTPAddr:                  strings.TrimSpace(getenv("NOTIFY_HTTP_ADDR", ":8080")),
+		DBPath:                    strings.TrimSpace(getenv("NOTIFY_DB_PATH", "./data/notify-hub.db")),
+		AdminAPIKey:               adminKey,
+		SendAPIKey:                sendKey,
+		LogFormat:                 strings.ToLower(strings.TrimSpace(getenv("NOTIFY_LOG_FORMAT", "text"))),
+		AdminUsername:             adminUsername,
+		AdminBootstrapPassword:    adminPassword,
+		AdminUsingDefaultPassword: usingDefaultAdminPassword,
 	}
 
 	if cfg.HTTPAddr == "" {

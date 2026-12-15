@@ -7,7 +7,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"notify-hub/internal/auth"
 	"notify-hub/internal/service"
+	"notify-hub/internal/session"
 	"notify-hub/internal/store"
 )
 
@@ -16,6 +18,12 @@ type Handlers struct {
 	service             *service.Service
 	logger              *slog.Logger
 	sendAllowedChannels []string
+
+	credentials    *auth.Manager
+	sessions       *session.Manager
+	authFailures   *authFailureLimiter
+	trustProxy     bool
+	trustedProxies []string
 }
 
 func (h *Handlers) serviceError(c *gin.Context, err error) {

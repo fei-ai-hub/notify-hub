@@ -51,6 +51,28 @@ NOTIFY_API_KEY_FILE=/run/secrets/notify_api_key
 
 应用会读取文件内容并去掉首尾空白。`NOTIFY_API_KEY` 与 `NOTIFY_API_KEY_FILE` 不能同时设置；管理员密钥和发送密钥必须不同且至少 32 字符。
 
+### Web 管理台登录
+
+Web 管理台使用用户名密码登录，不再使用 API Key 登录。默认账号和初始密码：
+
+```text
+用户名：admin
+初始密码：notify-hub
+```
+
+首次登录后必须修改密码，新密码至少 12 个字符。修改后的密码以 bcrypt 哈希保存在 SQLite 的 `users` 表中；普通重启不会覆盖用户修改后的密码。
+
+可通过以下环境变量自定义用户名或重置密码：
+
+```dotenv
+NOTIFY_ADMIN_USERNAME=admin
+# 设置后作为初始密码或重置密码，至少 12 字符；重置后首次登录仍需修改
+# NOTIFY_ADMIN_PASSWORD=another-strong-password
+# NOTIFY_ADMIN_PASSWORD_FILE=/run/secrets/notify_admin_password
+```
+
+修改环境变量中的 `NOTIFY_ADMIN_PASSWORD` 后重启容器会重置已保存的登录密码并强制下一次登录修改；修改用户名也会同步更新。修改密码后其他已登录会话会全部失效。
+
 ## 4. 升级
 
 ```bash
@@ -107,10 +129,10 @@ curl http://127.0.0.1:8080/readyz
 curl -H "X-API-Key: $NOTIFY_API_KEY" http://127.0.0.1:8080/metrics
 ```
 
-浏览器访问 `http://127.0.0.1:8080/` 可使用内置 Web 管理台，使用管理员或发送密钥登录。
+浏览器访问 `http://127.0.0.1:8080/` 可使用内置 Web 管理台，使用用户名密码登录（默认 `admin` / `notify-hub`，首次登录强制改密）。
 
 - `/healthz`、`/readyz` 不需要鉴权。
-- `/metrics` 需要管理员密钥，Prometheus 指标前缀为 `notify_hub_`。
+- `/metrics` 需要管理员密钥或管理员会话，Prometheus 指标前缀为 `notify_hub_`。
 - 日志驱动已配置轮转（`10m` x `3`），长期审计请另接日志系统。
 
 ## 8. 发布流程
@@ -142,4 +164,7 @@ curl -H "X-API-Key: $NOTIFY_API_KEY" http://127.0.0.1:8080/metrics
 | `/readyz` 返回 503 | 检查数据目录权限是否为 `10001:10001` 且可写 |
 | 容器无法写数据库 | bind mount 目录属主/权限错误；不要改成命名卷绕过 |
 | Webhook 返回私网地址被拒绝 | 如确需访问内网，把目标主机/IP/CIDR 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` |
-| 指标 401 | `/metrics` 只接受管理员密钥，发送密钥无效 |
+| 指标 401 | `/metrics` 只接受管理员密钥或管理员会话，发送密钥无效 |
+| Web 登录提示需要修改密码 | 首次登录或通过环境变量重置了密码，先修改密码再进入管理台 |
+| 忘记 Web 登录密码 | 在 `.env` 设置新的 `NOTIFY_ADMIN_PASSWORD`（至少 12 字符）并重启容器，登录后按提示修改 |
+| 登录后 CSRF 校验失败 | 重新登录获取新会话；确认请求使用同源 Cookie 并携带 `X-CSRF-Token` |

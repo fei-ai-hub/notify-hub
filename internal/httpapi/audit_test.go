@@ -32,7 +32,9 @@ func TestChannelAuditLogOmitsSecrets(t *testing.T) {
 	})
 
 	svc := service.New(st, channel.NewRegistry(logger), logger, 5*time.Second, 0)
-	server := httptest.NewServer(httpapi.NewRouter(config.Config{AdminAPIKey: testAPIKey}, svc, logger))
+	cfg := config.Config{AdminAPIKey: testAPIKey}
+	creds := newTestCredentials(t, st, cfg)
+	server := httptest.NewServer(httpapi.NewRouter(cfg, svc, creds, logger))
 	t.Cleanup(server.Close)
 
 	body := `{"name":"mail","type":"email","config":{

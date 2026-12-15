@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
+
+	"notify-hub/internal/auth"
 	"notify-hub/internal/channel"
 	"notify-hub/internal/config"
 	"notify-hub/internal/httpapi"
@@ -33,6 +36,23 @@ func newTestAPI(t *testing.T) *testAPI {
 	return newTestAPIWithConfig(t, config.Config{AdminAPIKey: testAPIKey})
 }
 
+func newTestCredentials(t *testing.T, st *store.SQLiteStore, cfg config.Config) *auth.Manager {
+	t.Helper()
+	creds := auth.NewManagerWithCost(st, bcrypt.MinCost)
+	username := cfg.AdminUsername
+	if username == "" {
+		username = config.DefaultAdminUsername
+	}
+	password := cfg.AdminBootstrapPassword
+	if password == "" {
+		password = config.DefaultAdminPassword
+	}
+	if _, err := creds.Sync(t.Context(), username, password); err != nil {
+		t.Fatalf("sync test credentials: %v", err)
+	}
+	return creds
+}
+
 func newTestAPIWithConfig(t *testing.T, cfg config.Config) *testAPI {
 	t.Helper()
 
@@ -48,7 +68,8 @@ func newTestAPIWithConfig(t *testing.T, cfg config.Config) *testAPI {
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	svc := service.New(st, channel.NewRegistry(logger), logger, 5*time.Second, 0)
-	router := httpapi.NewRouter(cfg, svc, logger)
+	creds := newTestCredentials(t, st, cfg)
+	router := httpapi.NewRouter(cfg, svc, creds, logger)
 
 	server := httptest.NewServer(router)
 	t.Cleanup(server.Close)

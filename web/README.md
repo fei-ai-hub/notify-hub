@@ -10,12 +10,14 @@ notify-hub 内置的零依赖单页管理台，由 Go 通过 `embed` 打包进�
 http://127.0.0.1:8080/
 ```
 
-使用 API Key 登录：
+使用用户名和密码登录：
 
-- 管理员密钥：可发送通知、查看通知记录和详情、管理渠道。
-- 发送密钥：仅可发送通知；可用渠道由服务端配置决定。
+- 默认账号：`admin`
+- 默认密码：`notify-hub`
+- 首次登录后强制修改密码，新密码至少 12 个字符
+- 可通过 `NOTIFY_ADMIN_USERNAME`、`NOTIFY_ADMIN_PASSWORD` / `NOTIFY_ADMIN_PASSWORD_FILE` 配置用户名、初始密码或重置密码
 
-API Key 只保存在浏览器 `sessionStorage` 中，关闭标签页即清除；请求通过 `X-API-Key` 头发送，不写入 URL 或 Cookie。
+登录使用服务端会话 Cookie（`notify_hub_session`，`HttpOnly`、`SameSite=Strict`，HTTPS 下带 `Secure`）；非 GET/HEAD/OPTIONS 请求自动携带 `X-CSRF-Token`。API Key 仍可用于程序化 API 客户端，但 Web 管理台不再保存或发送 API Key。
 
 ## 页面
 
@@ -23,7 +25,7 @@ API Key 只保存在浏览器 `sessionStorage` 中，关闭标签页即清除；
 - **通知记录**：按状态、严重级别筛选和分页；查看通知内容、metadata 与每个渠道的投递结果/错误/配置快照。
 - **渠道管理**：创建、编辑、启用/禁用、删除 Webhook / SMTP 邮件 / 本地日志渠道；敏感字段回显为 `***`，保存时保留原值。
 
-管理台使用 hash 路由（`#/send`、`#/notifications`、`#/channels`），因此不需要额外的 SPA fallback 路由。
+管理台使用 hash 路由（`#/send`、`#/notifications`、`#/channels`），因此不需要额外的 SPA fallback 路由。登录后会展示强制修改密码页面，修改成功才进入管理台。
 
 ## 文件
 
@@ -38,7 +40,8 @@ web/
 
 ## 安全与约束
 
-- 静态资源无需 API Key 即可加载，数据接口仍由 `/api/v1` 鉴权保护。
+- 静态资源无需登录即可加载，数据接口由服务端会话 Cookie（含 CSRF 校验）或 API Key 鉴权保护。
+- 首次登录使用默认密码时必须先完成改密，改密前业务接口返回 `403 password_change_required`。
 - 响应设置 `Content-Security-Policy: default-src 'self'`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。
 - 不使用内联脚本、内联事件处理器或外部 CDN；动态内容统一转义后渲染。
 - 修改 API 字段或错误格式时同步更新 `web/app.js` 和 `docs/api.md`。

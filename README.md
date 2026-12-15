@@ -10,14 +10,15 @@
 - 渠道管理：Webhook、SMTP 邮件、本地日志三种内置渠道
 - 发送审计：通知与每个渠道的投递结果落库，可查询、筛选、分页
 - SQLite 持久化：纯 Go 驱动，无需额外数据库；WAL 模式
-- API Key 鉴权：支持 `X-API-Key` 或 `Authorization: Bearer`
-- 内置限流：管理员密钥和发送密钥分别限流，失败鉴权按客户端 IP 限流并记录审计日志
+- API Key 鉴权：支持 `X-API-Key` 或 `Authorization: Bearer`，用于程序化 API 客户端
+- Web 管理台用户名密码登录：首次登录使用默认账号 `admin` / 默认密码 `notify-hub`，强制修改密码；bcrypt 哈希存储在 SQLite
+- 内置限流：管理员密钥和发送密钥分别限流，登录与鉴权失败按客户端 IP 限流并记录审计日志
 - 崩溃恢复：启动时自动收尾上次进程遗留的 `processing` / `pending` 记录
 - 数据保留：按 `NOTIFY_RETENTION_DAYS` 每天清理过期通知
 - Webhook SSRF 防护：默认拒绝私网、回环和链路本地目标，可按主机白名单放行
 - Prometheus 指标：`/metrics` 需要管理员密钥
 - 结构化日志、请求 ID、优雅停机
-- 内置零依赖 Web 管理台：API Key 登录、发送通知、查看投递详情、管理渠道，静态资源内嵌进二进制
+- 内置零依赖 Web 管理台：用户名密码登录、首次登录强制改密、发送通知、查看投递详情、管理渠道，静态资源内嵌进二进制
 - GHCR 固定版本镜像，Docker Compose 部署；数据 bind mount 到宿主机目录
 
 ## 架构
@@ -80,7 +81,8 @@ docker compose up -d
 docker compose ps
 curl http://127.0.0.1:8080/healthz
 curl http://127.0.0.1:8080/readyz
-# 浏览器打开 http://127.0.0.1:8080/ ，使用 API Key 登录管理台
+# 浏览器打开 http://127.0.0.1:8080/
+# 首次登录默认账号 admin / 默认密码 notify-hub，登录后强制修改密码
 ```
 
 镜像在 `compose.yaml` 中固定为 `ghcr.io/fei-ai-hub/notify-hub:v0.2.0`。不要使用 `latest`，也不要省略 tag。升级只修改 tag，然后重新执行 `docker compose pull && docker compose up -d`。
@@ -191,6 +193,9 @@ curl -s "http://127.0.0.1:8080/api/v1/notifications?limit=10" \
 | `NOTIFY_ADMIN_API_KEY_FILE` | 无 | 从文件读取管理员密钥别名 |
 | `NOTIFY_SEND_API_KEY` | 空 | 可选发送密钥，至少 32 字符；仅允许 `POST /notifications`，必须与管理员密钥不同 |
 | `NOTIFY_SEND_API_KEY_FILE` | 空 | 从文件读取发送密钥 |
+| `NOTIFY_ADMIN_USERNAME` | `admin` | Web 管理台登录用户名 |
+| `NOTIFY_ADMIN_PASSWORD` | 内置默认 `notify-hub` | 首次密码或重置密码，至少 12 字符；未设置时使用内置默认密码，首次登录强制修改；设置后同样强制首次修改 |
+| `NOTIFY_ADMIN_PASSWORD_FILE` | 空 | 从文件读取初始/重置密码；与 `NOTIFY_ADMIN_PASSWORD` 不能同时设置 |
 | `NOTIFY_BIND_ADDR` | `127.0.0.1` | Compose 宿主机监听地址 |
 | `NOTIFY_PORT` | `8080` | Compose 宿主机端口 |
 | `NOTIFY_DATA_DIR` | `./data` | Compose 宿主机数据目录；生产建议 `/srv/notify-hub/data` |
@@ -211,6 +216,8 @@ Compose 会读取 `.env`。容器内数据库固定为 `/data/notify-hub.db`，�
 
 > 升级提示：历史版本没有保留策略。本版本默认保留 30 天，首次启动会删除 30 天前的通知和投递记录。如需保留全部历史数据，请在升级前设置 `NOTIFY_RETENTION_DAYS=0`。
 
+> 安全提示：Web 管理台首次登录使用默认账号 `admin` / 默认密码 `notify-hub`，登录后必须立即修改密码（新密码至少 12 个字符）；修改后的 bcrypt 哈希保存在 SQLite。可通过 `NOTIFY_ADMIN_PASSWORD` / `NOTIFY_ADMIN_PASSWORD_FILE` 设置初始密码或重置已忘记的密码，重置后首次登录仍需修改。未修改默认密码前，Web 会话只能访问修改密码接口，不能操作业务接口。
+
 > 安全提示：只设置 `NOTIFY_API_KEY` 时，该密钥同时拥有渠道管理权限，可以创建任意 Webhook/Email 目标。若要把密钥分发给多个业务系统，请同时设置 `NOTIFY_SEND_API_KEY`，业务系统只使用发送密钥；发送密钥必须与管理员密钥不同。发送密钥只能发送通知，不能查询通知列表、通知详情或管理渠道；发送接口会直接返回最终投递结果，重试时配合 `Idempotency-Key` 获取首次结果。需要查询历史记录时请使用管理员密钥。可以用 `NOTIFY_SEND_ALLOWED_CHANNELS` 把发送密钥限制在指定渠道，未列出的渠道会返回 `403`。
 
 限流按管理员密钥和发送密钥分别计数；未通过鉴权的请求直接返回 `401`，不进入限流桶，因此无法通过伪造 API Key 消耗或撑大限流状态。同一 IP 持续失败会触发独立的鉴权失败限流（`NOTIFY_AUTH_FAILURE_LIMIT`），返回 `429`；有效密钥不会被该限制误伤。鉴权失败和渠道变更会写入审计日志（不含密钥和渠道配置）。只有配置了 `NOTIFY_TRUSTED_PROXIES`，服务才会采信反向代理传入的 `X-Forwarded-For`，否则访问日志使用直连地址。
@@ -224,6 +231,8 @@ export NOTIFY_API_KEY=dev-key-at-least-32-characters-long
 export NOTIFY_DB_PATH=./data/notify-hub.db
 make run
 ```
+
+本地启动后打开 `http://127.0.0.1:8080/`，使用默认账号 `admin` / 默认密码 `notify-hub` 登录，首次登录强制修改密码。
 
 本地 Docker 开发使用开发覆盖文件，允许从源码构建；生产 `compose.yaml` 不包含 `build:`：
 

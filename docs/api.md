@@ -4,7 +4,11 @@
 
 ## 鉴权
 
-`GET /healthz` 和 `GET /readyz` 不需要鉴权，其余接口（包括 `GET /metrics`）都需要 API Key。管理员密钥至少 32 字符，可在启动时通过 `NOTIFY_API_KEY` / `NOTIFY_API_KEY_FILE` 或 `NOTIFY_ADMIN_API_KEY` / `NOTIFY_ADMIN_API_KEY_FILE` 提供。支持两种请求头：
+`GET /healthz` 和 `GET /readyz` 不需要鉴权。其余接口（包括 `GET /metrics`）支持两种鉴权方式：
+
+### 1. API Key（程序化客户端）
+
+管理员密钥至少 32 字符，可在启动时通过 `NOTIFY_API_KEY` / `NOTIFY_API_KEY_FILE` 或 `NOTIFY_ADMIN_API_KEY` / `NOTIFY_ADMIN_API_KEY_FILE` 提供。支持两种请求头：
 
 ```http
 X-API-Key: <NOTIFY_API_KEY>
@@ -14,9 +18,37 @@ X-API-Key: <NOTIFY_API_KEY>
 Authorization: Bearer <NOTIFY_API_KEY>
 ```
 
-`NOTIFY_API_KEY` / `NOTIFY_ADMIN_API_KEY` 是管理员密钥，可访问全部接口。可选的 `NOTIFY_SEND_API_KEY` 只能调用 `POST /notifications`；访问渠道管理、通知列表或通知详情返回 `403`。如果配置了 `NOTIFY_SEND_ALLOWED_CHANNELS`，发送密钥只能使用列表中的渠道（ID 或名称），指定其他渠道或广播到未授权渠道返回 `403`。
+`NOTIFY_API_KEY` / `NOTIFY_ADMIN_API_KEY` 是管理员密钥，可访问全部接口。可选的 `NOTIFY_SEND_API_KEY` 只能调用 `POST /notifications`；访问渠道管理、通知列表或通知详情返回 `403`。如果配置了 `NOTIFY_SEND_ALLOWED_CHANNELS`，发送密钥只能使用允许的渠道（ID 或名称），指定其他渠道或广播到未授权渠道返回 `403`。
 
-未提供或密钥错误返回 `401`。
+### 2. Web 管理台会话（用户名密码）
+
+Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie 维持会话：
+
+- 默认账号：`admin`
+- 默认密码：`notify-hub`
+- 首次登录后必须修改密码，新密码长度 12-72 字节且不能与当前密码相同
+- 可通过 `NOTIFY_ADMIN_USERNAME`、`NOTIFY_ADMIN_PASSWORD` / `NOTIFY_ADMIN_PASSWORD_FILE` 配置用户名、首次密码或重置密码；重置后首次登录仍需修改密码
+
+会话 Cookie 名为 `notify_hub_session`，设置 `HttpOnly`、`SameSite=Strict`，在 HTTPS 或可信代理转发 `X-Forwarded-Proto: https` 时设置 `Secure`。使用会话 Cookie 的 `POST` / `PATCH` / `PUT` / `DELETE` 请求必须在 `X-CSRF-Token` 头携带登录响应返回的 CSRF token。
+
+会话端点（不需要 API Key）：
+
+- `GET /session`：返回当前会话；无有效会话返回 `401`
+- `POST /session`：登录，请求体 `{"username":"...","password":"..."}`，`Content-Type: application/json`；返回：
+  ```json
+  {
+    "username": "admin",
+    "csrf_token": "...",
+    "expires_at": "2026-12-16T00:00:00Z",
+    "must_change_password": true
+  }
+  ```
+- `POST /session/password`：修改密码，需会话 Cookie、`X-CSRF-Token` 和 JSON 请求体 `{"current_password":"...","new_password":"..."}`；成功后旧会话全部失效并返回新的会话响应
+- `DELETE /session`：退出登录，需会话 Cookie 和 `X-CSRF-Token`；成功返回 `204`
+
+`must_change_password=true` 的会话只能访问 `GET /session`、`POST /session/password` 和 `DELETE /session`，访问其他接口返回 `403 password_change_required`。如果同时提供 `X-API-Key` / `Authorization` 和会话 Cookie，API Key 必须有效，不会回退到 Cookie 会话。
+
+未提供有效凭据或密钥错误返回 `401`；会话校验失败、CSRF 校验失败返回 `403`。
 
 ## 通用约定
 
@@ -43,8 +75,8 @@ Authorization: Bearer <NOTIFY_API_KEY>
 | 状态码 | 场景 |
 | --- | --- |
 | `400` | 参数或渠道配置校验失败 |
-| `401` | API Key 缺失或错误 |
-| `403` | 发送密钥访问了仅管理员可用的接口，或使用了未授权的渠道 |
+| `401` | API Key/登录凭据缺失或错误、会话无效 |
+| `403` | 发送密钥访问了仅管理员可用的接口、使用了未授权渠道、会话需要先改密或 CSRF token 无效 |
 | `404` | 资源不存在 |
 | `409` | 渠道名称冲突，或 `Idempotency-Key` 被用于不同的请求内容 |
 | `413` | 请求体过大 |
@@ -73,7 +105,7 @@ Authorization: Bearer <NOTIFY_API_KEY>
 
 ### `GET /metrics`
 
-需要管理员密钥，输出 Prometheus 文本格式。该接口不经过业务限流，发送密钥访问返回 `403`。
+需要管理员 API 密钥或管理员会话，输出 Prometheus 文本格式。该接口不经过业务限流，发送密钥访问返回 `403`。
 
 主要指标：
 

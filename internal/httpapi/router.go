@@ -11,15 +11,17 @@ import (
 	"github.com/gin-gonic/gin/binding"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"notify-hub/internal/auth"
 	"notify-hub/internal/config"
 	"notify-hub/internal/service"
+	"notify-hub/internal/session"
 	"notify-hub/web"
 )
 
 const maxBodyBytes = 1 << 20 // 1 MiB
 
 // NewRouter builds the HTTP API.
-func NewRouter(cfg config.Config, svc *service.Service, logger *slog.Logger) *gin.Engine {
+func NewRouter(cfg config.Config, svc *service.Service, creds *auth.Manager, logger *slog.Logger) *gin.Engine {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -27,10 +29,15 @@ func NewRouter(cfg config.Config, svc *service.Service, logger *slog.Logger) *gi
 	// "channels" field from silently becoming a broadcast to every channel.
 	binding.EnableDecoderDisallowUnknownFields = true
 
+	authFailures := newAuthFailureLimiter(cfg.AuthFailureLimit)
+	sessions := session.NewManager()
 	handlers := &Handlers{
 		service:             svc,
 		logger:              logger,
 		sendAllowedChannels: cfg.SendAllowedChannels,
+		credentials:         creds,
+		sessions:            sessions,
+		authFailures:        authFailures,
 	}
 
 	router := gin.New()
@@ -40,6 +47,9 @@ func NewRouter(cfg config.Config, svc *service.Service, logger *slog.Logger) *gi
 	if err := router.SetTrustedProxies(cfg.TrustedProxies); err != nil {
 		logger.Warn("invalid trusted proxy configuration; proxy headers are ignored", "error", err)
 		_ = router.SetTrustedProxies(nil)
+	} else if len(cfg.TrustedProxies) > 0 {
+		handlers.trustProxy = true
+		handlers.trustedProxies = append([]string(nil), cfg.TrustedProxies...)
 	}
 	router.Use(
 		securityHeadersMiddleware(),
@@ -78,10 +88,17 @@ func NewRouter(cfg config.Config, svc *service.Service, logger *slog.Logger) *gi
 	api := router.Group("/api/v1")
 	api.Use(bodyLimitMiddleware(maxBodyBytes))
 
-	authFailures := newAuthFailureLimiter(cfg.AuthFailureLimit)
-	adminOnly := authMiddleware(cfg.AdminAPIKey, cfg.SendAPIKey, false, authFailures, logger)
-	adminOrSend := authMiddleware(cfg.AdminAPIKey, cfg.SendAPIKey, true, authFailures, logger)
+	adminOnly := authMiddleware(cfg.AdminAPIKey, cfg.SendAPIKey, false, sessions, authFailures, logger)
+	adminOrSend := authMiddleware(cfg.AdminAPIKey, cfg.SendAPIKey, true, sessions, authFailures, logger)
 	rateLimit := rateLimitMiddleware(cfg.RateLimitRPS, cfg.RateLimitBurst)
+
+	// Session endpoints manage their own cookie/CSRF checks. They are outside
+	// the API-key/session middleware so a stale session cookie does not count
+	// as a failed credential and lock the client IP out of the login form.
+	api.GET("/session", handlers.sessionInfo)
+	api.POST("/session", handlers.login)
+	api.POST("/session/password", handlers.changePassword)
+	api.DELETE("/session", handlers.logout)
 
 	// Prometheus metrics are admin-only and deliberately not rate limited.
 	router.GET("/metrics", adminOnly, gin.WrapH(promhttp.Handler()))

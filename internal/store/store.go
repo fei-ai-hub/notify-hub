@@ -35,4 +35,7 @@ type Store interface {
 	UpdateNotificationResult(ctx context.Context, id string, status model.NotificationStatus, finishedAt time.Time) error
 	RecoverInterrupted(ctx context.Context, finishedAt time.Time) (int, error)
 	PurgeNotificationsBefore(ctx context.Context, cutoff time.Time) (int64, error)
+
+	GetUser(ctx context.Context) (*model.User, error)
+	SaveUser(ctx context.Context, user *model.User) error
 }

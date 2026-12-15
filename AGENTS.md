@@ -41,6 +41,7 @@ make test-e2e-build # 从当前源码构建后运行 E2E
 ## 安全约定
 
 - API Key 至少 32 字符；管理员密钥和发送密钥必须不同。支持 `NOTIFY_API_KEY_FILE` / `NOTIFY_SEND_API_KEY_FILE`。
+- Web 管理台使用用户名密码登录（默认 `admin` / `notify-hub`，首次登录强制改密，新密码至少 12 字符），会话 Cookie 使用 HttpOnly + SameSite=Strict，非安全方法校验 `X-CSRF-Token`；API Key 继续用于 API 客户端。
 - 不在日志、错误响应、测试输出中打印密钥、邮件密码或 Webhook 鉴权头。
 - Webhook 默认拒绝私网、回环和链路本地目标；确需访问内网时显式配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`。
 - 修改鉴权、限流、请求体限制、SSRF 策略时必须同步更新测试和文档。

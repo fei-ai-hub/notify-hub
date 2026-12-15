@@ -23,6 +23,9 @@ var configEnvKeys = []string{
 	"NOTIFY_ADMIN_API_KEY_FILE",
 	"NOTIFY_SEND_API_KEY",
 	"NOTIFY_SEND_API_KEY_FILE",
+	"NOTIFY_ADMIN_USERNAME",
+	"NOTIFY_ADMIN_PASSWORD",
+	"NOTIFY_ADMIN_PASSWORD_FILE",
 	"NOTIFY_LOG_LEVEL",
 	"NOTIFY_LOG_FORMAT",
 	"NOTIFY_SHUTDOWN_TIMEOUT",
@@ -63,6 +66,12 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.AdminAPIKey != testAdminKey || cfg.SendAPIKey != "" {
 		t.Fatalf("unexpected keys: admin=%q send=%q", cfg.AdminAPIKey, cfg.SendAPIKey)
+	}
+	if cfg.AdminUsername != DefaultAdminUsername {
+		t.Fatalf("AdminUsername = %q, want %q", cfg.AdminUsername, DefaultAdminUsername)
+	}
+	if cfg.AdminBootstrapPassword != DefaultAdminPassword || !cfg.AdminUsingDefaultPassword {
+		t.Fatalf("admin bootstrap = %q default=%v, want built-in default", cfg.AdminBootstrapPassword, cfg.AdminUsingDefaultPassword)
 	}
 	if cfg.LogLevel != slog.LevelInfo || cfg.LogFormat != "text" {
 		t.Fatalf("log config = %v/%q", cfg.LogLevel, cfg.LogFormat)
@@ -320,6 +329,80 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("error = %q, want contains %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestLoadAdminLoginCredentials(t *testing.T) {
+	clearConfigEnv(t)
+	t.Setenv("NOTIFY_API_KEY", testAdminKey)
+	t.Setenv("NOTIFY_ADMIN_USERNAME", "root")
+	password := "reset-password-at-least-12-chars"
+	t.Setenv("NOTIFY_ADMIN_PASSWORD", password)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.AdminUsername != "root" || cfg.AdminBootstrapPassword != password || cfg.AdminUsingDefaultPassword {
+		t.Fatalf("admin login config = %q/%q default=%v", cfg.AdminUsername, cfg.AdminBootstrapPassword, cfg.AdminUsingDefaultPassword)
+	}
+
+	clearConfigEnv(t)
+	t.Setenv("NOTIFY_API_KEY", testAdminKey)
+	dir := t.TempDir()
+	passwordFile := filepath.Join(dir, "admin-password")
+	if err := os.WriteFile(passwordFile, []byte(password+"\n"), 0o600); err != nil {
+		t.Fatalf("write password file: %v", err)
+	}
+	t.Setenv("NOTIFY_ADMIN_PASSWORD_FILE", passwordFile)
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("load from file: %v", err)
+	}
+	if cfg.AdminBootstrapPassword != password {
+		t.Fatalf("AdminBootstrapPassword from file = %q", cfg.AdminBootstrapPassword)
+	}
+}
+
+func TestLoadRejectsInvalidAdminCredentials(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     map[string]string
+		wantErr string
+	}{
+		{
+			name:    "empty username",
+			env:     map[string]string{"NOTIFY_ADMIN_USERNAME": "   "},
+			wantErr: "NOTIFY_ADMIN_USERNAME must not be empty",
+		},
+		{
+			name:    "username too long",
+			env:     map[string]string{"NOTIFY_ADMIN_USERNAME": strings.Repeat("a", 65)},
+			wantErr: "at most 64 bytes",
+		},
+		{
+			name:    "short password",
+			env:     map[string]string{"NOTIFY_ADMIN_PASSWORD": "short"},
+			wantErr: "at least 12 characters",
+		},
+		{
+			name:    "password too long",
+			env:     map[string]string{"NOTIFY_ADMIN_PASSWORD": strings.Repeat("a", 73)},
+			wantErr: "must not exceed 72 bytes",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clearConfigEnv(t)
+			t.Setenv("NOTIFY_API_KEY", testAdminKey)
+			for key, value := range tc.env {
+				t.Setenv(key, value)
+			}
+			_, err := Load()
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %v, want contains %q", err, tc.wantErr)
 			}
 		})
 	}

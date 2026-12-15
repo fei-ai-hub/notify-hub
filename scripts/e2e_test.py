@@ -20,6 +20,7 @@ Examples:
 import argparse
 import email
 import email.header
+import http.cookiejar
 import json
 import os
 import secrets
@@ -234,6 +235,47 @@ class APIClient:
         return status, {name.lower(): value for name, value in response_headers.items()}, parsed
 
 
+class SessionClient:
+    """Cookie-aware client for the Web UI session endpoints."""
+
+    def __init__(self, base_url):
+        self.base_url = base_url.rstrip("/")
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.jar)
+        )
+        self.csrf = ""
+
+    def request(self, method, path, body=None, use_csrf=True, timeout=20):
+        headers = {"Accept": "application/json"}
+        data = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if use_csrf and self.csrf and method not in ("GET", "HEAD", "OPTIONS"):
+            headers["X-CSRF-Token"] = self.csrf
+        req = urllib.request.Request(
+            self.base_url + path, data=data, headers=headers, method=method
+        )
+        try:
+            with self.opener.open(req, timeout=timeout) as resp:
+                payload = resp.read()
+                status = resp.status
+                response_headers = dict(resp.headers.items())
+        except urllib.error.HTTPError as exc:
+            payload = exc.read()
+            status = exc.code
+            response_headers = dict(exc.headers.items())
+
+        parsed = None
+        if payload:
+            try:
+                parsed = json.loads(payload)
+            except json.JSONDecodeError:
+                parsed = payload.decode("utf-8", "replace")
+        return status, {k.lower(): v for k, v in response_headers.items()}, parsed
+
+
 def read_jsonl(path):
     path = Path(path)
     if not path.exists():
@@ -323,6 +365,67 @@ class Suite:
                 status == 200 and isinstance(body, str) and len(body) > 0,
                 f"{status} {len(body) if isinstance(body, str) else body}",
             )
+
+        # 1.1 Web username/password login, forced password change and CSRF.
+        session = SessionClient(self.client.base_url)
+        status, _, body = session.request("GET", "/api/v1/session")
+        self.check("未登录访问会话返回 401", status == 401, f"{status} {body}")
+        status, headers, body = session.request(
+            "POST",
+            "/api/v1/session",
+            {"username": "admin", "password": "notify-hub"},
+        )
+        self.check(
+            "默认账号密码登录成功并要求改密",
+            status == 200
+            and isinstance(body, dict)
+            and body.get("must_change_password") is True
+            and bool(body.get("csrf_token")),
+            f"{status} {body}",
+        )
+        cookie = headers.get("set-cookie", "")
+        self.check(
+            "会话 Cookie 为 HttpOnly 且 SameSite=Strict",
+            "httponly" in cookie.lower() and "samesite=strict" in cookie.lower(),
+            cookie,
+        )
+        session.csrf = (body or {}).get("csrf_token", "") if isinstance(body, dict) else ""
+        status, _, body = session.request("GET", "/api/v1/channels")
+        self.check(
+            "未改密前业务接口返回 password_change_required",
+            status == 403
+            and isinstance(body, dict)
+            and body.get("error", {}).get("code") == "password_change_required",
+            f"{status} {body}",
+        )
+        status, _, body = session.request(
+            "POST",
+            "/api/v1/session/password",
+            {"current_password": "notify-hub", "new_password": "e2e-admin-password-123"},
+            use_csrf=False,
+        )
+        self.check(
+            "改密缺少 CSRF 返回 403",
+            status == 403
+            and isinstance(body, dict)
+            and body.get("error", {}).get("code") == "csrf_invalid",
+            f"{status} {body}",
+        )
+        status, _, body = session.request(
+            "POST",
+            "/api/v1/session/password",
+            {"current_password": "notify-hub", "new_password": "e2e-admin-password-123"},
+        )
+        self.check(
+            "首次登录修改密码成功",
+            status == 200
+            and isinstance(body, dict)
+            and body.get("must_change_password") is False,
+            f"{status} {body}",
+        )
+        session.csrf = (body or {}).get("csrf_token", "") if isinstance(body, dict) else ""
+        status, _, body = session.request("GET", "/api/v1/channels")
+        self.check("改密后会话可访问渠道接口", status == 200, f"{status} {body}")
 
         status, _, _ = self.client.request("GET", "/api/v1/channels", key=None)
         self.check("无 API Key 返回 401", status == 401, str(status))
@@ -909,6 +1012,9 @@ def main():
         {
             "NOTIFY_API_KEY": api_key,
             "NOTIFY_SEND_API_KEY": send_key,
+            "NOTIFY_ADMIN_USERNAME": "admin",
+            "NOTIFY_ADMIN_PASSWORD": "",
+            "NOTIFY_ADMIN_PASSWORD_FILE": "",
             "NOTIFY_BIND_ADDR": "127.0.0.1",
             "NOTIFY_DATA_DIR": str(data_dir),
             "NOTIFY_PORT": str(api_port),

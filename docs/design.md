@@ -11,6 +11,8 @@ notify-hub 是一个单进程通知网关：业务系统调用一个 HTTP API，
 ```text
 cmd/notify-hub       启动、配置加载、信号处理、优雅停机
 internal/config      环境变量解析与启动校验
+internal/auth        Web 登录凭据（bcrypt）、首次改密与密码策略
+internal/session     浏览器会话与 CSRF token（内存）
 internal/httpapi     Gin 路由、鉴权、限流、请求体限制、指标中间件
 internal/service     通知编排、幂等、并发投递、保留清理
 internal/channel     Webhook / SMTP / 日志渠道与 SSRF 策略
@@ -64,7 +66,8 @@ pending -> success
 
 ## 6. 安全边界
 
-- 鉴权：管理员密钥和可选的发送密钥，使用 SHA-256 摘要和恒定时间比较；密钥至少 32 字符。
+- Web 登录：管理员用户名密码登录，首次访问使用默认密码（`admin` / `notify-hub`）并强制修改；新密码 12-72 字节，bcrypt 哈希保存在 SQLite，环境变量仅作为初始/重置密码，修改后不会被普通重启覆盖。会话使用 HttpOnly + SameSite=Strict Cookie（HTTPS 下 Secure），非安全方法要求 `X-CSRF-Token`；未改密前的会话只能访问会话端点。
+- API 鉴权：管理员 API 密钥和可选的发送密钥继续用于程序化客户端，使用 SHA-256 摘要和恒定时间比较；密钥至少 32 字符。
 - 限流：鉴权通过后按鉴权范围使用令牌桶；鉴权失败按客户端 IP 单独计数。
 - 请求体：`/api/v1` 限制 1 MiB，并拒绝未知 JSON 字段。
 - 代理：只有配置 `NOTIFY_TRUSTED_PROXIES` 时才信任 `X-Forwarded-For`。

@@ -112,6 +112,19 @@ type Delivery struct {
 	FinishedAt     *time.Time      `json:"finished_at,omitempty"`
 }
 
+// User is the persisted Web UI administrator credential. The password hash is
+// stored as bcrypt; the environment-provided password is only a bootstrap or
+// reset secret.
+type User struct {
+	Username           string
+	PasswordHash       []byte
+	MustChangePassword bool
+	BootstrapHash      string
+	PasswordUpdatedAt  time.Time
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+}
+
 // NotificationFilter narrows notification list queries.
 type NotificationFilter struct {
 	Status   NotificationStatus

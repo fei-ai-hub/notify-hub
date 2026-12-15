@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"notify-hub/internal/metrics"
+	"notify-hub/internal/session"
 )
 
 const (
@@ -77,7 +78,7 @@ func accessLogMiddleware(logger *slog.Logger) gin.HandlerFunc {
 	}
 }
 
-func authMiddleware(adminKey, sendKey string, allowSend bool, authFailures *authFailureLimiter, logger *slog.Logger) gin.HandlerFunc {
+func authMiddleware(adminKey, sendKey string, allowSend bool, sessions *session.Manager, authFailures *authFailureLimiter, logger *slog.Logger) gin.HandlerFunc {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -101,42 +102,78 @@ func authMiddleware(adminKey, sendKey string, allowSend bool, authFailures *auth
 		now := time.Now()
 
 		provided := apiKeyFromRequest(c)
-		providedHash := sha256.Sum256([]byte(provided))
+		if provided != "" {
+			providedHash := sha256.Sum256([]byte(provided))
+			adminMatch := adminKey != "" && subtle.ConstantTimeCompare(providedHash[:], adminHash[:]) == 1
+			sendMatch := sendKey != "" && subtle.ConstantTimeCompare(providedHash[:], sendHash[:]) == 1
 
-		adminMatch := adminKey != "" && subtle.ConstantTimeCompare(providedHash[:], adminHash[:]) == 1
-		sendMatch := sendKey != "" && subtle.ConstantTimeCompare(providedHash[:], sendHash[:]) == 1
-
-		switch {
-		case adminMatch:
-			authFailures.reset(clientIP)
-			c.Set(authScopeKey, authScopeAdmin)
-			c.Next()
-		case allowSend && sendMatch:
-			authFailures.reset(clientIP)
-			c.Set(authScopeKey, authScopeSend)
-			c.Next()
-		case sendMatch:
-			logger.Warn("authorization denied",
-				"client_ip", clientIP,
-				"path", c.Request.URL.Path,
-				"request_id", requestIDFrom(c),
-				"reason", "send key is not allowed on this endpoint")
-			respondError(c, http.StatusForbidden, "forbidden", "API key does not have permission for this endpoint")
-		default:
-			// Valid keys are never throttled here: a client sharing a NAT or
-			// reverse-proxy address must not be able to lock out its peers.
-			if authFailures.blocked(clientIP, now) {
-				c.Header("Retry-After", strconv.Itoa(authFailures.retryAfterSeconds()))
-				respondError(c, http.StatusTooManyRequests, "too_many_auth_failures", "too many failed authentication attempts")
+			switch {
+			case adminMatch:
+				authFailures.reset(clientIP)
+				c.Set(authScopeKey, authScopeAdmin)
+				c.Next()
+				return
+			case allowSend && sendMatch:
+				authFailures.reset(clientIP)
+				c.Set(authScopeKey, authScopeSend)
+				c.Next()
+				return
+			case sendMatch:
+				logger.Warn("authorization denied",
+					"client_ip", clientIP,
+					"path", c.Request.URL.Path,
+					"request_id", requestIDFrom(c),
+					"reason", "send key is not allowed on this endpoint")
+				respondError(c, http.StatusForbidden, "forbidden", "API key does not have permission for this endpoint")
 				return
 			}
-			authFailures.recordFailure(clientIP, now)
-			logger.Warn("authentication failed",
-				"client_ip", clientIP,
-				"path", c.Request.URL.Path,
-				"request_id", requestIDFrom(c))
-			respondError(c, http.StatusUnauthorized, "unauthorized", "missing or invalid API key")
+			// An explicitly supplied API key must be valid; do not silently
+			// fall back to a browser cookie session.
+		} else if sessions != nil {
+			if cookie, err := c.Cookie(sessionCookieName); err == nil && cookie != "" {
+				if sess, ok := sessions.Get(cookie); ok {
+					if sess.MustChangePassword {
+						respondError(c, http.StatusForbidden, "password_change_required",
+							"password change is required before using this endpoint")
+						return
+					}
+					if !safeMethod(c.Request.Method) {
+						token := c.GetHeader("X-CSRF-Token")
+						if subtle.ConstantTimeCompare([]byte(token), []byte(sess.CSRF)) != 1 {
+							respondError(c, http.StatusForbidden, "csrf_invalid", "invalid CSRF token")
+							return
+						}
+					}
+					authFailures.reset(clientIP)
+					c.Set(authScopeKey, authScopeAdmin)
+					c.Next()
+					return
+				}
+			}
 		}
+
+		// Valid credentials are never throttled here: a client sharing a NAT
+		// or reverse-proxy address must not be able to lock out its peers.
+		if authFailures.blocked(clientIP, now) {
+			c.Header("Retry-After", strconv.Itoa(authFailures.retryAfterSeconds()))
+			respondError(c, http.StatusTooManyRequests, "too_many_auth_failures", "too many failed authentication attempts")
+			return
+		}
+		authFailures.recordFailure(clientIP, now)
+		logger.Warn("authentication failed",
+			"client_ip", clientIP,
+			"path", c.Request.URL.Path,
+			"request_id", requestIDFrom(c))
+		respondError(c, http.StatusUnauthorized, "unauthorized", "missing or invalid API key")
+	}
+}
+
+func safeMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	default:
+		return false
 	}
 }
 

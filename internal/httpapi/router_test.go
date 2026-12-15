@@ -17,7 +17,7 @@ func newTestRouterForLogging(t *testing.T, cfg config.Config) (*httptest.Respons
 
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
-	router := httpapi.NewRouter(cfg, nil, logger)
+	router := httpapi.NewRouter(cfg, nil, nil, logger)
 
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	req.RemoteAddr = "192.0.2.10:4321"

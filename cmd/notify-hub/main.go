@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"notify-hub/internal/auth"
 	"notify-hub/internal/channel"
 	"notify-hub/internal/config"
 	"notify-hub/internal/httpapi"
@@ -49,6 +50,25 @@ func run() error {
 	}
 	defer st.Close()
 
+	credentials := auth.NewManager(st)
+	syncResult, err := credentials.Sync(ctx, cfg.AdminUsername, cfg.AdminBootstrapPassword)
+	if err != nil {
+		return fmt.Errorf("sync web login credentials: %w", err)
+	}
+	if syncResult.Seeded {
+		logger.Info("initialized web login account",
+			"username", cfg.AdminUsername,
+			"using_default_password", cfg.AdminUsingDefaultPassword)
+	}
+	if syncResult.Reset {
+		logger.Warn("web login password reset from configuration; change required on next login",
+			"username", cfg.AdminUsername)
+	}
+	if cfg.AdminUsingDefaultPassword && (syncResult.Seeded || syncResult.Reset) {
+		logger.Warn("using built-in default web login password; change required on first login",
+			"username", cfg.AdminUsername)
+	}
+
 	registry, err := channel.NewRegistryWithPolicy(logger, cfg.WebhookAllowedHosts)
 	if err != nil {
 		return fmt.Errorf("configure channel registry: %w", err)
@@ -75,7 +95,7 @@ func run() error {
 		go purgeLoop(ctx, svc, logger, retention)
 	}
 
-	router := httpapi.NewRouter(cfg, svc, logger)
+	router := httpapi.NewRouter(cfg, svc, credentials, logger)
 
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
@@ -94,7 +114,8 @@ func run() error {
 			"http_addr", cfg.HTTPAddr,
 			"db_path", cfg.DBPath,
 			"auth_enabled", cfg.AdminAPIKey != "",
-			"send_auth_enabled", cfg.SendAPIKey != "")
+			"send_auth_enabled", cfg.SendAPIKey != "",
+			"login_user", cfg.AdminUsername)
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErr <- err
 		}
