@@ -905,6 +905,8 @@ class Suite:
         self.check("删除后查询返回 404", status == 404, str(status))
         status, _, _ = self.client.request("DELETE", f"/api/v1/channels/{log_id}")
         self.check("重复删除返回 404", status == 404, str(status))
+        status, _, _ = self.client.request("GET", f"/api/v1/notifications/{notification_id}")
+        self.check("删除渠道后关联通知记录返回 404", status == 404, str(status))
 
         print(f"\nE2E 结果: PASS={self.passed} FAIL={self.failed}")
         return self.failed == 0

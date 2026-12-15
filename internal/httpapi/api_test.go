@@ -500,6 +500,65 @@ func TestChannelSecretsAreRedactedAndPreserved(t *testing.T) {
 	}
 }
 
+func TestDeleteChannelRemovesAssociatedNotifications(t *testing.T) {
+	api := newTestAPI(t)
+
+	createChannel := func(name string) string {
+		t.Helper()
+		resp, data := api.do(http.MethodPost, "/api/v1/channels", map[string]any{
+			"name":   name,
+			"type":   "log",
+			"config": map[string]string{"level": "info"},
+		})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create channel %s status = %d, body = %s", name, resp.StatusCode, data)
+		}
+		return decode[model.Channel](t, data).ID
+	}
+	channelA := createChannel("delete-a")
+	channelB := createChannel("delete-b")
+
+	send := func(title string, channels []string) string {
+		t.Helper()
+		resp, data := api.do(http.MethodPost, "/api/v1/notifications", map[string]any{
+			"title": title, "content": "body", "channels": channels,
+		})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("send %s status = %d, body = %s", title, resp.StatusCode, data)
+		}
+		return decode[model.Notification](t, data).ID
+	}
+	notificationAB := send("both", []string{channelA, channelB})
+	notificationA := send("only-a", []string{channelA})
+	notificationB := send("only-b", []string{channelB})
+
+	resp, data := api.do(http.MethodDelete, "/api/v1/channels/"+channelA, nil)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete channel status = %d, body = %s", resp.StatusCode, data)
+	}
+	for _, id := range []string{notificationAB, notificationA} {
+		resp, data = api.do(http.MethodGet, "/api/v1/notifications/"+id, nil)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("deleted channel notification %s status = %d, body = %s", id, resp.StatusCode, data)
+		}
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/notifications/"+notificationB, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unrelated notification status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/notifications", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list notifications status = %d, body = %s", resp.StatusCode, data)
+	}
+	listed := decode[struct {
+		Items []model.Notification `json:"items"`
+		Total int                  `json:"total"`
+	}](t, data)
+	if listed.Total != 1 || len(listed.Items) != 1 || listed.Items[0].ID != notificationB {
+		t.Fatalf("notifications after channel delete = %+v", listed)
+	}
+}
+
 func TestUnknownJSONFieldsAreRejected(t *testing.T) {
 	api := newTestAPI(t)
 

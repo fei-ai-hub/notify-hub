@@ -216,6 +216,78 @@ func TestChannelConfigEncryptionRequiresMatchingKey(t *testing.T) {
 	}
 }
 
+func TestDeleteChannelCascadesAssociatedNotifications(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	for _, ch := range []*model.Channel{
+		{ID: "ch_a", Name: "channel-a", Type: model.ChannelTypeLog, Enabled: true, Config: json.RawMessage(`{"level":"info"}`)},
+		{ID: "ch_b", Name: "channel-b", Type: model.ChannelTypeLog, Enabled: true, Config: json.RawMessage(`{"level":"info"}`)},
+	} {
+		ch.CreatedAt = now
+		ch.UpdatedAt = now
+		if err := st.CreateChannel(ctx, ch); err != nil {
+			t.Fatalf("CreateChannel(%s) error = %v", ch.ID, err)
+		}
+	}
+
+	createNotification := func(id string, channelIDs ...string) {
+		t.Helper()
+		notification := &model.Notification{
+			ID: id, Title: id, Content: "body", Severity: model.SeverityInfo,
+			Metadata: json.RawMessage(`{}`), Status: model.StatusProcessing, CreatedAt: now,
+		}
+		deliveries := make([]model.Delivery, len(channelIDs))
+		for i, channelID := range channelIDs {
+			deliveries[i] = model.Delivery{
+				ID:             id + "_dlv_" + channelID,
+				NotificationID: id,
+				ChannelID:      channelID,
+				ChannelName:    channelID,
+				ChannelType:    model.ChannelTypeLog,
+				Status:         model.DeliveryStatusPending,
+				CreatedAt:      now,
+			}
+		}
+		if err := st.CreateNotification(ctx, notification, deliveries); err != nil {
+			t.Fatalf("CreateNotification(%s) error = %v", id, err)
+		}
+	}
+	createNotification("ntf_ab", "ch_a", "ch_b")
+	createNotification("ntf_a", "ch_a")
+	createNotification("ntf_b", "ch_b")
+
+	if err := st.DeleteChannel(ctx, "ch_a"); err != nil {
+		t.Fatalf("DeleteChannel(ch_a) error = %v", err)
+	}
+	if _, err := st.GetChannel(ctx, "ch_a"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetChannel(ch_a) error = %v, want ErrNotFound", err)
+	}
+	if _, err := st.GetChannel(ctx, "ch_b"); err != nil {
+		t.Fatalf("GetChannel(ch_b) error = %v, want surviving channel", err)
+	}
+	for _, id := range []string{"ntf_ab", "ntf_a"} {
+		if _, err := st.GetNotification(ctx, id); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetNotification(%s) error = %v, want ErrNotFound", id, err)
+		}
+	}
+	if _, err := st.GetNotification(ctx, "ntf_b"); err != nil {
+		t.Fatalf("GetNotification(ntf_b) error = %v, want unrelated notification kept", err)
+	}
+
+	var deliveries int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM deliveries WHERE notification_id IN ('ntf_ab', 'ntf_a')`).Scan(&deliveries); err != nil {
+		t.Fatalf("count deleted deliveries: %v", err)
+	}
+	if deliveries != 0 {
+		t.Fatalf("deleted notifications left %d delivery rows", deliveries)
+	}
+	if err := st.DeleteChannel(ctx, "ch_a"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second DeleteChannel(ch_a) error = %v, want ErrNotFound", err)
+	}
+}
+
 func TestNotificationLifecycle(t *testing.T) {
 	st := newTestStore(t)
 	ctx := context.Background()

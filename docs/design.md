@@ -74,6 +74,7 @@ pending -> success
 - 请求体：`/api/v1` 限制 1 MiB，并拒绝未知 JSON 字段。
 - 代理：只有配置 `NOTIFY_TRUSTED_PROXIES` 时才信任 `X-Forwarded-For`。
 - SSRF：Webhook 默认只允许公网目标。配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 后，只允许列表中的主机、域名、IP 或 CIDR，并允许这些目标访问内网。未配置白名单时，DNS 解析和拨号阶段都会拒绝私网、回环、链路本地和组播地址，拨号直接使用校验后的 IP，降低 DNS rebinding 风险。
+- 渠道删除：删除渠道时在同一事务中删除所有包含该渠道投递记录的通知，并级联删除这些通知的全部投递记录；不涉及该渠道的通知保留，相关幂等键随通知记录释放。
 - 渠道密钥：API 响应中隐藏发信配置密码和 Webhook 头值；数据库中的发信配置与渠道配置使用 AES-256-GCM 加密存储，密钥来自 `NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE`。旧版本遗留的明文渠道配置在启动时自动加密迁移，旧内联 SMTP 邮件渠道自动迁移为共享发信配置（相同 SMTP 配置去重），仍被渠道引用的发信配置禁止删除；启动时还会校验现有密文与当前密钥匹配。
 - 迁移清理：SQLite 启用 `secure_delete`；首次加密迁移或清理标记缺失时执行 `VACUUM` 与 `PRAGMA wal_checkpoint(TRUNCATE)`，清除主库、空闲页和 WAL 中的旧明文残留，并在 `storage_meta` 记录一次性清理标记。
 

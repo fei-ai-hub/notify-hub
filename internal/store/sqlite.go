@@ -300,18 +300,34 @@ func (s *SQLiteStore) UpdateChannel(ctx context.Context, channel *model.Channel)
 	return nil
 }
 
-// DeleteChannel removes a channel by ID.
+// DeleteChannel removes a channel by ID together with every notification that
+// has at least one delivery to that channel. Deleting the notification rows
+// cascades to all their deliveries (including deliveries to other channels).
+// Unrelated notifications remain intact.
 func (s *SQLiteStore) DeleteChannel(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM channels WHERE id = ?`, id)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("delete channel: %w", err)
+		return fmt.Errorf("begin delete channel transaction: %w", err)
 	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("delete channel: %w", err)
+	defer tx.Rollback()
+
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM channels WHERE id = ?`, id).Scan(&exists); err != nil {
+		return fmt.Errorf("check channel before delete: %w", err)
 	}
-	if affected == 0 {
+	if exists == 0 {
 		return ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM notifications
+		WHERE id IN (SELECT DISTINCT notification_id FROM deliveries WHERE channel_id = ?)`, id); err != nil {
+		return fmt.Errorf("delete notifications associated with channel: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM channels WHERE id = ?`, id); err != nil {
+		return fmt.Errorf("delete channel: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit delete channel transaction: %w", err)
 	}
 	return nil
 }
