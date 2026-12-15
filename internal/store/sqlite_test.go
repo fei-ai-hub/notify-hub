@@ -193,7 +193,7 @@ func TestNotificationLifecycle(t *testing.T) {
 	notification := &model.Notification{
 		ID:        "ntf_1",
 		Title:     "deploy finished",
-		Content:   "v0.3.1 is live",
+		Content:   "v0.3.2 is live",
 		Severity:  model.SeverityWarning,
 		Metadata:  json.RawMessage(`{"env":"prod"}`),
 		Status:    model.StatusProcessing,
