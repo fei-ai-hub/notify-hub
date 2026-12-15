@@ -45,5 +45,6 @@ make test-e2e-build # 从当前源码构建后运行 E2E
 - 不在日志、错误响应、测试输出中打印密钥、邮件密码或 Webhook 鉴权头。
 - 渠道配置与共享发信配置（含 SMTP 密码、Webhook 鉴权头）必须使用 `NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE` 提供的 32 字节密钥以 AES-256-GCM 加密后存入 SQLite；禁止回退到明文存储。密钥丢失后无法解密，需单独备份。
 - 邮件 SMTP 发送端必须保存在共享发信配置中，邮件渠道只允许保存 `sender_id` 和收件人 `to`；禁止在邮件渠道内联 SMTP 字段，禁止删除仍被渠道引用的发信配置。
+- 发送通知必须显式提供非空 `channels`（至少一个渠道，禁止隐式广播）；`GET /send/channels` 仅返回当前密钥可投递的启用渠道（`id`/`name`/`type`，不含配置）。
 - Webhook 默认拒绝私网、回环和链路本地目标；确需访问内网时显式配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`。
 - 修改鉴权、限流、请求体限制、SSRF 策略时必须同步更新测试和文档。

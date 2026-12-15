@@ -31,8 +31,6 @@ var (
 	ErrChannelNotFound = errors.New("channel not found")
 	// ErrChannelUnavailable marks a channel that is disabled.
 	ErrChannelUnavailable = errors.New("channel unavailable")
-	// ErrNoEnabledChannels marks a broadcast with no enabled channels.
-	ErrNoEnabledChannels = errors.New("no enabled channels")
 	// ErrIdempotencyConflict marks a key that was reused with a different payload.
 	ErrIdempotencyConflict = errors.New("idempotency key was already used for a different request")
 	// ErrChannelForbidden marks a channel that the caller's scope may not use.
@@ -112,6 +110,9 @@ func (s *Service) Send(ctx context.Context, in SendInput) (*model.Notification, 
 	}
 	if utf8.RuneCountInString(in.Content) > maxContentRunes {
 		return nil, fmt.Errorf("%w: content must be at most %d characters", ErrInvalidInput, maxContentRunes)
+	}
+	if len(in.Channels) == 0 {
+		return nil, fmt.Errorf("%w: channels is required and must contain at least one channel", ErrInvalidInput)
 	}
 	if len(in.Channels) > maxTargets {
 		return nil, fmt.Errorf("%w: at most %d channels can be targeted", ErrInvalidInput, maxTargets)
@@ -377,48 +378,12 @@ func (s *Service) resolveDeliveryConfigs(ctx context.Context, channels []model.C
 }
 
 func (s *Service) resolveChannels(ctx context.Context, targets, allowed []string) ([]model.Channel, error) {
-	allowedSet := make(map[string]struct{}, len(allowed))
-	for _, raw := range allowed {
-		value := strings.TrimSpace(raw)
-		if value != "" {
-			allowedSet[value] = struct{}{}
-		}
-	}
+	allowedSet := buildAllowedChannelSet(allowed)
 	checkAllowed := func(target *model.Channel) error {
-		if len(allowedSet) == 0 {
-			return nil
-		}
-		if _, ok := allowedSet[target.ID]; ok {
-			return nil
-		}
-		if _, ok := allowedSet[target.Name]; ok {
+		if channelAllowed(target, allowedSet) {
 			return nil
 		}
 		return fmt.Errorf("%w: %q", ErrChannelForbidden, target.Name)
-	}
-
-	if len(targets) == 0 {
-		all, err := s.store.ListChannels(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("list channels: %w", err)
-		}
-		enabled := make([]model.Channel, 0, len(all))
-		for _, target := range all {
-			if !target.Enabled {
-				continue
-			}
-			if err := checkAllowed(&target); err != nil {
-				continue
-			}
-			enabled = append(enabled, target)
-		}
-		if len(enabled) == 0 {
-			if len(allowedSet) > 0 {
-				return nil, fmt.Errorf("%w: no enabled channel is allowed for this API key", ErrChannelForbidden)
-			}
-			return nil, fmt.Errorf("%w: configure and enable at least one channel", ErrNoEnabledChannels)
-		}
-		return enabled, nil
 	}
 
 	seen := make(map[string]struct{}, len(targets))
@@ -455,6 +420,28 @@ func (s *Service) resolveChannels(ctx context.Context, targets, allowed []string
 		return nil, fmt.Errorf("%w: no channels selected", ErrInvalidInput)
 	}
 	return channels, nil
+}
+
+func buildAllowedChannelSet(allowed []string) map[string]struct{} {
+	allowedSet := make(map[string]struct{}, len(allowed))
+	for _, raw := range allowed {
+		value := strings.TrimSpace(raw)
+		if value != "" {
+			allowedSet[value] = struct{}{}
+		}
+	}
+	return allowedSet
+}
+
+func channelAllowed(target *model.Channel, allowedSet map[string]struct{}) bool {
+	if len(allowedSet) == 0 {
+		return true
+	}
+	if _, ok := allowedSet[target.ID]; ok {
+		return true
+	}
+	_, ok := allowedSet[target.Name]
+	return ok
 }
 
 func normalizeMetadata(raw json.RawMessage) (json.RawMessage, error) {

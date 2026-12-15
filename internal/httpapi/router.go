@@ -25,8 +25,8 @@ func NewRouter(cfg config.Config, svc *service.Service, creds *auth.Manager, log
 	if logger == nil {
 		logger = slog.Default()
 	}
-	// Reject unknown JSON fields. In particular, this prevents a misspelled
-	// "channels" field from silently becoming a broadcast to every channel.
+	// Reject unknown JSON fields so misspelled request fields are reported
+	// instead of being silently ignored and causing unintended deliveries.
 	binding.EnableDecoderDisallowUnknownFields = true
 
 	authFailures := newAuthFailureLimiter(cfg.AuthFailureLimit)
@@ -122,6 +122,9 @@ func NewRouter(cfg config.Config, svc *service.Service, creds *auth.Manager, log
 	adminAPI.GET("/notifications/:id", handlers.getNotification)
 
 	api.POST("/notifications", adminOrSend, rateLimit, handlers.sendNotification)
+	// Send-only keys can discover which channels their key may target without
+	// gaining access to admin channel configs or notification history.
+	api.GET("/send/channels", adminOrSend, rateLimit, handlers.listSupportedChannels)
 
 	router.NoRoute(func(c *gin.Context) {
 		respondError(c, http.StatusNotFound, "not_found", "route not found")

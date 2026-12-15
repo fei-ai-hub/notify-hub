@@ -274,13 +274,25 @@ func TestNotificationFlow(t *testing.T) {
 		t.Fatalf("unexpected notification: %+v", fetched)
 	}
 
-	// Broadcast with no explicit channels uses all enabled channels.
-	resp, data = api.do(http.MethodPost, "/api/v1/notifications", map[string]any{
-		"title":   "broadcast",
-		"content": "all enabled channels",
-	})
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("broadcast status = %d, body = %s", resp.StatusCode, data)
+	// channels is required; omitted or empty requests are rejected before persisting.
+	for _, body := range []map[string]any{
+		{
+			"title":   "missing-channels",
+			"content": "must not send without channels",
+		},
+		{
+			"title":    "empty-channels",
+			"content":  "must not send with empty channels",
+			"channels": []string{},
+		},
+	} {
+		resp, data = api.do(http.MethodPost, "/api/v1/notifications", body)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("missing channels body = %+v: status = %d, want 400, body = %s", body, resp.StatusCode, data)
+		}
+		if !strings.Contains(string(data), "channels is required") {
+			t.Fatalf("missing channels response = %s, want channels is required", data)
+		}
 	}
 
 	// List with filters.
@@ -294,7 +306,7 @@ func TestNotificationFlow(t *testing.T) {
 		Limit  int                  `json:"limit"`
 		Offset int                  `json:"offset"`
 	}](t, data)
-	if list.Total != 2 || len(list.Items) != 2 || list.Limit != 10 {
+	if list.Total != 1 || len(list.Items) != 1 || list.Limit != 10 {
 		t.Fatalf("unexpected list result: %+v", list)
 	}
 
@@ -564,7 +576,7 @@ func TestUnknownJSONFieldsAreRejected(t *testing.T) {
 
 	resp, data := api.do(http.MethodPost, "/api/v1/notifications", map[string]any{
 		"title":   "typo",
-		"content": "must not broadcast",
+		"content": "must not send",
 		"chanels": []string{"local-log"},
 	})
 	if resp.StatusCode != http.StatusBadRequest {
@@ -679,6 +691,22 @@ func TestSendOnlyAPIKeyPermissions(t *testing.T) {
 		t.Fatalf("send key response leaked channel_config: %s", data)
 	}
 
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, sendKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("send key list supported channels status = %d, want 200, body = %s", resp.StatusCode, data)
+	}
+	supported := decode[struct {
+		Items []struct {
+			ID     string          `json:"id"`
+			Name   string          `json:"name"`
+			Type   string          `json:"type"`
+			Config json.RawMessage `json:"config"`
+		} `json:"items"`
+	}](t, data)
+	if len(supported.Items) != 1 || supported.Items[0].Name != "local-log" || supported.Items[0].Config != nil {
+		t.Fatalf("send key supported channels = %+v", supported.Items)
+	}
+
 	resp, data = api.doWithKey(http.MethodGet, "/api/v1/notifications/"+notification.ID, nil, sendKey)
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("send key get notification status = %d, want 403, body = %s", resp.StatusCode, data)
@@ -791,21 +819,65 @@ func TestSendKeyChannelAllowlist(t *testing.T) {
 	api := newTestAPIWithConfig(t, config.Config{
 		AdminAPIKey:         testAPIKey,
 		SendAPIKey:          sendKey,
-		SendAllowedChannels: []string{"allowed"},
+		SendAllowedChannels: []string{"allowed", "disabled-allowed"},
 	})
 
-	for _, name := range []string{"allowed", "blocked"} {
-		resp, data := api.do(http.MethodPost, "/api/v1/channels", map[string]any{
-			"name":   name,
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+	}{
+		{name: "allowed", enabled: true},
+		{name: "blocked", enabled: true},
+		{name: "disabled-allowed", enabled: false},
+	} {
+		body := map[string]any{
+			"name":   tc.name,
 			"type":   "log",
 			"config": map[string]string{"level": "info"},
-		})
+		}
+		if !tc.enabled {
+			body["enabled"] = false
+		}
+		resp, data := api.do(http.MethodPost, "/api/v1/channels", body)
 		if resp.StatusCode != http.StatusCreated {
-			t.Fatalf("create channel %s status = %d, body = %s", name, resp.StatusCode, data)
+			t.Fatalf("create channel %s status = %d, body = %s", tc.name, resp.StatusCode, data)
 		}
 	}
 
-	resp, data := api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
+	type supportedChannel struct {
+		ID     string          `json:"id"`
+		Name   string          `json:"name"`
+		Type   string          `json:"type"`
+		Config json.RawMessage `json:"config"`
+	}
+	type supportedList struct {
+		Items []supportedChannel `json:"items"`
+	}
+
+	resp, data := api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, sendKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("send key supported channels status = %d, want 200, body = %s", resp.StatusCode, data)
+	}
+	supportedView := decode[supportedList](t, data)
+	if len(supportedView.Items) != 1 || supportedView.Items[0].Name != "allowed" || supportedView.Items[0].Type != "log" || supportedView.Items[0].Config != nil {
+		t.Fatalf("send key supported channels = %+v, want only enabled allowed", supportedView.Items)
+	}
+
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, testAPIKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin supported channels status = %d, want 200, body = %s", resp.StatusCode, data)
+	}
+	supportedView = decode[supportedList](t, data)
+	if len(supportedView.Items) != 2 || supportedView.Items[0].Name != "allowed" || supportedView.Items[1].Name != "blocked" {
+		t.Fatalf("admin supported channels = %+v, want all enabled", supportedView.Items)
+	}
+	for _, item := range supportedView.Items {
+		if item.Config != nil {
+			t.Fatalf("supported channel leaked config: %+v", item)
+		}
+	}
+
+	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
 		"title":    "blocked",
 		"content":  "send key must not use this channel",
 		"channels": []string{"blocked"},
@@ -815,15 +887,11 @@ func TestSendKeyChannelAllowlist(t *testing.T) {
 	}
 
 	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
-		"title":   "broadcast",
-		"content": "only allowed channels",
+		"title":   "missing-channels",
+		"content": "channels is required",
 	}, sendKey)
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("broadcast status = %d, want 201, body = %s", resp.StatusCode, data)
-	}
-	notification := decode[model.Notification](t, data)
-	if len(notification.Deliveries) != 1 || notification.Deliveries[0].ChannelName != "allowed" {
-		t.Fatalf("broadcast deliveries = %+v, want only allowed", notification.Deliveries)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(data), "channels is required") {
+		t.Fatalf("send key missing channels status = %d, body = %s; want 400", resp.StatusCode, data)
 	}
 
 	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{

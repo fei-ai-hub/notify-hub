@@ -718,7 +718,7 @@
       <div class="field">
         <label>目标渠道</label>
         <div class="channel-picker">${options}</div>
-        <p class="hint">不勾选时广播到全部启用渠道（${state.channels.filter((c) => c.enabled).length} 个）。禁用的渠道不会显示为可选。</p>
+        <p class="hint">发送前必须至少勾选一个目标渠道（当前可选 ${state.channels.filter((c) => c.enabled).length} 个）；已禁用的渠道不可选择。</p>
       </div>
     `;
   }
@@ -1331,11 +1331,13 @@
     }
 
     const channels = Array.from(form.querySelectorAll('input[name="send-channel"]:checked')).map((input) => input.value);
+    if (!channels.length) {
+      throw new Error('请至少选择一个目标渠道');
+    }
 
     const idempotencyKey = valueOf('send-idempotency').trim();
-    const body = { title, content, severity };
+    const body = { title, content, severity, channels };
     if (metadata !== undefined) body.metadata = metadata;
-    if (channels.length) body.channels = channels;
     return {
       body,
       headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},

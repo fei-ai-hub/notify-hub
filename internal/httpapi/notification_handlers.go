@@ -58,6 +58,33 @@ func (h *Handlers) sendNotification(c *gin.Context) {
 	c.JSON(http.StatusCreated, notificationForScope(c, notification))
 }
 
+func (h *Handlers) listSupportedChannels(c *gin.Context) {
+	var allowed []string
+	if c.GetString(authScopeKey) == authScopeSend {
+		allowed = h.sendAllowedChannels
+	}
+	channels, err := h.service.ListSupportedChannels(c.Request.Context(), allowed)
+	if err != nil {
+		h.serviceError(c, err)
+		return
+	}
+	items := make([]supportedChannelView, 0, len(channels))
+	for i := range channels {
+		items = append(items, supportedChannelView{
+			ID:   channels[i].ID,
+			Name: channels[i].Name,
+			Type: channels[i].Type,
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items})
+}
+
+type supportedChannelView struct {
+	ID   string            `json:"id"`
+	Name string            `json:"name"`
+	Type model.ChannelType `json:"type"`
+}
+
 func (h *Handlers) listNotifications(c *gin.Context) {
 	limit, err := parseLimit(c.Query("limit"))
 	if err != nil {

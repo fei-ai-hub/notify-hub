@@ -30,8 +30,7 @@ func (h *Handlers) serviceError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, service.ErrInvalidInput),
 		errors.Is(err, service.ErrChannelNotFound),
-		errors.Is(err, service.ErrChannelUnavailable),
-		errors.Is(err, service.ErrNoEnabledChannels):
+		errors.Is(err, service.ErrChannelUnavailable):
 		respondError(c, http.StatusBadRequest, "invalid_request", err.Error())
 	case errors.Is(err, service.ErrChannelForbidden):
 		respondError(c, http.StatusForbidden, "forbidden", err.Error())

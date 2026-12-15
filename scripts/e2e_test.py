@@ -647,6 +647,22 @@ class Suite:
         status, _, _ = self.send_client.request("GET", "/api/v1/notifications")
         self.check("发送密钥访问通知列表返回 403", status == 403, str(status))
 
+        status, _, body = self.send_client.request("GET", "/api/v1/send/channels")
+        supported_channels = body.get("items", []) if isinstance(body, dict) else []
+        expected_channels = {
+            f"log-{self.suffix}",
+            f"webhook-renamed-{self.suffix}",
+            f"webhook-fail-{self.suffix}",
+            f"email-{self.suffix}",
+        }
+        self.check(
+            "发送密钥可查询当前可用渠道",
+            status == 200
+            and {item.get("name") for item in supported_channels} == expected_channels
+            and all("config" not in item for item in supported_channels),
+            f"{status} {body}",
+        )
+
         status, _, body = self.send_client.request(
             "POST",
             "/api/v1/notifications",
@@ -835,14 +851,33 @@ class Suite:
             f"{status} {body}",
         )
 
-        # 7. Broadcast to all enabled channels: log + failed webhook + email.
-        status, _, body = self.send([])
-        self.check(
-            "未指定渠道时广播成功",
-            status == 201 and len(body.get("deliveries", [])) == 3,
-            f"{status} {body}",
-        )
-        self.check("广播结果为 partial", body.get("status") == "partial", f"{body}")
+        # 7. channels is required: omitted or empty requests are rejected.
+        for label, payload in (
+            (
+                "省略 channels",
+                {
+                    "title": f"缺少渠道-{self.suffix}",
+                    "content": "must not send without channels",
+                },
+            ),
+            (
+                "channels 为空",
+                {
+                    "title": f"空渠道-{self.suffix}",
+                    "content": "must not send with empty channels",
+                    "channels": [],
+                },
+            ),
+        ):
+            status, _, body = self.client.request(
+                "POST", "/api/v1/notifications", payload
+            )
+            self.check(
+                f"{label}返回 400 且不发送",
+                status == 400
+                and "channels is required" in json.dumps(body, ensure_ascii=False),
+                f"{status} {body}",
+            )
 
         # 8. Query, filters and pagination.
         status, _, body = self.client.request(
@@ -854,7 +889,7 @@ class Suite:
             status == 200 and body.get("limit") == 1 and len(body.get("items", [])) == 1,
             f"{status} {body}",
         )
-        self.check("筛选结果 total >= 2", body.get("total", 0) >= 2, f"{body}")
+        self.check("筛选结果 total >= 1", body.get("total", 0) >= 1, f"{body}")
         self.check(
             "列表项不包含 deliveries",
             "deliveries" not in body.get("items", [{}])[0],

@@ -18,7 +18,7 @@ X-API-Key: <NOTIFY_API_KEY>
 Authorization: Bearer <NOTIFY_API_KEY>
 ```
 
-`NOTIFY_API_KEY` / `NOTIFY_ADMIN_API_KEY` 是管理员密钥，可访问全部接口。可选的 `NOTIFY_SEND_API_KEY` 只能调用 `POST /notifications`；访问渠道管理、通知列表或通知详情返回 `403`。如果配置了 `NOTIFY_SEND_ALLOWED_CHANNELS`，发送密钥只能使用允许的渠道（ID 或名称），指定其他渠道或广播到未授权渠道返回 `403`。
+`NOTIFY_API_KEY` / `NOTIFY_ADMIN_API_KEY` 是管理员密钥，可访问全部接口。可选的 `NOTIFY_SEND_API_KEY` 只能调用 `POST /notifications` 和 `GET /send/channels`；访问渠道管理、通知列表或通知详情返回 `403`。如果配置了 `NOTIFY_SEND_ALLOWED_CHANNELS`，发送密钥只能使用允许的渠道（ID 或名称），指定其他渠道返回 `403`，`GET /send/channels` 也只返回其中已启用的渠道。
 
 ### 2. Web 管理台会话（用户名密码）
 
@@ -303,6 +303,23 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 
 通知和投递记录默认保留 30 天，由 `NOTIFY_RETENTION_DAYS` 控制（`0` 表示永久保留）。服务启动时及之后每天清理一次过期记录；清理会同时删除对应的幂等键。升级前已存在的历史数据同样受该策略影响，需要保留时请先设为 `0`。
 
+### `GET /send/channels`
+
+返回当前 API Key 可以投递的启用渠道，不包含任何渠道配置。管理员密钥（或管理员会话）返回全部启用渠道；发送密钥还会按 `NOTIFY_SEND_ALLOWED_CHANNELS` 过滤（按渠道 ID 或名称匹配，留空表示全部启用渠道）。
+
+```json
+{
+  "items": [
+    {"id": "0199c0a1-...", "name": "ops-mail", "type": "email"},
+    {"id": "0199c0a4-...", "name": "ops-webhook", "type": "webhook"}
+  ]
+}
+```
+
+- 只返回已启用的渠道；禁用渠道不能作为发送目标，不会出现在结果中
+- 结果按渠道名称排序，不含 `config`，可安全提供给外部程序用于选择或校验 `POST /notifications` 的 `channels`
+- 未鉴权返回 `401`；发送密钥访问 `GET /channels` 仍返回 `403`
+
 ### `POST /notifications`
 
 ```json
@@ -323,14 +340,14 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 | `content` | 是 | 最长 100000 字符 |
 | `severity` | 否 | `info`（默认）、`warning`、`critical` |
 | `metadata` | 否 | JSON 对象，最大 64KB |
-| `channels` | 否 | 渠道 ID 或名称数组；省略或为空时发送到全部启用渠道 |
+| `channels` | 是 | 至少一个渠道 ID 或名称；省略、`null` 或空数组返回 `400`，不会发送 |
 
 约束：
 
 - 最多指定 100 个渠道，重复目标自动去重
-- 指定已禁用的渠道返回 `400`
-- 没有任何可用渠道返回 `400`
-- 发送密钥配置了 `NOTIFY_SEND_ALLOWED_CHANNELS` 时，只能使用列表中的渠道；未指定 `channels` 时只广播到其中已启用的渠道，没有可用渠道返回 `403`
+- 指定已禁用或不存在的渠道返回 `400`
+- 必须显式指定至少一个可用渠道，不会隐式广播到全部渠道
+- 发送密钥配置了 `NOTIFY_SEND_ALLOWED_CHANNELS` 时，只能使用列表中的渠道；未授权渠道返回 `403`，可先调用 `GET /send/channels` 查询当前密钥可用渠道
 
 请求会等待投递完成，返回 `201 Created` 和最终通知对象，`Location` 指向通知详情。渠道投递并发执行，整体受 `NOTIFY_DISPATCH_TIMEOUT` 限制；所有通知共用的并发出站投递数受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 限制。
 

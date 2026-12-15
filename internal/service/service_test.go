@@ -181,23 +181,74 @@ func TestSendRestrictsAllowedChannels(t *testing.T) {
 	}
 
 	notification, err := svc.Send(t.Context(), service.SendInput{
-		Title:           "broadcast",
-		Content:         "only allowed channels",
-		AllowedChannels: []string{allowed.Name},
+		Title:           "allowed",
+		Content:         "explicit allowed channel",
+		Channels:        []string{allowed.Name},
+		AllowedChannels: []string{allowed.ID},
 	})
 	if err != nil {
-		t.Fatalf("broadcast: %v", err)
+		t.Fatalf("allowed channel: %v", err)
 	}
 	if len(notification.Deliveries) != 1 || notification.Deliveries[0].ChannelName != "allowed" {
-		t.Fatalf("broadcast deliveries = %+v, want only allowed", notification.Deliveries)
+		t.Fatalf("allowed deliveries = %+v, want only allowed", notification.Deliveries)
 	}
 
 	if _, err := svc.Send(t.Context(), service.SendInput{
 		Title:           "none",
 		Content:         "no allowed channels",
+		Channels:        []string{allowed.ID},
 		AllowedChannels: []string{"missing"},
 	}); !errors.Is(err, service.ErrChannelForbidden) {
-		t.Fatalf("broadcast without allowed channels error = %v, want ErrChannelForbidden", err)
+		t.Fatalf("explicit channel outside allowlist error = %v, want ErrChannelForbidden", err)
+	}
+}
+
+func TestListSupportedChannels(t *testing.T) {
+	svc, _ := newTestService(t, 2*time.Second)
+
+	create := func(name string, enabled bool) *model.Channel {
+		t.Helper()
+		created, err := svc.CreateChannel(t.Context(), service.ChannelInput{
+			Name:    name,
+			Type:    model.ChannelTypeLog,
+			Enabled: &enabled,
+			Config:  json.RawMessage(`{"level":"info"}`),
+		})
+		if err != nil {
+			t.Fatalf("create channel %s: %v", name, err)
+		}
+		return created
+	}
+	first := create("a-enabled", true)
+	second := create("b-enabled", true)
+	disabled := create("c-disabled", false)
+
+	tests := []struct {
+		name    string
+		allowed []string
+		want    string
+	}{
+		{name: "all enabled without allowlist", allowed: nil, want: "a-enabled,b-enabled"},
+		{name: "allowlist by id", allowed: []string{first.ID}, want: "a-enabled"},
+		{name: "allowlist by name", allowed: []string{second.Name}, want: "b-enabled"},
+		{name: "disabled channel excluded", allowed: []string{disabled.ID}, want: ""},
+		{name: "unknown allowlist entry excluded", allowed: []string{"missing"}, want: ""},
+		{name: "blank allowlist entry ignored", allowed: []string{" "}, want: "a-enabled,b-enabled"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			channels, err := svc.ListSupportedChannels(t.Context(), tc.allowed)
+			if err != nil {
+				t.Fatalf("ListSupportedChannels() error = %v", err)
+			}
+			names := make([]string, 0, len(channels))
+			for _, channel := range channels {
+				names = append(names, channel.Name)
+			}
+			if got := strings.Join(names, ","); got != tc.want {
+				t.Fatalf("supported channels = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -435,15 +486,26 @@ func TestSendValidation(t *testing.T) {
 	}
 }
 
-func TestSendWithoutEnabledChannels(t *testing.T) {
-	svc, _ := newTestService(t, 2*time.Second)
+func TestSendRequiresChannels(t *testing.T) {
+	svc, st := newTestService(t, 2*time.Second)
+	createTestChannel(t, svc, "log", json.RawMessage(`{"level":"info"}`))
 
-	_, err := svc.Send(context.Background(), service.SendInput{
-		Title:   "broadcast",
-		Content: "nobody",
-	})
-	if !errors.Is(err, service.ErrNoEnabledChannels) {
-		t.Fatalf("error = %v, want ErrNoEnabledChannels", err)
+	for _, channels := range [][]string{nil, {}} {
+		_, err := svc.Send(context.Background(), service.SendInput{
+			Title:    "missing channels",
+			Content:  "must not send",
+			Channels: channels,
+		})
+		if !errors.Is(err, service.ErrInvalidInput) {
+			t.Fatalf("channels=%v error = %v, want ErrInvalidInput", channels, err)
+		}
+	}
+	_, total, err := st.ListNotifications(context.Background(), model.NotificationFilter{})
+	if err != nil {
+		t.Fatalf("ListNotifications() error = %v", err)
+	}
+	if total != 0 {
+		t.Fatalf("notifications created without channels = %d, want 0", total)
 	}
 }
 

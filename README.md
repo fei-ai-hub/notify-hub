@@ -6,7 +6,8 @@
 
 ## 特性
 
-- 统一发送接口：一次请求可同时投递多个渠道
+- 统一发送接口：一次请求可同时投递多个渠道；`channels` 必填，不会隐式广播
+- 发送密钥可用渠道查询：`GET /api/v1/send/channels` 按当前密钥和 `NOTIFY_SEND_ALLOWED_CHANNELS` 返回可投递的启用渠道（不含配置）
 - 渠道管理：Webhook、SMTP 邮件、本地日志三种内置渠道
 - 共享发信配置：多个邮件渠道可复用同一 SMTP 发送端（账号/密码只保存一份），每个收件目标作为独立邮件渠道管理
 - 发送审计：通知与每个渠道的投递结果落库，可查询、筛选、分页
@@ -125,6 +126,13 @@ curl -s "http://127.0.0.1:8080/api/v1/notifications?limit=10" \
   -H "X-API-Key: $API_KEY"
 ```
 
+发送通知必须显式填写 `channels`（至少一个渠道 ID 或名称）；省略或传入空数组返回 `400`，不会发送。程序化客户端可使用发送密钥先查询当前可用渠道：
+
+```bash
+curl -s http://127.0.0.1:8080/api/v1/send/channels \
+  -H "X-API-Key: $NOTIFY_SEND_API_KEY"
+```
+
 完整接口说明见 [`docs/api.md`](docs/api.md)，部署、升级、备份和回滚见 [`docs/operations.md`](docs/operations.md)。
 
 ## 渠道配置
@@ -221,7 +229,7 @@ curl -s "http://127.0.0.1:8080/api/v1/notifications?limit=10" \
 | `NOTIFY_API_KEY_FILE` | 无 | 从文件读取管理员密钥；与 `NOTIFY_API_KEY` 不能同时设置 |
 | `NOTIFY_ADMIN_API_KEY` | 无 | 管理员密钥别名，优先级高于 `NOTIFY_API_KEY` |
 | `NOTIFY_ADMIN_API_KEY_FILE` | 无 | 从文件读取管理员密钥别名 |
-| `NOTIFY_SEND_API_KEY` | 空 | 可选发送密钥，至少 32 字符；仅允许 `POST /notifications`，必须与管理员密钥不同 |
+| `NOTIFY_SEND_API_KEY` | 空 | 可选发送密钥，至少 32 字符；仅允许 `POST /notifications` 和 `GET /send/channels`，必须与管理员密钥不同 |
 | `NOTIFY_SEND_API_KEY_FILE` | 空 | 从文件读取发送密钥 |
 | `NOTIFY_SECRET_KEY` | 无 | 渠道配置加密密钥，必填，32 字节（64 位十六进制或 base64）；丢失后已有渠道配置无法解密 |
 | `NOTIFY_SECRET_KEY_FILE` | 无 | 从文件读取渠道配置加密密钥；与 `NOTIFY_SECRET_KEY` 不能同时设置 |
@@ -241,7 +249,7 @@ curl -s "http://127.0.0.1:8080/api/v1/notifications?limit=10" \
 | `NOTIFY_MAX_CONCURRENT_DELIVERIES` | `64` | 所有通知共用的最大并发出站投递数，范围 1-4096 |
 | `NOTIFY_RETENTION_DAYS` | `30` | 通知与投递记录保留天数，每天清理一次；`0` 关闭清理 |
 | `NOTIFY_AUTH_FAILURE_LIMIT` | `10` | 同一客户端 IP 每分钟允许的鉴权失败次数，超过后返回 `429`；`0` 关闭 |
-| `NOTIFY_SEND_ALLOWED_CHANNELS` | 空 | 发送密钥可用的渠道 ID 或名称，逗号分隔；留空表示全部启用渠道 |
+| `NOTIFY_SEND_ALLOWED_CHANNELS` | 空 | 发送密钥可用的渠道 ID 或名称，逗号分隔；同时限制发送目标和 `GET /send/channels` 返回结果，留空表示全部启用渠道 |
 | `NOTIFY_WEBHOOK_ALLOWED_HOSTS` | 空 | Webhook 出站白名单，支持精确主机、`*.example.com`、IP、CIDR；留空时允许公网目标并拒绝私网/回环/链路本地目标 |
 
 Compose 会读取 `.env`。容器内数据库固定为 `/data/notify-hub.db`，宿主机目录由 `NOTIFY_DATA_DIR` 指定并 bind mount 到 `/data`，不使用命名卷。`compose.yaml` 的 `stop_grace_period` 固定为 `40s`；若调大 `NOTIFY_SHUTDOWN_TIMEOUT`，必须同步调大该值，否则容器会在优雅停机完成前被强制终止。
@@ -250,7 +258,7 @@ Compose 会读取 `.env`。容器内数据库固定为 `/data/notify-hub.db`，�
 
 > 安全提示：Web 管理台首次登录使用默认账号 `admin` / 默认密码 `notify-hub`，登录后必须立即修改密码（新密码至少 12 个字符）；修改后的 bcrypt 哈希保存在 SQLite。可通过 `NOTIFY_ADMIN_PASSWORD` / `NOTIFY_ADMIN_PASSWORD_FILE` 设置初始密码或重置已忘记的密码，重置后首次登录仍需修改。未修改默认密码前，Web 会话只能访问修改密码接口，不能操作业务接口。
 
-> 安全提示：只设置 `NOTIFY_API_KEY` 时，该密钥同时拥有渠道管理权限，可以创建任意 Webhook/Email 目标。若要把密钥分发给多个业务系统，请同时设置 `NOTIFY_SEND_API_KEY`，业务系统只使用发送密钥；发送密钥必须与管理员密钥不同。发送密钥只能发送通知，不能查询通知列表、通知详情或管理渠道；发送接口会直接返回最终投递结果，重试时配合 `Idempotency-Key` 获取首次结果。需要查询历史记录时请使用管理员密钥。可以用 `NOTIFY_SEND_ALLOWED_CHANNELS` 把发送密钥限制在指定渠道，未列出的渠道会返回 `403`。
+> 安全提示：只设置 `NOTIFY_API_KEY` 时，该密钥同时拥有渠道管理权限，可以创建任意 Webhook/Email 目标。若要把密钥分发给多个业务系统，请同时设置 `NOTIFY_SEND_API_KEY`，业务系统只使用发送密钥；发送密钥必须与管理员密钥不同。发送密钥只能调用 `POST /notifications` 和 `GET /send/channels`，不能查询通知列表、通知详情或管理渠道；发送接口会直接返回最终投递结果，重试时配合 `Idempotency-Key` 获取首次结果。需要查询历史记录时请使用管理员密钥。可以用 `NOTIFY_SEND_ALLOWED_CHANNELS` 把发送密钥限制在指定渠道，未列出的渠道会返回 `403`。
 
 限流按管理员密钥和发送密钥分别计数；未通过鉴权的请求直接返回 `401`，不进入限流桶，因此无法通过伪造 API Key 消耗或撑大限流状态。同一 IP 持续失败会触发独立的鉴权失败限流（`NOTIFY_AUTH_FAILURE_LIMIT`），返回 `429`；有效密钥不会被该限制误伤。鉴权失败和渠道变更会写入审计日志（不含密钥和渠道配置）。只有配置了 `NOTIFY_TRUSTED_PROXIES`，服务才会采信反向代理传入的 `X-Forwarded-For`，否则访问日志使用直连地址。
 
@@ -298,7 +306,7 @@ CI 配置位于 `.github/workflows/ci.yml`：push 和 PR 会运行 `gofmt`、`go
 
 - 使用独立项目名 `notify-hub-e2e`、随机宿主机端口和临时数据目录，不影响正在运行的 `notify-hub`
 - 启动隔离的容器、Mock Webhook 和 Mock SMTP 服务
-- 验证鉴权、发送密钥权限、幂等键、渠道 CRUD、多渠道投递、Webhook/邮件实际投递、查询筛选、分页和请求限制
+- 验证鉴权、发送密钥权限、可用渠道查询、幂等键、必填渠道校验、渠道 CRUD、多渠道投递、Webhook/邮件实际投递、查询筛选、分页和请求限制
 - 结束后自动删除测试容器和临时目录
 
 ```bash

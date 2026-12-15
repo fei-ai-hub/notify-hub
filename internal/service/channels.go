@@ -37,6 +37,25 @@ func (s *Service) ListChannels(ctx context.Context) ([]model.Channel, error) {
 	return s.store.ListChannels(ctx)
 }
 
+// ListSupportedChannels returns enabled channels that may be targeted with the
+// optional allowed ID/name list. An empty allowlist means every enabled
+// channel is supported.
+func (s *Service) ListSupportedChannels(ctx context.Context, allowed []string) ([]model.Channel, error) {
+	all, err := s.store.ListChannels(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list channels: %w", err)
+	}
+	allowedSet := buildAllowedChannelSet(allowed)
+	supported := make([]model.Channel, 0, len(all))
+	for i := range all {
+		if !all[i].Enabled || !channelAllowed(&all[i], allowedSet) {
+			continue
+		}
+		supported = append(supported, all[i])
+	}
+	return supported, nil
+}
+
 // GetChannel returns one channel.
 func (s *Service) GetChannel(ctx context.Context, id string) (*model.Channel, error) {
 	return s.store.GetChannel(ctx, id)
