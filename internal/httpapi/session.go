@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
+	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -46,7 +48,7 @@ func (h *Handlers) login(c *gin.Context) {
 		return
 	}
 	var req loginRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := decodeStrictJSON(c, &req); err != nil {
 		writeBindError(c, err)
 		return
 	}
@@ -139,7 +141,7 @@ func (h *Handlers) changePassword(c *gin.Context) {
 		return
 	}
 	var req changePasswordRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := decodeStrictJSON(c, &req); err != nil {
 		writeBindError(c, err)
 		return
 	}
@@ -265,6 +267,25 @@ func (h *Handlers) clearSessionCookie(c *gin.Context) {
 func isJSONContentType(value string) bool {
 	mediaType, _, err := mime.ParseMediaType(value)
 	return err == nil && strings.EqualFold(mediaType, "application/json")
+}
+
+// decodeStrictJSON rejects unknown fields and trailing JSON values. Login and
+// password change are unauthenticated/CSRF-sensitive JSON endpoints, so they
+// should not accept loosely shaped bodies.
+func decodeStrictJSON(c *gin.Context, dst any) error {
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("request body must contain a single JSON object")
+		}
+		return err
+	}
+	return nil
 }
 
 func (h *Handlers) requestIsHTTPS(c *gin.Context) bool {

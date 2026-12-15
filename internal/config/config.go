@@ -92,6 +92,9 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	if adminPassword == "" && strings.TrimSpace(os.Getenv("NOTIFY_ADMIN_PASSWORD_FILE")) != "" {
+		return Config{}, fmt.Errorf("NOTIFY_ADMIN_PASSWORD_FILE must not be empty")
+	}
 	usingDefaultAdminPassword := false
 	if adminPassword == "" {
 		adminPassword = DefaultAdminPassword

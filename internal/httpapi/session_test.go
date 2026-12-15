@@ -60,6 +60,50 @@ func sessionRequest(t *testing.T, client *http.Client, method, url string, body 
 	return resp, data
 }
 
+func sessionRawRequest(t *testing.T, client *http.Client, method, url, contentType, body string) (*http.Response, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(method, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("request %s %s: %v", method, url, err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	return resp, data
+}
+
+func TestLoginRequiresJSONAndRejectsLooseBody(t *testing.T) {
+	api := newTestAPI(t)
+	client := newSessionTestClient(t)
+
+	resp, data := sessionRawRequest(t, client, http.MethodPost, api.baseURL+"/api/v1/session",
+		"text/plain", `{"username":"admin","password":"notify-hub"}`)
+	if resp.StatusCode != http.StatusUnsupportedMediaType || errorCode(t, data) != "unsupported_media_type" {
+		t.Fatalf("text/plain login = %d %s", resp.StatusCode, data)
+	}
+
+	resp, data = sessionRawRequest(t, client, http.MethodPost, api.baseURL+"/api/v1/session",
+		"application/json", `{"username":"admin","password":"notify-hub"} {}`)
+	if resp.StatusCode != http.StatusBadRequest || errorCode(t, data) != "invalid_request" {
+		t.Fatalf("trailing JSON login = %d %s", resp.StatusCode, data)
+	}
+
+	resp, data = sessionRawRequest(t, client, http.MethodPost, api.baseURL+"/api/v1/session",
+		"application/json", `{"username":"admin","password":"notify-hub","extra":true}`)
+	if resp.StatusCode != http.StatusBadRequest || errorCode(t, data) != "invalid_request" {
+		t.Fatalf("unknown field login = %d %s", resp.StatusCode, data)
+	}
+}
+
 func errorCode(t *testing.T, data []byte) string {
 	t.Helper()
 	var body struct {

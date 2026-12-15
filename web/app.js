@@ -1324,7 +1324,7 @@
       }
       return;
     }
-    if (newPassword.length < 12) {
+    if (new TextEncoder().encode(newPassword).length < 12) {
       const errorEl = byId('change-password-error');
       if (errorEl) {
         errorEl.textContent = '新密码至少需要 12 个字符';
@@ -1360,7 +1360,13 @@
     try {
       await apiRequest('/session', { method: 'DELETE' });
     } catch (err) {
-      // Clear the local view even if the session is already gone.
+      if (err.status === 401) {
+        clearSession('');
+        showToast('会话已失效', 'info');
+        return;
+      }
+      showToast(err.message || '退出登录失败', 'error');
+      return;
     }
     clearSession('');
     showToast('已退出登录', 'info');

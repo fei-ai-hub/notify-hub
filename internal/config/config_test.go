@@ -433,3 +433,18 @@ func TestLoadRejectsMissingKeyFile(t *testing.T) {
 		t.Fatalf("error = %v, want read NOTIFY_API_KEY_FILE", err)
 	}
 }
+
+func TestLoadRejectsEmptyAdminPasswordFile(t *testing.T) {
+	clearConfigEnv(t)
+	t.Setenv("NOTIFY_API_KEY", testAdminKey)
+	passwordFile := filepath.Join(t.TempDir(), "empty-password")
+	if err := os.WriteFile(passwordFile, nil, 0o600); err != nil {
+		t.Fatalf("write empty password file: %v", err)
+	}
+	t.Setenv("NOTIFY_ADMIN_PASSWORD_FILE", passwordFile)
+
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "NOTIFY_ADMIN_PASSWORD_FILE must not be empty") {
+		t.Fatalf("error = %v, want empty password file error", err)
+	}
+}
