@@ -36,9 +36,6 @@ func run() error {
 	logger := newLogger(cfg)
 	slog.SetDefault(logger)
 
-	if cfg.AdminAPIKey == "" {
-		logger.Warn("NOTIFY_API_KEY/NOTIFY_ADMIN_API_KEY is not set; API authentication is disabled")
-	}
 	if cfg.SendAPIKey != "" {
 		logger.Info("send-only API key is enabled")
 	}

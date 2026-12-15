@@ -1,0 +1,48 @@
+# notify-hub 项目 AI 协作约定
+
+本文件补充组织规约，优先级低于 `fei-ai-hub/ai-develop` 中的组织级约定。
+
+## 会话启动
+
+- 每次新会话或新任务开始时执行 `/home/xpf/.config/opencode/sync-skills.sh`，同步组织技能和文档；同步失败必须报告，不得静默跳过。
+- 修改共享技能仓库 `fei-ai-hub/ai-develop` 前必须取得用户明确确认。
+
+## 项目概览
+
+- 统一通知网关：HTTP API 接收通知，投递到 Webhook、SMTP 邮件或本地日志渠道，SQLite 记录通知与投递结果。
+- 入口：`cmd/notify-hub`；业务代码：`internal/`；API 文档：`docs/api.md`；设计说明：`docs/design.md`；部署运维：`docs/operations.md`。
+- 版本：`v0.1.0`。版本号由 `Makefile` / Compose build arg `VERSION` 注入。
+
+## 开发命令
+
+```bash
+make check          # gofmt + go vet + go test
+make test-race      # 竞态检测
+make vulncheck      # govulncheck
+make test-e2e       # 使用现有 notify-hub:e2e 镜像运行 E2E
+make test-e2e-build # 从当前源码构建后运行 E2E
+```
+
+- Go 版本固定为 `go.mod` 中的 `1.27.5`。
+- 修复 bug 时先补能复现问题的测试。
+- 不提交 `.env`、`data/`、`bin/`、SQLite 文件或测试生成的 `__pycache__`。
+
+## 部署红线
+
+- 生产部署只使用 `compose.yaml`，镜像必须是 `ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z`。
+- 部署节点只执行 `docker compose pull && docker compose up -d`。禁止 `git clone`、`docker build`、`docker compose build`、`--build` 或项目构建脚本。
+- 本地开发使用 `compose.dev.yaml` 覆盖文件或 `make up`，不得把 `build:` 加回生产 `compose.yaml`。
+- 持久化数据必须 bind mount 到宿主机目录，默认 `/srv/notify-hub/data`，通过 `NOTIFY_DATA_DIR` 覆盖。禁止命名卷和匿名卷。
+- 数据目录属主为容器用户 `10001:10001`。
+- 发布使用组织 reusable workflow `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main`，发布 `vX.Y.Z` annotated tag 和 GitHub Release。
+
+## 安全约定
+
+- API Key 至少 32 字符；管理员密钥和发送密钥必须不同。支持 `NOTIFY_API_KEY_FILE` / `NOTIFY_SEND_API_KEY_FILE`。
+- 不在日志、错误响应、测试输出中打印密钥、邮件密码或 Webhook 鉴权头。
+- Webhook 默认拒绝私网、回环和链路本地目标；确需访问内网时显式配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`。
+- 修改鉴权、限流、请求体限制、SSRF 策略时必须同步更新测试和文档。
+
+## 已知偏离（待组织确认）
+
+- 渠道配置（邮件密码、Webhook 自定义鉴权头）目前以明文存储在 SQLite 中。现有单实例设计依赖宿主机文件权限和 API Key 保护数据库；加密存储或外部 secret 引用尚未实现。新增相关功能时必须重新评估，并在发布说明中提示该风险。

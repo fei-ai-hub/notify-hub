@@ -4,7 +4,7 @@
 
 ## 鉴权
 
-除 `GET /healthz` 和 `GET /readyz` 外，所有接口都需要 API Key。支持两种请求头：
+`GET /healthz` 和 `GET /readyz` 不需要鉴权，其余接口（包括 `GET /metrics`）都需要 API Key。管理员密钥至少 32 字符，可在启动时通过 `NOTIFY_API_KEY` / `NOTIFY_API_KEY_FILE` 或 `NOTIFY_ADMIN_API_KEY` / `NOTIFY_ADMIN_API_KEY_FILE` 提供。支持两种请求头：
 
 ```http
 X-API-Key: <NOTIFY_API_KEY>
@@ -68,6 +68,20 @@ Authorization: Bearer <NOTIFY_API_KEY>
 ```json
 {"status": "ready"}
 ```
+
+## 指标
+
+### `GET /metrics`
+
+需要管理员密钥，输出 Prometheus 文本格式。该接口不经过业务限流，发送密钥访问返回 `403`。
+
+主要指标：
+
+- `notify_hub_http_requests_total{method,route,status}`
+- `notify_hub_http_request_duration_seconds{method,route}`
+- `notify_hub_notifications_total{status}`
+- `notify_hub_deliveries_total{type,status}`
+- `notify_hub_deliveries_in_flight`
 
 ## 渠道
 

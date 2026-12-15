@@ -1,0 +1,92 @@
+# notify-hub 设计说明
+
+## 1. 目标
+
+notify-hub 是一个单进程通知网关：业务系统调用一个 HTTP API，把同一条通知并发投递到多个渠道，并保留可查询的发送记录。
+
+非目标：多租户、跨实例队列、自动重试、可视化前端（当前均未实现）。
+
+## 2. 组件
+
+```text
+cmd/notify-hub       启动、配置加载、信号处理、优雅停机
+internal/config      环境变量解析与启动校验
+internal/httpapi     Gin 路由、鉴权、限流、请求体限制、指标中间件
+internal/service     通知编排、幂等、并发投递、保留清理
+internal/channel     Webhook / SMTP / 日志渠道与 SSRF 策略
+internal/store       SQLite 连接、迁移、查询与恢复
+internal/model       领域模型与状态枚举
+internal/metrics     Prometheus 指标定义
+```
+
+依赖方向：`httpapi -> service -> channel/store -> model`。`cmd` 只做组装。
+
+## 3. 发送流程
+
+1. 校验标题、内容、严重级别、metadata、渠道数量和幂等键。
+2. 如果带 `Idempotency-Key`，先查已有记录；内容指纹一致则直接返回，不一致返回 `409`。
+3. 解析目标渠道：显式 ID/名称，或所有启用渠道；发送密钥还会受 `NOTIFY_SEND_ALLOWED_CHANNELS` 限制。
+4. 在一个事务中写入 `processing` 通知和 `pending` 投递记录。
+5. 并发调用各渠道，受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 限制，整体受 `NOTIFY_DISPATCH_TIMEOUT` 限制。
+6. 每个投递结果写回 `success` / `failed`，最后汇总通知状态：
+   - 全部成功：`success`
+   - 部分成功：`partial`
+   - 全部失败：`failed`
+7. 重新读取通知并返回最终结果。
+
+请求取消不会中断已经开始的落库；投递使用 `context.WithoutCancel` 加独立超时，避免客户端断开导致记录停在中间状态。
+
+## 4. 状态机
+
+通知：
+
+```text
+processing -> success
+           -> partial
+           -> failed
+```
+
+投递：
+
+```text
+pending -> success
+        -> failed
+```
+
+进程异常退出后，下次启动的 `RecoverInterrupted` 会把遗留的 `processing` 通知收尾，未完成的 `pending` 投递标记为失败，不会自动重发。
+
+## 5. 幂等
+
+- 幂等键唯一，按标题、内容、严重级别、metadata 和目标渠道列表生成 SHA-256 指纹。
+- 渠道顺序和重复项会先归一化，因此同一组目标换顺序仍可重放。
+- 过期清理会删除对应幂等键；超期后用同一 key 重试会被视为新请求。
+
+## 6. 安全边界
+
+- 鉴权：管理员密钥和可选的发送密钥，使用 SHA-256 摘要和恒定时间比较；密钥至少 32 字符。
+- 限流：鉴权通过后按鉴权范围使用令牌桶；鉴权失败按客户端 IP 单独计数。
+- 请求体：`/api/v1` 限制 1 MiB，并拒绝未知 JSON 字段。
+- 代理：只有配置 `NOTIFY_TRUSTED_PROXIES` 时才信任 `X-Forwarded-For`。
+- SSRF：Webhook 默认只允许公网目标。配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 后，只允许列表中的主机、域名、IP 或 CIDR，并允许这些目标访问内网。未配置白名单时，DNS 解析和拨号阶段都会拒绝私网、回环、链路本地和组播地址，拨号直接使用校验后的 IP，降低 DNS rebinding 风险。
+- 渠道密钥：API 响应中隐藏邮件密码和 Webhook 头值；数据库中仍是明文，详见 `AGENTS.md` 的已知偏离。
+
+## 7. 指标与健康检查
+
+- `/healthz`：进程存活，无需鉴权。
+- `/readyz`：SQLite 可 ping，无需鉴权，Compose healthcheck 使用。
+- `/metrics`：Prometheus 格式，需要管理员密钥，不经过业务限流。
+- 指标前缀 `notify_hub_`，包括 HTTP 请求计数/延迟、通知结果、投递结果和进行中的投递数。路由标签使用 Gin 路由模板，避免原始 URL 造成高基数。
+
+## 8. 持久化与部署
+
+- SQLite 使用 WAL 模式，单实例部署。
+- 生产只运行 GHCR 上发布的固定版本镜像；数据 bind mount 到宿主机目录，禁止命名卷。
+- 容器以 UID/GID `10001` 非 root 运行，根文件系统只读，`/data` 可写，`/tmp` 使用 tmpfs。
+- 容器加固：`cap_drop: ALL`、`no-new-privileges`、PID/内存/CPU 限制和日志轮转。
+
+## 9. 已知取舍
+
+- 同步发送，请求等待所有渠道完成；慢渠道会占用请求和并发槽位。
+- 单进程内存限流，多副本需要外部共享限流。
+- 不做自动重试，失败记录供人工或上游重试。
+- 渠道配置明文落库，依赖宿主机访问控制；后续可引入加密或外部 secret 引用。

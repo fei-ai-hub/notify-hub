@@ -1,9 +1,10 @@
 APP     := notify-hub
-VERSION ?= 0.1.0
+VERSION ?= v0.1.0
 GO      ?= go
 PYTHON  ?= python3
+COMPOSE  = docker compose -f compose.yaml -f compose.dev.yaml
 
-.PHONY: build run test test-race fmt vet vulncheck check test-e2e test-e2e-build docker-build up down logs clean
+.PHONY: build run test test-race fmt vet vulncheck check test-e2e test-e2e-build docker-build up deploy down logs clean
 
 build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o bin/$(APP) ./cmd/notify-hub
@@ -24,7 +25,7 @@ vet:
 	$(GO) vet ./...
 
 vulncheck:
-	$(GO) run golang.org/x/vuln/cmd/govulncheck@latest ./...
+	$(GO) run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
 check: fmt vet test
 
@@ -35,16 +36,22 @@ test-e2e-build:
 	$(PYTHON) scripts/e2e_test.py --build
 
 docker-build:
-	docker compose build
+	$(COMPOSE) build
 
+# 本地开发：允许从源码构建镜像。
 up:
-	docker compose up -d --build
+	$(COMPOSE) up -d --build
+
+# 生产部署：只拉取 GHCR 上已发布的固定版本镜像，禁止本地构建。
+deploy:
+	docker compose pull
+	docker compose up -d
 
 down:
-	docker compose down
+	$(COMPOSE) down
 
 logs:
-	docker compose logs -f --tail=100
+	$(COMPOSE) logs -f --tail=100
 
 clean:
 	rm -rf bin

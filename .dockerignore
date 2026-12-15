@@ -4,6 +4,7 @@ bin
 data
 .env
 scripts
+compose.dev.yaml
 compose.e2e.yaml
 *.db
 *.db-shm

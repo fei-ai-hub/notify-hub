@@ -32,8 +32,8 @@ type Registry struct {
 	webhookPolicy *webhookHostPolicy
 }
 
-// NewRegistry builds a registry with all built-in senders and no webhook host
-// restrictions.
+// NewRegistry builds a registry with all built-in senders and the default
+// webhook policy: public HTTP(S) targets only.
 func NewRegistry(logger *slog.Logger) *Registry {
 	registry, err := NewRegistryWithPolicy(logger, nil)
 	if err != nil {
@@ -44,7 +44,8 @@ func NewRegistry(logger *slog.Logger) *Registry {
 }
 
 // NewRegistryWithPolicy builds a registry whose webhook sender only accepts
-// hosts matching the optional allowlist.
+// hosts matching the optional allowlist. Without an allowlist, public hosts are
+// allowed and private or reserved addresses are rejected.
 func NewRegistryWithPolicy(logger *slog.Logger, webhookAllowedHosts []string) (*Registry, error) {
 	if logger == nil {
 		logger = slog.Default()

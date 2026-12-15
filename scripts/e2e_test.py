@@ -9,7 +9,7 @@ mocks.
 Requirements:
     - Docker Engine with Docker Compose v2
     - Python 3.8+
-    - notify-hub:0.1.0 image, or pass --build
+    - notify-hub:e2e image, or pass --build
 
 Examples:
     python3 scripts/e2e_test.py
@@ -38,7 +38,7 @@ from socketserver import StreamRequestHandler, ThreadingTCPServer
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = "notify-hub-e2e"
-IMAGE = "notify-hub:0.1.0"
+IMAGE = "notify-hub:e2e"
 
 PROXY_VARS = (
     "http_proxy",
@@ -809,7 +809,7 @@ def build_image(env):
 
 def compose_down(env):
     run_command(
-        compose_command() + ["down", "-v", "--remove-orphans"],
+        compose_command() + ["down", "--remove-orphans"],
         env,
         check=False,
         capture=True,
@@ -843,12 +843,12 @@ def parse_args():
     parser.add_argument(
         "--build",
         action="store_true",
-        help="先重新构建 notify-hub:0.1.0 镜像再测试",
+        help="先重新构建 notify-hub:e2e 镜像再测试",
     )
     parser.add_argument(
         "--keep",
         action="store_true",
-        help="测试结束后保留容器、卷和 Mock 日志，便于排查问题",
+        help="测试结束后保留容器、临时数据目录和 Mock 日志，便于排查问题",
     )
     parser.add_argument(
         "--timeout",
@@ -872,6 +872,12 @@ def main():
         return 1
 
     mock_dir = Path(tempfile.mkdtemp(prefix="notify-hub-e2e-"))
+    data_dir = mock_dir / "data"
+    data_dir.mkdir()
+    # The container runs as UID/GID 10001. The temporary e2e directory is
+    # disposable, so world-writable is acceptable here; production docs require
+    # chown 10001:10001 instead.
+    os.chmod(data_dir, 0o777)
     api_key = secrets.token_hex(24)
     send_key = secrets.token_hex(24)
     api_port = free_port()
@@ -881,6 +887,8 @@ def main():
         {
             "NOTIFY_API_KEY": api_key,
             "NOTIFY_SEND_API_KEY": send_key,
+            "NOTIFY_BIND_ADDR": "127.0.0.1",
+            "NOTIFY_DATA_DIR": str(data_dir),
             "NOTIFY_PORT": str(api_port),
             "NOTIFY_LOG_FORMAT": "json",
             "NOTIFY_LOG_LEVEL": "info",
@@ -923,7 +931,7 @@ def main():
             print(f"    日志: {mock_dir}")
             print(
                 "    清理: docker compose -p notify-hub-e2e "
-                f"-f {ROOT / 'compose.yaml'} -f {ROOT / 'compose.e2e.yaml'} down -v"
+                f"-f {ROOT / 'compose.yaml'} -f {ROOT / 'compose.e2e.yaml'} down"
             )
 
     return 0 if success else 1

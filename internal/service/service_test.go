@@ -41,7 +41,11 @@ func newTestServiceWithLimit(t *testing.T, dispatchTimeout time.Duration, maxCon
 	})
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	svc := service.New(st, channel.NewRegistry(logger), logger, dispatchTimeout, maxConcurrent)
+	registry, err := channel.NewRegistryWithPolicy(logger, []string{"127.0.0.1"})
+	if err != nil {
+		t.Fatalf("build channel registry: %v", err)
+	}
+	svc := service.New(st, registry, logger, dispatchTimeout, maxConcurrent)
 	return svc, st
 }
 

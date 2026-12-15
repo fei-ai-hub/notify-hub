@@ -1,0 +1,140 @@
+# notify-hub 部署与运维
+
+## 1. 部署前提
+
+- Docker Engine + Docker Compose v2
+- 能访问 `ghcr.io/fei-ai-hub/notify-hub`
+- 生产数据目录，例如 `/srv/notify-hub/data`
+- 至少 32 字符的 `NOTIFY_API_KEY`
+
+生产节点**只拉取已发布镜像**，不允许 `git clone`、`docker build`、`docker compose build`、`docker compose up --build` 或调用项目构建脚本。镜像拉取失败时停止部署并原样报告错误，不得改用本地构建或其他 registry。
+
+## 2. 首次部署
+
+```bash
+# 1. 准备配置
+cp .env.example .env
+chmod 600 .env
+# 编辑 .env：
+#   NOTIFY_API_KEY=<至少 32 字符的随机值>
+#   NOTIFY_DATA_DIR=/srv/notify-hub/data
+#   NOTIFY_BIND_ADDR=127.0.0.1
+
+# 2. 准备数据目录（容器内 UID/GID 为 10001:10001）
+sudo mkdir -p /srv/notify-hub/data
+sudo chown 10001:10001 /srv/notify-hub/data
+sudo chmod 700 /srv/notify-hub/data
+
+# 3. 拉取并启动固定版本镜像
+docker compose pull
+docker compose up -d
+docker compose ps
+curl http://127.0.0.1:8080/readyz
+```
+
+镜像 tag 写在 `compose.yaml` 中，例如：
+
+```yaml
+image: ghcr.io/fei-ai-hub/notify-hub:v0.1.0
+```
+
+不要使用 `latest`，也不要省略 tag。
+
+## 3. 配置密钥
+
+推荐把密钥放入文件，并通过只读 bind mount 或 Docker secret 提供给容器：
+
+```dotenv
+NOTIFY_API_KEY_FILE=/run/secrets/notify_api_key
+# NOTIFY_SEND_API_KEY_FILE=/run/secrets/notify_send_api_key
+```
+
+应用会读取文件内容并去掉首尾空白。`NOTIFY_API_KEY` 与 `NOTIFY_API_KEY_FILE` 不能同时设置；管理员密钥和发送密钥必须不同且至少 32 字符。
+
+## 4. 升级
+
+```bash
+# 1. 备份数据目录
+sudo tar -C /srv/notify-hub -czf /srv/notify-hub/backup-$(date +%Y%m%d-%H%M%S).tar.gz data
+
+# 2. 修改 compose.yaml 中的固定 tag，例如 v0.1.0 -> v0.2.0
+# 3. 拉取并滚动重建
+docker compose pull
+docker compose up -d
+
+# 4. 验证
+docker compose ps
+curl http://127.0.0.1:8080/readyz
+docker compose logs --tail=100 notify-hub
+```
+
+升级只允许修改固定 tag，然后 `pull` + `up -d`，不得在部署节点重新构建。
+
+## 5. 回滚
+
+1. 把 `compose.yaml` 中的镜像 tag 改回上一个固定版本。
+2. `docker compose pull && docker compose up -d`。
+3. 如果数据库迁移不兼容，停止容器并用升级前的备份恢复数据目录，再启动旧版本。
+4. 检查 `/readyz`、日志和关键发送链路。
+
+tag 一旦发布不可移动；不要删除或重打已发布 tag。
+
+## 6. 备份与恢复
+
+数据目录是纯 bind mount，直接对宿主机目录操作，不需要 `docker volume` 导出。
+
+```bash
+# 备份（建议先停止写入）
+docker compose stop notify-hub
+sudo tar -C /srv/notify-hub -czf /srv/notify-hub/backup-$(date +%Y%m%d-%H%M%S).tar.gz data
+docker compose start notify-hub
+
+# 恢复
+docker compose stop notify-hub
+sudo tar -C /srv/notify-hub -xzf /srv/notify-hub/backup-YYYYmmdd-HHMMSS.tar.gz
+sudo chown -R 10001:10001 /srv/notify-hub/data
+docker compose start notify-hub
+```
+
+SQLite 使用 WAL 模式，运行中复制文件可能丢失未检查点的数据；优先停容器后打包整个目录。恢复后必须验证 `/readyz` 和一次测试通知。
+
+## 7. 日志、健康检查与指标
+
+```bash
+docker compose logs -f --tail=100 notify-hub
+curl http://127.0.0.1:8080/healthz
+curl http://127.0.0.1:8080/readyz
+curl -H "X-API-Key: $NOTIFY_API_KEY" http://127.0.0.1:8080/metrics
+```
+
+- `/healthz`、`/readyz` 不需要鉴权。
+- `/metrics` 需要管理员密钥，Prometheus 指标前缀为 `notify_hub_`。
+- 日志驱动已配置轮转（`10m` x `3`），长期审计请另接日志系统。
+
+## 8. 发布流程
+
+1. 在 `main` 上通过 CI（格式、vet、race、govulncheck、E2E）。
+2. 打 annotated tag：
+   ```bash
+   git tag -a v0.1.0 -m "notify-hub v0.1.0"
+   git push origin v0.1.0
+   ```
+3. 创建并发布 GitHub Release（非 draft、非 prerelease）。
+4. 组织 reusable workflow 发布 `ghcr.io/fei-ai-hub/notify-hub:v0.1.0` 和 `latest`，并校验包可见性。
+5. 在未登录 GHCR 的环境验证匿名拉取：
+   ```bash
+   DOCKER_CONFIG=$(mktemp -d) docker pull ghcr.io/fei-ai-hub/notify-hub:v0.1.0
+   ```
+6. 生产只部署固定版本 tag，不部署 `latest`。
+
+## 9. 常见故障
+
+| 现象 | 排查 |
+| --- | --- |
+| `docker compose pull` 返回 401/403 | 检查 GHCR 包可见性和部署节点登录凭据；不要改为本地构建 |
+| tag 不存在 | 检查 Release 是否成功、tag 是否以 `v` 开头 |
+| 容器启动即退出 | 查看日志；通常是 API Key 缺失、短于 32 字符或密钥文件不可读 |
+| `/readyz` 返回 503 | 检查数据目录权限是否为 `10001:10001` 且可写 |
+| 容器无法写数据库 | bind mount 目录属主/权限错误；不要改成命名卷绕过 |
+| Webhook 返回私网地址被拒绝 | 如确需访问内网，把目标主机/IP/CIDR 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` |
+| 指标 401 | `/metrics` 只接受管理员密钥，发送密钥无效 |

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/net/http/httpguts"
@@ -108,7 +109,27 @@ func (cfg webhookConfig) checkRedirect(req *http.Request, _ []*http.Request) err
 
 // WebhookSender posts the notification as JSON to an HTTP endpoint.
 type WebhookSender struct {
-	policy *webhookHostPolicy
+	policy    *webhookHostPolicy
+	once      sync.Once
+	transport *http.Transport
+}
+
+func (s *WebhookSender) client(timeout time.Duration) *http.Client {
+	s.once.Do(func() {
+		s.transport = &http.Transport{
+			// The SSRF policy must see the real target, so webhook traffic does
+			// not inherit process-wide HTTP proxy settings.
+			Proxy:                 nil,
+			DialContext:           s.policy.dialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          32,
+			MaxIdleConnsPerHost:   4,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: time.Second,
+		}
+	})
+	return &http.Client{Timeout: timeout, Transport: s.transport}
 }
 
 type webhookPayload struct {
@@ -157,7 +178,7 @@ func (s *WebhookSender) Send(ctx context.Context, raw json.RawMessage, msg Messa
 		req.Header.Set("User-Agent", "notify-hub")
 	}
 
-	client := &http.Client{Timeout: time.Duration(cfg.TimeoutSeconds) * time.Second}
+	client := s.client(time.Duration(cfg.TimeoutSeconds) * time.Second)
 	if !cfg.FollowRedirects {
 		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 			return fmt.Errorf("webhook redirects are disabled; set follow_redirects to true to allow them")

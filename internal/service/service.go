@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 
 	"notify-hub/internal/channel"
+	"notify-hub/internal/metrics"
 	"notify-hub/internal/model"
 	"notify-hub/internal/store"
 )
@@ -207,6 +208,8 @@ func (s *Service) dispatch(ctx context.Context, notification *model.Notification
 		wg.Add(1)
 		go func(index int) {
 			defer wg.Done()
+			metrics.DeliveriesInFlight.Inc()
+			defer metrics.DeliveriesInFlight.Dec()
 
 			target := channels[index]
 			delivery := &deliveries[index]
@@ -246,6 +249,7 @@ func (s *Service) dispatch(ctx context.Context, notification *model.Notification
 			delivery.Status = status
 			delivery.Error = errorMessage
 			delivery.FinishedAt = &finishedAt
+			metrics.DeliveriesTotal.WithLabelValues(string(target.Type), string(status)).Inc()
 
 			if err := s.persistDeliveryResult(baseCtx, delivery.ID, status, errorMessage, finishedAt); err != nil {
 				s.logger.Error("persist delivery result failed",
@@ -270,6 +274,7 @@ func (s *Service) dispatch(ctx context.Context, notification *model.Notification
 	finishedAt := s.now().UTC()
 	notification.Status = status
 	notification.FinishedAt = &finishedAt
+	metrics.NotificationsTotal.WithLabelValues(string(status)).Inc()
 
 	if err := s.store.UpdateNotificationResult(baseCtx, notification.ID, status, finishedAt); err != nil {
 		s.logger.Error("persist notification result failed",

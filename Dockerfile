@@ -12,7 +12,7 @@ COPY . .
 
 ARG TARGETOS=linux
 ARG TARGETARCH
-ARG VERSION=0.1.0
+ARG VERSION=v0.1.0
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     GOOS=$TARGETOS GOARCH=$TARGETARCH \
@@ -36,6 +36,5 @@ ENV GIN_MODE=release \
     NOTIFY_DB_PATH=/data/notify-hub.db
 
 EXPOSE 8080
-VOLUME ["/data"]
 
 ENTRYPOINT ["/app/notify-hub"]

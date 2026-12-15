@@ -139,6 +139,29 @@ func TestHealthAndAuthentication(t *testing.T) {
 	}
 }
 
+func TestMetricsRequireAdminKey(t *testing.T) {
+	api := newTestAPI(t)
+
+	// Generate at least one sample so the custom counter appears in the output.
+	resp, _ := api.doWithKey(http.MethodGet, "/healthz", nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("healthz status = %d, want 200", resp.StatusCode)
+	}
+
+	resp, _ = api.doWithKey(http.MethodGet, "/metrics", nil, "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated metrics status = %d, want 401", resp.StatusCode)
+	}
+
+	resp, data := api.doWithKey(http.MethodGet, "/metrics", nil, testAPIKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("metrics status = %d, body = %s", resp.StatusCode, data)
+	}
+	if !strings.Contains(string(data), "notify_hub_http_requests_total") {
+		t.Fatalf("metrics output missing notify_hub_http_requests_total:\n%s", data)
+	}
+}
+
 func TestNotificationFlow(t *testing.T) {
 	api := newTestAPI(t)
 

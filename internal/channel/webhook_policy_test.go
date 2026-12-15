@@ -2,6 +2,7 @@ package channel
 
 import (
 	"encoding/json"
+	"net"
 	"testing"
 
 	"notify-hub/internal/model"
@@ -81,5 +82,68 @@ func TestRegistryValidatesWebhookHostPolicyAtCreation(t *testing.T) {
 	}
 	if err := registry.ValidateConfig(model.ChannelTypeWebhook, json.RawMessage(`{"url":"https://other.example.com/x"}`)); err == nil {
 		t.Fatal("config outside the allowlist was accepted")
+	}
+}
+
+func TestWebhookPolicyBlocksPrivateTargetsByDefault(t *testing.T) {
+	registry, err := NewRegistryWithPolicy(nil, nil)
+	if err != nil {
+		t.Fatalf("NewRegistryWithPolicy() error = %v", err)
+	}
+	for _, raw := range []string{
+		`{"url":"http://127.0.0.1/hook"}`,
+		`{"url":"http://[::1]/hook"}`,
+		`{"url":"http://169.254.169.254/latest/meta-data"}`,
+		`{"url":"http://10.0.0.5/hook"}`,
+		`{"url":"http://192.168.1.10/hook"}`,
+	} {
+		if err := registry.ValidateConfig(model.ChannelTypeWebhook, json.RawMessage(raw)); err == nil {
+			t.Errorf("private target %s was accepted without an allowlist", raw)
+		}
+	}
+	if err := registry.ValidateConfig(model.ChannelTypeWebhook, json.RawMessage(`{"url":"https://example.com/hook"}`)); err != nil {
+		t.Fatalf("public hostname rejected: %v", err)
+	}
+}
+
+func TestWebhookPolicyAllowsExplicitPrivateTargets(t *testing.T) {
+	registry, err := NewRegistryWithPolicy(nil, []string{"127.0.0.1", "10.0.0.0/8"})
+	if err != nil {
+		t.Fatalf("NewRegistryWithPolicy() error = %v", err)
+	}
+	for _, raw := range []string{
+		`{"url":"http://127.0.0.1/hook"}`,
+		`{"url":"http://10.1.2.3/hook"}`,
+	} {
+		if err := registry.ValidateConfig(model.ChannelTypeWebhook, json.RawMessage(raw)); err != nil {
+			t.Errorf("allowlisted target %s rejected: %v", raw, err)
+		}
+	}
+}
+
+func TestWebhookPolicyResolvesPrivateNamesAtDialTime(t *testing.T) {
+	policy, err := newWebhookHostPolicy(nil)
+	if err != nil {
+		t.Fatalf("newWebhookHostPolicy() error = %v", err)
+	}
+	for _, address := range []string{"127.0.0.1:8080", "localhost:8080", "[::1]:8080"} {
+		if _, err := policy.dialContext(t.Context(), "tcp", address); err == nil {
+			t.Errorf("dialContext(%q) error = nil, want private-address rejection", address)
+		}
+	}
+}
+
+func TestIsPublicIP(t *testing.T) {
+	public := []string{"8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"}
+	private := []string{"127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.0.1", "169.254.1.1", "::1", "fc00::1", "fe80::1", "0.0.0.0"}
+	for _, raw := range public {
+		if !isPublicIP(net.ParseIP(raw)) {
+			t.Errorf("isPublicIP(%s) = false, want true", raw)
+		}
+	}
+	for _, raw := range private {
+		if isPublicIP(net.ParseIP(raw)) {
+			t.Errorf("isPublicIP(%s) = true, want false", raw)
+		}
 	}
 }

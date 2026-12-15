@@ -1,16 +1,21 @@
 package channel
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"strings"
+	"time"
 )
 
-// webhookHostPolicy restricts webhook targets to an operator-provided host
-// allowlist. Entries can be exact hostnames, *.example.com wildcards, IP
-// addresses or CIDR ranges. Ports are ignored; the URL hostname is compared.
+// webhookHostPolicy restricts webhook targets. When the operator provides an
+// allowlist, only matching hosts are permitted (including private addresses
+// explicitly listed by the operator). Without an allowlist, all public hosts
+// are allowed and private, loopback, link-local and other non-global addresses
+// are rejected at config time or dial time.
 type webhookHostPolicy struct {
-	rules []webhookHostRule
+	rules      []webhookHostRule
+	restricted bool
 }
 
 type webhookHostRule struct {
@@ -21,11 +26,7 @@ type webhookHostRule struct {
 }
 
 func newWebhookHostPolicy(entries []string) (*webhookHostPolicy, error) {
-	if len(entries) == 0 {
-		return nil, nil
-	}
-
-	policy := &webhookHostPolicy{}
+	policy := &webhookHostPolicy{restricted: len(entries) > 0}
 	for _, raw := range entries {
 		entry := strings.ToLower(strings.TrimSpace(raw))
 		if entry == "" {
@@ -56,14 +57,12 @@ func newWebhookHostPolicy(entries []string) (*webhookHostPolicy, error) {
 		policy.rules = append(policy.rules, webhookHostRule{host: host, wildcard: wildcard})
 	}
 
-	if len(policy.rules) == 0 {
-		return nil, nil
-	}
+	policy.restricted = len(policy.rules) > 0
 	return policy, nil
 }
 
 func (p *webhookHostPolicy) allows(host string) bool {
-	if p == nil {
+	if p == nil || !p.restricted {
 		return true
 	}
 
@@ -97,10 +96,77 @@ func (p *webhookHostPolicy) allows(host string) bool {
 }
 
 func (p *webhookHostPolicy) validate(cfg webhookConfig) error {
-	if p == nil || p.allows(cfg.hostname) {
+	if p != nil && p.restricted {
+		if !p.allows(cfg.hostname) {
+			return fmt.Errorf("webhook config: host %q is not allowed by NOTIFY_WEBHOOK_ALLOWED_HOSTS", cfg.hostname)
+		}
 		return nil
 	}
-	return fmt.Errorf("webhook config: host %q is not allowed by NOTIFY_WEBHOOK_ALLOWED_HOSTS", cfg.hostname)
+
+	// Without an explicit allowlist only public addresses are permitted.
+	// Hostnames are checked again after DNS resolution in dialContext.
+	if ip := net.ParseIP(cfg.hostname); ip != nil && !isPublicIP(ip) {
+		return fmt.Errorf("webhook config: host %q is private or reserved; add it to NOTIFY_WEBHOOK_ALLOWED_HOSTS to permit it", cfg.hostname)
+	}
+	return nil
+}
+
+// dialContext enforces the SSRF policy at connection time. For unrestricted
+// policies it resolves the host itself and dials only a validated public IP,
+// which prevents a DNS name from rebinding to a private address between
+// validation and connection.
+func (p *webhookHostPolicy) dialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, fmt.Errorf("parse webhook address %q: %w", address, err)
+	}
+
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	if p != nil && p.restricted {
+		if !p.allows(host) {
+			return nil, fmt.Errorf("webhook host %q is not allowed by NOTIFY_WEBHOOK_ALLOWED_HOSTS", host)
+		}
+		return dialer.DialContext(ctx, network, address)
+	}
+
+	if ip := net.ParseIP(host); ip != nil {
+		if !isPublicIP(ip) {
+			return nil, fmt.Errorf("webhook host %q is private or reserved; add it to NOTIFY_WEBHOOK_ALLOWED_HOSTS to permit it", host)
+		}
+		return dialer.DialContext(ctx, network, address)
+	}
+
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("resolve webhook host %q: %w", host, err)
+	}
+
+	var dialErr error
+	for _, resolved := range ips {
+		if !isPublicIP(resolved.IP) {
+			continue
+		}
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(resolved.IP.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		dialErr = err
+	}
+	if dialErr != nil {
+		return nil, fmt.Errorf("dial webhook host %q: %w", host, dialErr)
+	}
+	return nil, fmt.Errorf("webhook host %q resolves only to private or reserved addresses; add it to NOTIFY_WEBHOOK_ALLOWED_HOSTS to permit it", host)
+}
+
+func isPublicIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() ||
+		ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return false
+	}
+	return ip.IsGlobalUnicast()
 }
 
 func validWebhookHostname(host string) bool {

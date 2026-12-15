@@ -2,7 +2,7 @@
 
 统一通知网关。业务系统只需调用一个 HTTP API，即可把通知发送到 Webhook、邮件或本地日志渠道，并保留完整的发送记录。
 
-当前版本：`0.1.0`，仅提供 API，前端管理界面在 [`web/`](web/) 中预留。
+当前版本：`v0.1.0`，仅提供 API，前端管理界面在 [`web/`](web/) 中预留。
 
 ## 特性
 
@@ -14,8 +14,10 @@
 - 内置限流：管理员密钥和发送密钥分别限流，失败鉴权按客户端 IP 限流并记录审计日志
 - 崩溃恢复：启动时自动收尾上次进程遗留的 `processing` / `pending` 记录
 - 数据保留：按 `NOTIFY_RETENTION_DAYS` 每天清理过期通知
+- Webhook SSRF 防护：默认拒绝私网、回环和链路本地目标，可按主机白名单放行
+- Prometheus 指标：`/metrics` 需要管理员密钥
 - 结构化日志、请求 ID、优雅停机
-- 单容器部署，Docker Compose 固定版本
+- GHCR 固定版本镜像，Docker Compose 部署；数据 bind mount 到宿主机目录
 
 ## 架构
 
@@ -34,40 +36,54 @@ SQLite
   └── deliveries
 ```
 
-一次发送会先写入 `processing` 状态的通知和 `pending` 状态的投递记录，再并发调用各渠道；全部完成后汇总为 `success` / `partial` / `failed`。
+一次发送会先写入 `processing` 状态的通知和 `pending` 状态的投递记录，再并发调用各渠道；全部完成后汇总为 `success` / `partial` / `failed`。详细设计见 [`docs/design.md`](docs/design.md)。
 
 ```text
 notify-hub/
 ├── cmd/notify-hub/        # 程序入口
 ├── internal/
-│   ├── channel/           # 渠道实现与配置校验
-│   ├── config/            # 环境变量配置
-│   ├── httpapi/           # 路由、中间件、处理器
+│   ├── channel/           # 渠道实现、配置校验与 SSRF 策略
+│   ├── config/            # 环境变量配置与密钥文件
+│   ├── httpapi/           # 路由、中间件、处理器、指标
+│   ├── metrics/           # Prometheus 指标定义
 │   ├── model/             # 领域模型
 │   ├── service/           # 业务逻辑
 │   └── store/             # SQLite 存储与迁移
 ├── scripts/e2e_test.py    # 端到端测试
 ├── web/                   # 前端预留
-├── .github/workflows/     # CI（gofmt、vet、race、govulncheck、E2E）
-├── docs/api.md            # API 文档
-├── compose.yaml
-├── compose.e2e.yaml       # 端到端测试 Compose 覆盖配置
+├── .github/workflows/     # CI + GHCR 发布
+├── docs/                  # API、设计与运维文档
+├── compose.yaml           # 生产部署（只拉 GHCR 镜像）
+├── compose.dev.yaml       # 本地开发覆盖（允许源码构建）
+├── compose.e2e.yaml       # 端到端测试覆盖
 └── Dockerfile
 ```
 
-## 快速开始（Docker Compose）
+## 快速开始（GHCR + Docker Compose）
+
+生产部署只拉取已发布镜像，不在部署节点构建源码。
 
 ```bash
 cp .env.example .env
 chmod 600 .env
-# 编辑 .env，把 NOTIFY_API_KEY 替换为足够长的随机字符串
-docker compose up -d --build
+# 编辑 .env：
+#   NOTIFY_API_KEY=<至少 32 字符的随机值>
+#   NOTIFY_DATA_DIR=/srv/notify-hub/data
+
+sudo mkdir -p /srv/notify-hub/data
+sudo chown 10001:10001 /srv/notify-hub/data
+sudo chmod 700 /srv/notify-hub/data
+
+docker compose pull
+docker compose up -d
 docker compose ps
 curl http://127.0.0.1:8080/healthz
 curl http://127.0.0.1:8080/readyz
 ```
 
-> 生产部署：API Key 和通知内容默认通过明文 HTTP 传输。不要把 `8080` 直接暴露到公网；建议把端口绑定改为 `127.0.0.1:${NOTIFY_PORT:-8080}:8080`，并在前面使用 Caddy、Nginx 等终止 TLS。
+镜像在 `compose.yaml` 中固定为 `ghcr.io/fei-ai-hub/notify-hub:v0.1.0`。不要使用 `latest`，也不要省略 tag。升级只修改 tag，然后重新执行 `docker compose pull && docker compose up -d`。
+
+> 生产部署：API Key 和通知内容默认通过明文 HTTP 传输。默认端口只绑定 `127.0.0.1`；公网访问必须前置 Caddy、Nginx 等 TLS 反向代理。
 
 创建日志渠道：
 
@@ -102,7 +118,7 @@ curl -s "http://127.0.0.1:8080/api/v1/notifications?limit=10" \
   -H "X-API-Key: $API_KEY"
 ```
 
-完整接口说明见 [`docs/api.md`](docs/api.md)。
+完整接口说明见 [`docs/api.md`](docs/api.md)，部署、升级、备份和回滚见 [`docs/operations.md`](docs/operations.md)。
 
 ## 渠道配置
 
@@ -126,9 +142,9 @@ curl -s "http://127.0.0.1:8080/api/v1/notifications?limit=10" \
 - 请求体为 JSON：`notification_id`、`title`、`content`、`severity`、`metadata`、`sent_at`
 - HTTP 2xx 视为成功；其他状态码记录响应片段作为错误
 - 自定义 `headers` 在创建/更新时即校验名称和值，禁止覆盖 `Host`、`Content-Length` 等由 HTTP 客户端管理的头
-- 设置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 后，只允许向白名单主机投递；支持精确主机名、`*.example.com`、IP 和 CIDR
+- 默认拒绝私网、回环和链路本地地址。需要访问内网 Webhook 时，把目标主机、IP 或 CIDR 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`；配置后只允许列表内主机
 
-Webhook 可以访问内网地址，请按实际安全边界控制 API Key 的持有者。若服务可能面向公网，建议设置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`，或在容器/网络层增加出站 allowlist。渠道配置中的 `headers` 在 API 响应中会被替换为 `***`，更新时原样回传 `***` 即可保留旧值。
+未配置白名单时，DNS 解析和拨号阶段都会检查目标 IP，并直接拨号到校验后的公网地址，避免 DNS rebinding。渠道配置中的 `headers` 在 API 响应中会被替换为 `***`，更新时原样回传 `***` 即可保留旧值。
 
 ### 邮件（SMTP）
 
@@ -165,11 +181,17 @@ Webhook 可以访问内网地址，请按实际安全边界控制 API Key 的持
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `NOTIFY_HTTP_ADDR` | `:8080` | HTTP 监听地址 |
-| `NOTIFY_DB_PATH` | `./data/notify-hub.db` | SQLite 文件路径 |
-| `NOTIFY_API_KEY` | 空 | 管理员 API 密钥；为空时关闭鉴权（不建议） |
-| `NOTIFY_ADMIN_API_KEY` | 空 | 管理员密钥别名，优先级高于 `NOTIFY_API_KEY`；Compose 部署请使用 `NOTIFY_API_KEY` |
-| `NOTIFY_SEND_API_KEY` | 空 | 可选发送密钥，仅允许 `POST /notifications`；必须与管理员密钥不同 |
+| `NOTIFY_HTTP_ADDR` | `:8080` | 容器内 HTTP 监听地址 |
+| `NOTIFY_DB_PATH` | `./data/notify-hub.db` | SQLite 文件路径；容器内为 `/data/notify-hub.db` |
+| `NOTIFY_API_KEY` | 无 | 管理员 API 密钥，必填，至少 32 字符 |
+| `NOTIFY_API_KEY_FILE` | 无 | 从文件读取管理员密钥；与 `NOTIFY_API_KEY` 不能同时设置 |
+| `NOTIFY_ADMIN_API_KEY` | 无 | 管理员密钥别名，优先级高于 `NOTIFY_API_KEY` |
+| `NOTIFY_ADMIN_API_KEY_FILE` | 无 | 从文件读取管理员密钥别名 |
+| `NOTIFY_SEND_API_KEY` | 空 | 可选发送密钥，至少 32 字符；仅允许 `POST /notifications`，必须与管理员密钥不同 |
+| `NOTIFY_SEND_API_KEY_FILE` | 空 | 从文件读取发送密钥 |
+| `NOTIFY_BIND_ADDR` | `127.0.0.1` | Compose 宿主机监听地址 |
+| `NOTIFY_PORT` | `8080` | Compose 宿主机端口 |
+| `NOTIFY_DATA_DIR` | `./data` | Compose 宿主机数据目录；生产建议 `/srv/notify-hub/data` |
 | `NOTIFY_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 | `NOTIFY_LOG_FORMAT` | `text` | `text` / `json` |
 | `NOTIFY_SHUTDOWN_TIMEOUT` | `30s` | 优雅停机超时，必须大于 `NOTIFY_DISPATCH_TIMEOUT` |
@@ -181,13 +203,13 @@ Webhook 可以访问内网地址，请按实际安全边界控制 API Key 的持
 | `NOTIFY_RETENTION_DAYS` | `30` | 通知与投递记录保留天数，每天清理一次；`0` 关闭清理 |
 | `NOTIFY_AUTH_FAILURE_LIMIT` | `10` | 同一客户端 IP 每分钟允许的鉴权失败次数，超过后返回 `429`；`0` 关闭 |
 | `NOTIFY_SEND_ALLOWED_CHANNELS` | 空 | 发送密钥可用的渠道 ID 或名称，逗号分隔；留空表示全部启用渠道 |
-| `NOTIFY_WEBHOOK_ALLOWED_HOSTS` | 空 | Webhook 出站主机白名单，支持精确主机、`*.example.com`、IP、CIDR；留空表示不限制 |
+| `NOTIFY_WEBHOOK_ALLOWED_HOSTS` | 空 | Webhook 出站白名单，支持精确主机、`*.example.com`、IP、CIDR；留空时允许公网目标并拒绝私网/回环/链路本地目标 |
 
-Compose 会读取 `.env`。容器内数据库固定为 `/data/notify-hub.db`，使用命名卷 `notify-hub-data` 持久化。`compose.yaml` 的 `stop_grace_period` 固定为 `40s`；若调大 `NOTIFY_SHUTDOWN_TIMEOUT`，必须同步调大该值，否则容器会在优雅停机完成前被强制终止。
+Compose 会读取 `.env`。容器内数据库固定为 `/data/notify-hub.db`，宿主机目录由 `NOTIFY_DATA_DIR` 指定并 bind mount 到 `/data`，不使用命名卷。`compose.yaml` 的 `stop_grace_period` 固定为 `40s`；若调大 `NOTIFY_SHUTDOWN_TIMEOUT`，必须同步调大该值，否则容器会在优雅停机完成前被强制终止。
 
 > 升级提示：历史版本没有保留策略。本版本默认保留 30 天，首次启动会删除 30 天前的通知和投递记录。如需保留全部历史数据，请在升级前设置 `NOTIFY_RETENTION_DAYS=0`。
 
-> 安全提示：只设置 `NOTIFY_API_KEY` 时，该密钥同时拥有渠道管理权限，可以创建任意 Webhook/Email 目标并访问内网。若要把密钥分发给多个业务系统，请同时设置 `NOTIFY_SEND_API_KEY`，业务系统只使用发送密钥；发送密钥必须与管理员密钥不同。发送密钥只能发送通知，不能查询通知列表、通知详情或管理渠道；发送接口会直接返回最终投递结果，重试时配合 `Idempotency-Key` 获取首次结果。需要查询历史记录时请使用管理员密钥。可以用 `NOTIFY_SEND_ALLOWED_CHANNELS` 把发送密钥限制在指定渠道，未列出的渠道会返回 `403`。
+> 安全提示：只设置 `NOTIFY_API_KEY` 时，该密钥同时拥有渠道管理权限，可以创建任意 Webhook/Email 目标。若要把密钥分发给多个业务系统，请同时设置 `NOTIFY_SEND_API_KEY`，业务系统只使用发送密钥；发送密钥必须与管理员密钥不同。发送密钥只能发送通知，不能查询通知列表、通知详情或管理渠道；发送接口会直接返回最终投递结果，重试时配合 `Idempotency-Key` 获取首次结果。需要查询历史记录时请使用管理员密钥。可以用 `NOTIFY_SEND_ALLOWED_CHANNELS` 把发送密钥限制在指定渠道，未列出的渠道会返回 `403`。
 
 限流按管理员密钥和发送密钥分别计数；未通过鉴权的请求直接返回 `401`，不进入限流桶，因此无法通过伪造 API Key 消耗或撑大限流状态。同一 IP 持续失败会触发独立的鉴权失败限流（`NOTIFY_AUTH_FAILURE_LIMIT`），返回 `429`；有效密钥不会被该限制误伤。鉴权失败和渠道变更会写入审计日志（不含密钥和渠道配置）。只有配置了 `NOTIFY_TRUSTED_PROXIES`，服务才会采信反向代理传入的 `X-Forwarded-For`，否则访问日志使用直连地址。
 
@@ -196,37 +218,46 @@ Compose 会读取 `.env`。容器内数据库固定为 `/data/notify-hub.db`，�
 要求 Go 1.27.5 或更高版本：
 
 ```bash
-export NOTIFY_API_KEY=dev-key
+export NOTIFY_API_KEY=dev-key-at-least-32-characters-long
 export NOTIFY_DB_PATH=./data/notify-hub.db
 make run
+```
+
+本地 Docker 开发使用开发覆盖文件，允许从源码构建；生产 `compose.yaml` 不包含 `build:`：
+
+```bash
+make up          # docker compose -f compose.yaml -f compose.dev.yaml up -d --build
+make down
+make logs
 ```
 
 常用命令：
 
 ```bash
-make test          # 运行单元测试和 API 测试
-make test-race     # 开启 race detector（需要 gcc/CGO）
-make check         # gofmt + go vet + go test
-make vulncheck     # 使用 govulncheck 检查依赖漏洞
-make test-e2e      # 使用现有镜像运行端到端测试
+make test           # 运行单元测试和 API 测试
+make test-race      # 开启 race detector（需要 gcc/CGO）
+make check          # gofmt + go vet + go test
+make vulncheck      # 使用 govulncheck 检查依赖漏洞
+make test-e2e       # 使用现有 notify-hub:e2e 镜像运行端到端测试
 make test-e2e-build # 重新构建镜像后运行端到端测试
-make build         # 输出 bin/notify-hub
-make docker-build  # 构建镜像
+make build          # 输出 bin/notify-hub
+make docker-build   # 本地构建镜像（开发覆盖文件）
+make deploy         # 生产：docker compose pull && up -d
 ```
 
-CI 配置位于 `.github/workflows/ci.yml`：push 和 PR 会运行 `gofmt`、`go vet`、`go test -race`、`govulncheck`，并单独运行 Docker Compose 端到端测试。
+CI 配置位于 `.github/workflows/ci.yml`：push 和 PR 会运行 `gofmt`、`go vet`、`go test -race`、`govulncheck`，并单独运行 Docker Compose 端到端测试。默认分支 push 和 GitHub Release 会调用组织 reusable workflow 发布 GHCR 镜像。
 
 ### 端到端测试
 
 `make test-e2e` 需要 Docker Compose v2 和 Python 3.8+。脚本会：
 
-- 使用独立项目名 `notify-hub-e2e` 和随机宿主机端口，不影响正在运行的 `notify-hub`
+- 使用独立项目名 `notify-hub-e2e`、随机宿主机端口和临时数据目录，不影响正在运行的 `notify-hub`
 - 启动隔离的容器、Mock Webhook 和 Mock SMTP 服务
 - 验证鉴权、发送密钥权限、幂等键、渠道 CRUD、多渠道投递、Webhook/邮件实际投递、查询筛选、分页和请求限制
-- 结束后自动删除测试容器和数据卷
+- 结束后自动删除测试容器和临时目录
 
 ```bash
-make test-e2e                      # 复用当前 notify-hub:0.1.0 镜像
+make test-e2e                      # 复用当前 notify-hub:e2e 镜像
 make test-e2e-build                # 先构建最新代码，再执行测试
 python3 scripts/e2e_test.py        # 没有 make 时直接运行
 ```
@@ -237,7 +268,17 @@ python3 scripts/e2e_test.py        # 没有 make 时直接运行
 python3 scripts/e2e_test.py --keep
 ```
 
-该命令会保留容器、数据卷和 Mock 请求日志，并打印清理命令。当前邮件测试使用本地 Mock SMTP 的 `tls_mode=none` 模式；真实 SMTP 的 STARTTLS、implicit TLS 和认证仍需单独验证。
+该命令会保留容器、临时数据目录和 Mock 请求日志，并打印清理命令。当前邮件测试使用本地 Mock SMTP 的 `tls_mode=none` 模式；真实 SMTP 的 STARTTLS、implicit TLS 和认证仍需单独验证。
+
+## 指标
+
+`GET /metrics` 输出 Prometheus 文本格式，需要管理员密钥，不经过业务限流：
+
+```bash
+curl -H "X-API-Key: $API_KEY" http://127.0.0.1:8080/metrics
+```
+
+指标包括 `notify_hub_http_requests_total`、`notify_hub_http_request_duration_seconds`、`notify_hub_notifications_total`、`notify_hub_deliveries_total` 和 `notify_hub_deliveries_in_flight`。
 
 ## 部署与版本
 
@@ -249,21 +290,22 @@ python3 scripts/e2e_test.py --keep
 | Gin | v1.12.0 |
 | SQLite 驱动（modernc.org/sqlite） | v1.64.0 |
 | google/uuid | v1.6.0 |
+| Prometheus client_golang | v1.25.0 |
 | 构建镜像 | golang:1.27.5-alpine3.25 |
 | 运行镜像 | alpine:3.25.0 |
-| 应用镜像 | notify-hub:0.1.0 |
+| 应用镜像 | ghcr.io/fei-ai-hub/notify-hub:v0.1.0 |
 
-升级时必须显式修改 `go.mod`、`Dockerfile` 和 `compose.yaml` 中的版本号，不允许使用 `latest`。
+升级时必须显式修改 `Dockerfile`、`compose.yaml` 和 `Makefile` 中的版本号，不允许使用 `latest`。Dockerfile 基础镜像版本按需单独升级。
 
 ### 数据备份
 
 ```bash
 docker compose stop notify-hub
-docker compose cp notify-hub:/data/notify-hub.db ./notify-hub-backup.db
+sudo tar -C /srv/notify-hub -czf /srv/notify-hub/backup-$(date +%Y%m%d-%H%M%S).tar.gz data
 docker compose start notify-hub
 ```
 
-SQLite 使用 WAL 模式，运行中直接复制文件可能丢失未检查点的数据，建议先停止容器。
+SQLite 使用 WAL 模式，运行中直接复制文件可能丢失未检查点的数据，建议先停止容器。恢复时解压到同一目录，并执行 `chown -R 10001:10001 /srv/notify-hub/data`。
 
 ## 当前限制与路线图
 
@@ -271,7 +313,7 @@ SQLite 使用 WAL 模式，运行中直接复制文件可能丢失未检查点�
 - 进程在投递过程中崩溃时，下次启动会把遗留的 `processing` 通知收尾为 `success` / `partial` / `failed`，未完成的投递标记为失败；不会自动重新投递
 - 通知和投递记录默认保留 30 天，由 `NOTIFY_RETENTION_DAYS` 控制；清理会同时删除对应的幂等键，超期后用同一 key 重试会被视为新请求
 - 暂无自动重试、模板、订阅和路由规则
-- 渠道配置（含邮件密码）以明文存储在 SQLite 中，请保护数据库和 API Key；API 响应会隐藏密码和 Webhook 鉴权头
+- 渠道配置（含邮件密码、Webhook 鉴权头）以明文存储在 SQLite 中，请保护数据库和 API Key；API 响应会隐藏密码和鉴权头。加密存储或外部 secret 引用尚未实现，详见 [`AGENTS.md`](AGENTS.md) 的已知偏离
 - 支持 `Idempotency-Key` 请求头：相同 key 且请求内容相同时返回已有通知；内容不同返回 `409`，避免误用旧结果
 - 限流和鉴权失败计数都是单进程内存实现；多副本部署需要外部共享限流（当前 SQLite 设计也面向单实例）
 
@@ -281,8 +323,10 @@ SQLite 使用 WAL 模式，运行中直接复制文件可能丢失未检查点�
 2. 异步队列、失败重试和死信记录
 3. 通知模板与变量渲染
 4. 订阅偏好、路由规则和更细粒度限流
-5. Prometheus 指标与多租户
+5. 多租户与渠道密钥加密存储
 
 ## 文档
 
 - [API 文档](docs/api.md)
+- [设计说明](docs/design.md)
+- [部署与运维](docs/operations.md)

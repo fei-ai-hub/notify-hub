@@ -1,6 +1,13 @@
 services:
   notify-hub:
-    # Isolate the e2e container from the production compose project.
+    # Isolate the e2e container from the production compose project. The test
+    # runner builds this image from the current source tree.
+    image: notify-hub:e2e
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VERSION: "v0.1.0"
     container_name: notify-hub-e2e
     restart: "no"
     environment:
@@ -8,6 +15,9 @@ services:
       # of the way. Rate limiting is covered by unit tests.
       NOTIFY_RATE_LIMIT_RPS: "1000"
       NOTIFY_RATE_LIMIT_BURST: "1000"
+      # The mock webhook runs on the host reachable through this name. E2E is
+      # the only place where private targets are explicitly allowlisted.
+      NOTIFY_WEBHOOK_ALLOWED_HOSTS: "host.docker.internal"
     extra_hosts:
       # Let the container reach the mock webhook / SMTP servers on the host.
       - "host.docker.internal:host-gateway"

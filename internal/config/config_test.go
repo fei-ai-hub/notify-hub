@@ -3,17 +3,26 @@ package config
 import (
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+)
+
+const (
+	testAdminKey = "0123456789abcdef0123456789abcdef"
+	testSendKey  = "fedcba9876543210fedcba9876543210"
 )
 
 var configEnvKeys = []string{
 	"NOTIFY_HTTP_ADDR",
 	"NOTIFY_DB_PATH",
 	"NOTIFY_API_KEY",
+	"NOTIFY_API_KEY_FILE",
 	"NOTIFY_ADMIN_API_KEY",
+	"NOTIFY_ADMIN_API_KEY_FILE",
 	"NOTIFY_SEND_API_KEY",
+	"NOTIFY_SEND_API_KEY_FILE",
 	"NOTIFY_LOG_LEVEL",
 	"NOTIFY_LOG_FORMAT",
 	"NOTIFY_SHUTDOWN_TIMEOUT",
@@ -40,6 +49,7 @@ func clearConfigEnv(t *testing.T) {
 
 func TestLoadDefaults(t *testing.T) {
 	clearConfigEnv(t)
+	t.Setenv("NOTIFY_API_KEY", testAdminKey)
 
 	cfg, err := Load()
 	if err != nil {
@@ -51,7 +61,7 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.DBPath != "./data/notify-hub.db" {
 		t.Fatalf("DBPath = %q", cfg.DBPath)
 	}
-	if cfg.AdminAPIKey != "" || cfg.SendAPIKey != "" {
+	if cfg.AdminAPIKey != testAdminKey || cfg.SendAPIKey != "" {
 		t.Fatalf("unexpected keys: admin=%q send=%q", cfg.AdminAPIKey, cfg.SendAPIKey)
 	}
 	if cfg.LogLevel != slog.LevelInfo || cfg.LogFormat != "text" {
@@ -85,6 +95,7 @@ func TestLoadDefaults(t *testing.T) {
 
 func TestLoadRateLimitAndTrustedProxies(t *testing.T) {
 	clearConfigEnv(t)
+	t.Setenv("NOTIFY_API_KEY", testAdminKey)
 	t.Setenv("NOTIFY_RATE_LIMIT_RPS", "2.5")
 	t.Setenv("NOTIFY_RATE_LIMIT_BURST", "7")
 	t.Setenv("NOTIFY_TRUSTED_PROXIES", "127.0.0.1, 10.0.0.0/8")
@@ -115,8 +126,8 @@ func TestLoadRateLimitAndTrustedProxies(t *testing.T) {
 
 func TestLoadRetentionAndAllowlists(t *testing.T) {
 	clearConfigEnv(t)
-	t.Setenv("NOTIFY_API_KEY", "admin-key")
-	t.Setenv("NOTIFY_SEND_API_KEY", "send-key")
+	t.Setenv("NOTIFY_API_KEY", testAdminKey)
+	t.Setenv("NOTIFY_SEND_API_KEY", testSendKey)
 	t.Setenv("NOTIFY_RETENTION_DAYS", "0")
 	t.Setenv("NOTIFY_AUTH_FAILURE_LIMIT", "25")
 	t.Setenv("NOTIFY_SEND_ALLOWED_CHANNELS", "log, mail, log")
@@ -142,18 +153,44 @@ func TestLoadRetentionAndAllowlists(t *testing.T) {
 
 func TestLoadAdminKeyPrecedence(t *testing.T) {
 	clearConfigEnv(t)
-	t.Setenv("NOTIFY_API_KEY", "legacy-key")
-	t.Setenv("NOTIFY_ADMIN_API_KEY", "admin-key")
-	t.Setenv("NOTIFY_SEND_API_KEY", "send-key")
+	t.Setenv("NOTIFY_API_KEY", strings.Repeat("l", 32))
+	t.Setenv("NOTIFY_ADMIN_API_KEY", testAdminKey)
+	t.Setenv("NOTIFY_SEND_API_KEY", testSendKey)
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if cfg.AdminAPIKey != "admin-key" {
+	if cfg.AdminAPIKey != testAdminKey {
 		t.Fatalf("AdminAPIKey = %q", cfg.AdminAPIKey)
 	}
-	if cfg.SendAPIKey != "send-key" {
+	if cfg.SendAPIKey != testSendKey {
+		t.Fatalf("SendAPIKey = %q", cfg.SendAPIKey)
+	}
+}
+
+func TestLoadReadsKeysFromFiles(t *testing.T) {
+	clearConfigEnv(t)
+	dir := t.TempDir()
+	adminFile := filepath.Join(dir, "admin")
+	sendFile := filepath.Join(dir, "send")
+	if err := os.WriteFile(adminFile, []byte(testAdminKey+"\n"), 0o600); err != nil {
+		t.Fatalf("write admin key: %v", err)
+	}
+	if err := os.WriteFile(sendFile, []byte(testSendKey+"\n"), 0o600); err != nil {
+		t.Fatalf("write send key: %v", err)
+	}
+	t.Setenv("NOTIFY_API_KEY_FILE", adminFile)
+	t.Setenv("NOTIFY_SEND_API_KEY_FILE", sendFile)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.AdminAPIKey != testAdminKey {
+		t.Fatalf("AdminAPIKey = %q", cfg.AdminAPIKey)
+	}
+	if cfg.SendAPIKey != testSendKey {
 		t.Fatalf("SendAPIKey = %q", cfg.SendAPIKey)
 	}
 }
@@ -165,15 +202,30 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name:    "send key without admin key",
-			env:     map[string]string{"NOTIFY_SEND_API_KEY": "send-key"},
-			wantErr: "NOTIFY_SEND_API_KEY requires",
+			name: "missing admin key",
+			env: map[string]string{
+				"NOTIFY_API_KEY":      "",
+				"NOTIFY_SEND_API_KEY": testSendKey,
+			},
+			wantErr: "must be set",
+		},
+		{
+			name:    "short admin key",
+			env:     map[string]string{"NOTIFY_API_KEY": "short-key"},
+			wantErr: "at least 32 characters",
+		},
+		{
+			name: "short send key",
+			env: map[string]string{
+				"NOTIFY_SEND_API_KEY": "short-key",
+			},
+			wantErr: "at least 32 characters",
 		},
 		{
 			name: "send key equal to admin key",
 			env: map[string]string{
-				"NOTIFY_API_KEY":      "same-key",
-				"NOTIFY_SEND_API_KEY": "same-key",
+				"NOTIFY_API_KEY":      testAdminKey,
+				"NOTIFY_SEND_API_KEY": testAdminKey,
 			},
 			wantErr: "must be different",
 		},
@@ -258,6 +310,7 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			clearConfigEnv(t)
+			t.Setenv("NOTIFY_API_KEY", testAdminKey)
 			for key, value := range tc.env {
 				t.Setenv(key, value)
 			}
@@ -269,5 +322,31 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 				t.Fatalf("error = %q, want contains %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestLoadRejectsKeyAndKeyFileTogether(t *testing.T) {
+	clearConfigEnv(t)
+	dir := t.TempDir()
+	adminFile := filepath.Join(dir, "admin")
+	if err := os.WriteFile(adminFile, []byte(testAdminKey), 0o600); err != nil {
+		t.Fatalf("write admin key: %v", err)
+	}
+	t.Setenv("NOTIFY_API_KEY", testAdminKey)
+	t.Setenv("NOTIFY_API_KEY_FILE", adminFile)
+
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "cannot both be set") {
+		t.Fatalf("error = %v, want cannot both be set", err)
+	}
+}
+
+func TestLoadRejectsMissingKeyFile(t *testing.T) {
+	clearConfigEnv(t)
+	t.Setenv("NOTIFY_API_KEY_FILE", filepath.Join(t.TempDir(), "missing"))
+
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "read NOTIFY_API_KEY_FILE") {
+		t.Fatalf("error = %v, want read NOTIFY_API_KEY_FILE", err)
 	}
 }

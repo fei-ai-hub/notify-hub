@@ -13,6 +13,15 @@ import (
 	"notify-hub/internal/model"
 )
 
+func testWebhookSender(t *testing.T) *WebhookSender {
+	t.Helper()
+	policy, err := newWebhookHostPolicy([]string{"127.0.0.1"})
+	if err != nil {
+		t.Fatalf("newWebhookHostPolicy() error = %v", err)
+	}
+	return &WebhookSender{policy: policy}
+}
+
 func TestWebhookSend(t *testing.T) {
 	type captured struct {
 		method  string
@@ -37,7 +46,7 @@ func TestWebhookSend(t *testing.T) {
 	}
 
 	sentAt := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
-	err := (&WebhookSender{}).Send(context.Background(), config, Message{
+	err := testWebhookSender(t).Send(context.Background(), config, Message{
 		NotificationID: "ntf_1",
 		Title:          "hello",
 		Content:        "world",
@@ -81,7 +90,7 @@ func TestWebhookSendFailureStatus(t *testing.T) {
 	defer server.Close()
 
 	config := json.RawMessage(`{"url":"` + server.URL + `"}`)
-	err := (&WebhookSender{}).Send(context.Background(), config, Message{Title: "x", Content: "y"})
+	err := testWebhookSender(t).Send(context.Background(), config, Message{Title: "x", Content: "y"})
 	if err == nil {
 		t.Fatal("Send() error = nil, want error")
 	}
@@ -104,7 +113,7 @@ func TestWebhookRedirectsAreDisabledByDefault(t *testing.T) {
 	defer redirect.Close()
 
 	cfg := json.RawMessage(`{"url":"` + redirect.URL + `","timeout_seconds":5}`)
-	err := (&WebhookSender{}).Send(context.Background(), cfg, Message{Title: "x", Content: "y"})
+	err := testWebhookSender(t).Send(context.Background(), cfg, Message{Title: "x", Content: "y"})
 	if err == nil || !strings.Contains(err.Error(), "redirects are disabled") {
 		t.Fatalf("Send() error = %v, want redirect disabled error", err)
 	}
@@ -127,7 +136,7 @@ func TestWebhookRedirectsStayOnConfiguredHost(t *testing.T) {
 	defer server.Close()
 
 	cfg := json.RawMessage(`{"url":"` + server.URL + `/redirect","timeout_seconds":5,"follow_redirects":true}`)
-	if err := (&WebhookSender{}).Send(context.Background(), cfg, Message{Title: "x", Content: "y"}); err != nil {
+	if err := testWebhookSender(t).Send(context.Background(), cfg, Message{Title: "x", Content: "y"}); err != nil {
 		t.Fatalf("Send() with follow_redirects error = %v", err)
 	}
 	if targetCalls.Load() != 1 {
@@ -147,7 +156,7 @@ func TestWebhookRedirectsStayOnConfiguredHost(t *testing.T) {
 	defer cross.Close()
 
 	crossCfg := json.RawMessage(`{"url":"` + cross.URL + `","timeout_seconds":5,"follow_redirects":true}`)
-	err := (&WebhookSender{}).Send(context.Background(), crossCfg, Message{Title: "x", Content: "y"})
+	err := testWebhookSender(t).Send(context.Background(), crossCfg, Message{Title: "x", Content: "y"})
 	if err == nil || !strings.Contains(err.Error(), "different host") {
 		t.Fatalf("cross-host Send() error = %v, want different host error", err)
 	}

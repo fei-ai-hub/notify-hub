@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+const minAPIKeyLength = 32
+
 // Config holds runtime configuration loaded from environment variables.
 type Config struct {
 	HTTPAddr        string
@@ -34,13 +36,23 @@ type Config struct {
 
 // Load reads configuration from environment variables and applies defaults.
 func Load() (Config, error) {
-	adminKey := strings.TrimSpace(os.Getenv("NOTIFY_ADMIN_API_KEY"))
-	if adminKey == "" {
-		adminKey = strings.TrimSpace(os.Getenv("NOTIFY_API_KEY"))
+	adminKey, adminKeySource, err := loadAdminKey()
+	if err != nil {
+		return Config{}, err
 	}
-	sendKey := strings.TrimSpace(os.Getenv("NOTIFY_SEND_API_KEY"))
-	if sendKey != "" && adminKey == "" {
-		return Config{}, fmt.Errorf("NOTIFY_SEND_API_KEY requires NOTIFY_API_KEY or NOTIFY_ADMIN_API_KEY")
+	if adminKey == "" {
+		return Config{}, fmt.Errorf("NOTIFY_API_KEY or NOTIFY_ADMIN_API_KEY must be set")
+	}
+	if len(adminKey) < minAPIKeyLength {
+		return Config{}, fmt.Errorf("%s must be at least %d characters", adminKeySource, minAPIKeyLength)
+	}
+
+	sendKey, err := loadSecret("NOTIFY_SEND_API_KEY")
+	if err != nil {
+		return Config{}, err
+	}
+	if sendKey != "" && len(sendKey) < minAPIKeyLength {
+		return Config{}, fmt.Errorf("NOTIFY_SEND_API_KEY must be at least %d characters", minAPIKeyLength)
 	}
 	if sendKey != "" && sendKey == adminKey {
 		return Config{}, fmt.Errorf("NOTIFY_SEND_API_KEY must be different from the admin API key")
@@ -205,6 +217,41 @@ func parseTrustedProxies(raw string) ([]string, error) {
 		proxies = append(proxies, entry)
 	}
 	return proxies, nil
+}
+
+// loadAdminKey resolves the administrator key, preferring
+// NOTIFY_ADMIN_API_KEY over NOTIFY_API_KEY. Both support the *_FILE form.
+func loadAdminKey() (string, string, error) {
+	key, err := loadSecret("NOTIFY_ADMIN_API_KEY")
+	if err != nil {
+		return "", "", err
+	}
+	if key != "" {
+		return key, "NOTIFY_ADMIN_API_KEY", nil
+	}
+	key, err = loadSecret("NOTIFY_API_KEY")
+	if err != nil {
+		return "", "", err
+	}
+	return key, "NOTIFY_API_KEY", nil
+}
+
+// loadSecret reads a secret from NAME or NAME_FILE. Setting both is an error
+// so that a stale environment value cannot silently override a mounted file.
+func loadSecret(name string) (string, error) {
+	value := strings.TrimSpace(os.Getenv(name))
+	filePath := strings.TrimSpace(os.Getenv(name + "_FILE"))
+	if value != "" && filePath != "" {
+		return "", fmt.Errorf("%s and %s_FILE cannot both be set", name, name)
+	}
+	if filePath != "" {
+		data, err := os.ReadFile(filePath)
+		if err != nil {
+			return "", fmt.Errorf("read %s_FILE: %w", name, err)
+		}
+		value = strings.TrimSpace(string(data))
+	}
+	return value, nil
 }
 
 func getenv(key, fallback string) string {

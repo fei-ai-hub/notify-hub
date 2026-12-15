@@ -9,6 +9,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"notify-hub/internal/config"
 	"notify-hub/internal/service"
@@ -43,6 +44,7 @@ func NewRouter(cfg config.Config, svc *service.Service, logger *slog.Logger) *gi
 		securityHeadersMiddleware(),
 		requestIDMiddleware(),
 		accessLogMiddleware(logger),
+		metricsMiddleware(),
 		gin.CustomRecovery(func(c *gin.Context, recovered any) {
 			logger.Error("panic recovered",
 				"request_id", requestIDFrom(c),
@@ -73,6 +75,9 @@ func NewRouter(cfg config.Config, svc *service.Service, logger *slog.Logger) *gi
 	adminOnly := authMiddleware(cfg.AdminAPIKey, cfg.SendAPIKey, false, authFailures, logger)
 	adminOrSend := authMiddleware(cfg.AdminAPIKey, cfg.SendAPIKey, true, authFailures, logger)
 	rateLimit := rateLimitMiddleware(cfg.RateLimitRPS, cfg.RateLimitBurst)
+
+	// Prometheus metrics are admin-only and deliberately not rate limited.
+	router.GET("/metrics", adminOnly, gin.WrapH(promhttp.Handler()))
 
 	// Rate limiting runs after authentication so the bucket is keyed by auth
 	// scope, not by an arbitrary API key supplied by the client.
