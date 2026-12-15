@@ -115,6 +115,8 @@ curl -H "X-API-Key: $NOTIFY_API_KEY" http://127.0.0.1:8080/metrics
 
 ## 8. 发布流程
 
+> **禁止自动发布 Release**：Agent 未收到用户/维护者明确发布指令前，不得创建或推送 `vX.Y.Z` tag，不得创建或发布 GitHub Release，也不得自动执行发布版本号升级提交；完成开发/修复后停在默认分支并等待指令。
+
 1. 在 `main` 上通过 CI（格式、vet、race、govulncheck、E2E）。
 2. 打 annotated tag：
    ```bash
