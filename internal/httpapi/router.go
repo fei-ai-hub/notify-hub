@@ -13,6 +13,7 @@ import (
 
 	"notify-hub/internal/config"
 	"notify-hub/internal/service"
+	"notify-hub/web"
 )
 
 const maxBodyBytes = 1 << 20 // 1 MiB
@@ -67,6 +68,12 @@ func NewRouter(cfg config.Config, svc *service.Service, logger *slog.Logger) *gi
 		}
 		c.JSON(http.StatusOK, gin.H{"status": "ready"})
 	})
+
+	webHandler := gin.WrapH(web.Handler())
+	for _, assetPath := range []string{"/", "/index.html", "/app.js", "/styles.css", "/favicon.svg"} {
+		router.GET(assetPath, webHandler)
+		router.HEAD(assetPath, webHandler)
+	}
 
 	api := router.Group("/api/v1")
 	api.Use(bodyLimitMiddleware(maxBodyBytes))

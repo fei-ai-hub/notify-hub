@@ -302,6 +302,28 @@ class Suite:
         )
         self.check("响应包含 X-Request-ID", "x-request-id" in headers, str(headers))
 
+        status, headers, body = self.client.request("GET", "/", key=None)
+        self.check(
+            "Web 管理台首页无需鉴权返回 200",
+            status == 200
+            and isinstance(body, str)
+            and "notify-hub 管理台" in body
+            and "<div id=\"app\">" in body,
+            f"{status} {body}",
+        )
+        self.check(
+            "Web 管理台响应包含 CSP",
+            "default-src 'self'" in headers.get("content-security-policy", ""),
+            str(headers),
+        )
+        for asset in ("/app.js", "/styles.css", "/favicon.svg"):
+            status, _, body = self.client.request("GET", asset, key=None)
+            self.check(
+                f"Web 静态资源可访问 {asset}",
+                status == 200 and isinstance(body, str) and len(body) > 0,
+                f"{status} {len(body) if isinstance(body, str) else body}",
+            )
+
         status, _, _ = self.client.request("GET", "/api/v1/channels", key=None)
         self.check("无 API Key 返回 401", status == 401, str(status))
         status, _, _ = self.client.request("GET", "/api/v1/channels", key="wrong-key")

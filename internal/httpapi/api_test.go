@@ -139,6 +139,39 @@ func TestHealthAndAuthentication(t *testing.T) {
 	}
 }
 
+func TestWebConsoleIsPublicAndServesAssets(t *testing.T) {
+	api := newTestAPI(t)
+
+	resp, body := api.doWithKey(http.MethodGet, "/", nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), "notify-hub 管理台") {
+		t.Fatalf("GET / body does not look like the web console: %s", body)
+	}
+	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'self'") {
+		t.Fatalf("Content-Security-Policy = %q, want default-src 'self'", csp)
+	}
+	if xfo := resp.Header.Get("X-Frame-Options"); xfo != "DENY" {
+		t.Fatalf("X-Frame-Options = %q, want DENY", xfo)
+	}
+
+	for _, asset := range []string{"/app.js", "/styles.css", "/favicon.svg"} {
+		resp, body = api.doWithKey(http.MethodGet, asset, nil, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", asset, resp.StatusCode)
+		}
+		if len(body) == 0 {
+			t.Fatalf("GET %s returned an empty body", asset)
+		}
+	}
+
+	resp, _ = api.doWithKey(http.MethodGet, "/does-not-exist", nil, "")
+	if resp.StatusCode != http.StatusNotFound || !strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
+		t.Fatalf("unknown route status = %d, content-type = %q, want JSON 404", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+}
+
 func TestMetricsRequireAdminKey(t *testing.T) {
 	api := newTestAPI(t)
 

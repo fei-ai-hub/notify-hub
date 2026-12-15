@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>notify-hub 管理台</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app">
+    <div class="boot-screen">
+      <div class="spinner" aria-hidden="true"></div>
+      <p>正在加载 notify-hub…</p>
+    </div>
+  </div>
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="true"></div>
+  <noscript>
+    <div class="noscript">需要启用 JavaScript 才能使用 notify-hub 管理台。</div>
+  </noscript>
+  <script src="/app.js" defer></script>
+</body>
+</html>

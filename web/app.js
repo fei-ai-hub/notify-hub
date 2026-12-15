@@ -1,0 +1,1532 @@
+(() => {
+  'use strict';
+
+  const STORAGE_KEY = 'notify-hub.ui.api-key';
+  const ROUTES = ['send', 'notifications', 'channels'];
+  const NOTIFICATION_STATUS_LABELS = {
+    processing: '处理中',
+    success: '成功',
+    partial: '部分成功',
+    failed: '失败',
+  };
+  const DELIVERY_STATUS_LABELS = {
+    pending: '等待中',
+    success: '成功',
+    failed: '失败',
+  };
+  const SEVERITY_LABELS = {
+    info: '信息',
+    warning: '警告',
+    critical: '严重',
+  };
+  const CHANNEL_TYPE_LABELS = {
+    webhook: 'Webhook',
+    email: 'SMTP 邮件',
+    log: '本地日志',
+  };
+  const LOG_LEVELS = ['debug', 'info', 'warn', 'error'];
+  const TLS_MODES = [
+    { value: 'starttls', label: 'STARTTLS' },
+    { value: 'implicit', label: 'Implicit TLS' },
+    { value: 'none', label: '不加密（仅本地测试）' },
+  ];
+
+  const emptyNotificationState = () => ({
+    items: [],
+    total: 0,
+    limit: 20,
+    offset: 0,
+    filters: { status: '', severity: '' },
+    loading: false,
+    error: '',
+  });
+
+  const state = {
+    apiKey: '',
+    role: null,
+    booting: true,
+    loginError: '',
+    route: 'send',
+    channels: [],
+    channelsLoading: false,
+    channelsError: '',
+    notifications: emptyNotificationState(),
+    sendResult: null,
+    channelEditor: null,
+    detail: { id: null, loading: false, data: null, error: '' },
+  };
+
+  let notificationsSeq = 0;
+
+  // ---------------------------------------------------------------------------
+  // Utilities
+  // ---------------------------------------------------------------------------
+
+  function byId(id) {
+    return document.getElementById(id);
+  }
+
+  function valueOf(id) {
+    const node = byId(id);
+    return node ? node.value : '';
+  }
+
+  function isChecked(id) {
+    const node = byId(id);
+    return !!(node && node.checked);
+  }
+
+  function esc(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;',
+    }[ch]));
+  }
+
+  function formatTime(value) {
+    if (!value) return '—';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value);
+    return date.toLocaleString('zh-CN', { hour12: false });
+  }
+
+  function splitList(raw) {
+    const seen = new Set();
+    const out = [];
+    String(raw || '').split(/[,\n;，；]+/).forEach((part) => {
+      const value = part.trim();
+      if (!value || seen.has(value)) return;
+      seen.add(value);
+      out.push(value);
+    });
+    return out;
+  }
+
+  function prettyJSON(value) {
+    if (value === undefined || value === null) return '—';
+    try {
+      return JSON.stringify(value, null, 2);
+    } catch (err) {
+      return String(value);
+    }
+  }
+
+  function truncate(value, max) {
+    const text = String(value == null ? '' : value);
+    if (text.length <= max) return text;
+    return text.slice(0, max) + '…';
+  }
+
+  function storageGet() {
+    try {
+      return window.sessionStorage.getItem(STORAGE_KEY) || '';
+    } catch (err) {
+      return '';
+    }
+  }
+
+  function storageSet(value) {
+    try {
+      window.sessionStorage.setItem(STORAGE_KEY, value);
+    } catch (err) {
+      // Ignore blocked storage; the key still works for this page lifetime.
+    }
+  }
+
+  function storageRemove() {
+    try {
+      window.sessionStorage.removeItem(STORAGE_KEY);
+    } catch (err) {
+      // Ignore blocked storage.
+    }
+  }
+
+  function showToast(message, type) {
+    const root = byId('toast-root');
+    if (!root) return;
+    const item = document.createElement('div');
+    item.className = `toast toast-${type || 'info'}`;
+    item.textContent = message;
+    root.appendChild(item);
+    window.setTimeout(() => {
+      item.classList.add('toast-out');
+      window.setTimeout(() => item.remove(), 220);
+    }, 3600);
+  }
+
+  function showFormError(id, message) {
+    const node = byId(id);
+    if (!node) return;
+    node.textContent = message || '';
+    node.hidden = !message;
+  }
+
+  function setButtonLoading(button, loading, loadingText) {
+    if (!button) return;
+    if (loading) {
+      if (!button.dataset.originalText) button.dataset.originalText = button.textContent;
+      button.disabled = true;
+      button.textContent = loadingText || '处理中…';
+    } else {
+      button.disabled = false;
+      if (button.dataset.originalText) button.textContent = button.dataset.originalText;
+    }
+  }
+
+  function option(value, label, current) {
+    return `<option value="${esc(value)}" ${String(value) === String(current) ? 'selected' : ''}>${esc(label)}</option>`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // API client
+  // ---------------------------------------------------------------------------
+
+  class ApiError extends Error {
+    constructor(status, message, code, retryAfter) {
+      super(message);
+      this.name = 'ApiError';
+      this.status = status;
+      this.code = code || '';
+      this.retryAfter = retryAfter || '';
+    }
+  }
+
+  async function apiRequest(path, options) {
+    const opts = options || {};
+    const headers = Object.assign({ Accept: 'application/json' }, opts.headers || {});
+    const apiKey = opts.apiKey !== undefined ? opts.apiKey : state.apiKey;
+    if (apiKey) headers['X-API-Key'] = apiKey;
+    const fetchOptions = {
+      method: opts.method || 'GET',
+      headers,
+      cache: 'no-store',
+    };
+    if (opts.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      fetchOptions.body = JSON.stringify(opts.body);
+    }
+
+    let response;
+    try {
+      response = await fetch('/api/v1' + path, fetchOptions);
+    } catch (err) {
+      throw new ApiError(0, '无法连接服务，请检查网络或服务状态');
+    }
+
+    const text = await response.text();
+    let data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch (err) {
+        data = null;
+      }
+    }
+
+    if (!response.ok) {
+      const message = data && data.error && data.error.message
+        ? data.error.message
+        : `请求失败（HTTP ${response.status}）`;
+      const code = data && data.error ? data.error.code : '';
+      throw new ApiError(response.status, message, code, response.headers.get('Retry-After'));
+    }
+    return data;
+  }
+
+  async function authenticate(key) {
+    try {
+      const data = await apiRequest('/channels', { apiKey: key });
+      return { role: 'admin', channels: (data && data.items) || [] };
+    } catch (err) {
+      if (err.status === 403) {
+        return { role: 'send', channels: [] };
+      }
+      throw err;
+    }
+  }
+
+  function handleUnauthorized(err) {
+    if (err && err.status === 401) {
+      clearSession('API 密钥无效或已失效，请重新登录');
+      return true;
+    }
+    return false;
+  }
+
+  function clearSession(message) {
+    notificationsSeq += 1;
+    storageRemove();
+    state.apiKey = '';
+    state.role = null;
+    state.route = 'send';
+    state.channels = [];
+    state.channelsLoading = false;
+    state.channelsError = '';
+    state.notifications = emptyNotificationState();
+    state.sendResult = null;
+    state.channelEditor = null;
+    state.detail = { id: null, loading: false, data: null, error: '' };
+    state.loginError = message || '';
+    state.booting = false;
+    render();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Routing and data loading
+  // ---------------------------------------------------------------------------
+
+  function parseRoute() {
+    const raw = String(window.location.hash || '').replace(/^#\/?/, '');
+    return ROUTES.includes(raw) ? raw : 'send';
+  }
+
+  function ensureRouteData() {
+    if (state.route === 'notifications' && state.role === 'admin') {
+      loadNotifications();
+    } else if (state.route === 'channels' && state.role === 'admin') {
+      loadChannels();
+    }
+  }
+
+  async function loadChannels() {
+    if (state.role !== 'admin') return;
+    const routeAtStart = state.route;
+    state.channelsLoading = true;
+    if (routeAtStart === 'channels' || routeAtStart === 'send') render();
+    try {
+      const data = await apiRequest('/channels');
+      state.channels = (data && data.items) || [];
+      state.channelsError = '';
+    } catch (err) {
+      if (handleUnauthorized(err)) return;
+      state.channelsError = err.message;
+    } finally {
+      state.channelsLoading = false;
+      if (state.route === routeAtStart && (routeAtStart === 'channels' || routeAtStart === 'send')) render();
+    }
+  }
+
+  async function loadNotifications() {
+    if (state.role !== 'admin') return;
+    const seq = ++notificationsSeq;
+    state.notifications.loading = true;
+    state.notifications.error = '';
+    if (state.route === 'notifications') render();
+
+    const params = new URLSearchParams();
+    params.set('limit', String(state.notifications.limit));
+    params.set('offset', String(state.notifications.offset));
+    if (state.notifications.filters.status) params.set('status', state.notifications.filters.status);
+    if (state.notifications.filters.severity) params.set('severity', state.notifications.filters.severity);
+
+    try {
+      const data = await apiRequest('/notifications?' + params.toString());
+      if (seq !== notificationsSeq) return;
+      state.notifications.items = (data && Array.isArray(data.items)) ? data.items : [];
+      state.notifications.total = Number(data && data.total) || 0;
+      state.notifications.limit = Number(data && data.limit) || state.notifications.limit;
+      state.notifications.offset = Number(data && data.offset) || 0;
+    } catch (err) {
+      if (seq !== notificationsSeq) return;
+      if (handleUnauthorized(err)) return;
+      state.notifications.error = err.message;
+    } finally {
+      if (seq === notificationsSeq) {
+        state.notifications.loading = false;
+        if (state.route === 'notifications') render();
+      }
+    }
+  }
+
+  function openNotificationDetail(id) {
+    if (!id) return;
+    state.channelEditor = null;
+    state.detail = { id, loading: true, data: null, error: '' };
+    renderModal();
+    apiRequest('/notifications/' + encodeURIComponent(id))
+      .then((data) => {
+        if (!state.detail.id || state.detail.id !== id) return;
+        state.detail = { id, loading: false, data, error: '' };
+        renderModal();
+      })
+      .catch((err) => {
+        if (!state.detail.id || state.detail.id !== id) return;
+        if (handleUnauthorized(err)) return;
+        state.detail = { id, loading: false, data: null, error: err.message };
+        renderModal();
+      });
+  }
+
+  function openChannelEditor(channel) {
+    state.detail = { id: null, loading: false, data: null, error: '' };
+    state.channelEditor = {
+      mode: channel ? 'edit' : 'create',
+      type: channel ? channel.type : 'webhook',
+      channel: channel || null,
+      error: '',
+    };
+    renderModal();
+    window.requestAnimationFrame(() => {
+      const name = byId('channel-name');
+      if (name) name.focus();
+    });
+  }
+
+  function closeModal() {
+    state.detail = { id: null, loading: false, data: null, error: '' };
+    state.channelEditor = null;
+    renderModal();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Badges and summaries
+  // ---------------------------------------------------------------------------
+
+  function statusBadge(status) {
+    const key = String(status || '');
+    const label = NOTIFICATION_STATUS_LABELS[key] || DELIVERY_STATUS_LABELS[key] || key || '未知';
+    return `<span class="badge badge-status status-${esc(key)}">${esc(label)}</span>`;
+  }
+
+  function severityBadge(severity) {
+    const key = String(severity || 'info');
+    const label = SEVERITY_LABELS[key] || key;
+    return `<span class="badge badge-severity sev-${esc(key)}">${esc(label)}</span>`;
+  }
+
+  function typeBadge(type) {
+    const key = String(type || '');
+    return `<span class="badge badge-type type-${esc(key)}">${esc(CHANNEL_TYPE_LABELS[key] || key || '未知')}</span>`;
+  }
+
+  function channelConfigObject(channel) {
+    const cfg = channel && channel.config;
+    return cfg && typeof cfg === 'object' && !Array.isArray(cfg) ? cfg : {};
+  }
+
+  function summarizeChannelConfig(channel) {
+    const cfg = channelConfigObject(channel);
+    switch (channel && channel.type) {
+      case 'webhook':
+        return `${cfg.method || 'POST'} ${cfg.url || ''}`;
+      case 'email': {
+        const recipients = Array.isArray(cfg.to) ? cfg.to.join(', ') : '';
+        return `${cfg.host || ''}:${cfg.port || 587} → ${recipients}`;
+      }
+      case 'log':
+        return `level=${cfg.level || 'info'}`;
+      default:
+        return '—';
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendering: shell and pages
+  // ---------------------------------------------------------------------------
+
+  function render() {
+    const app = byId('app');
+    if (!app) return;
+    if (state.booting) {
+      app.innerHTML = '<div class="boot-screen"><div class="spinner" aria-hidden="true"></div><p>正在加载 notify-hub…</p></div>';
+    } else if (!state.apiKey || !state.role) {
+      app.innerHTML = renderLogin();
+    } else {
+      app.innerHTML = renderShell();
+    }
+    renderModal();
+  }
+
+  function renderLogin() {
+    const error = state.loginError
+      ? `<div class="form-error" id="login-error">${esc(state.loginError)}</div>`
+      : '<div class="form-error" id="login-error" hidden></div>';
+    return `
+      <div class="login-page">
+        <div class="login-card">
+          <div class="login-brand">
+            <div class="brand-mark brand-mark-lg" aria-hidden="true">N</div>
+            <div>
+              <div class="eyebrow">notify-hub</div>
+              <h1>统一通知网关</h1>
+            </div>
+          </div>
+          <p class="login-lead">输入 API Key 进入管理台。管理员密钥可管理渠道和查看历史记录；发送密钥仅可发送通知。</p>
+          <form data-form="login" class="form-stack" novalidate>
+            <div class="field">
+              <label for="login-key">API Key</label>
+              <input id="login-key" name="apiKey" type="password" autocomplete="current-password" placeholder="至少 32 个字符" required autofocus>
+            </div>
+            ${error}
+            <button class="btn btn-primary btn-block" type="submit">进入管理台</button>
+          </form>
+          <p class="login-foot">密钥仅保存在当前浏览器会话中，关闭标签页后清除。</p>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderShell() {
+    const pages = {
+      send: { title: '发送通知', subtitle: '通过已配置的渠道快速投递一条通知' },
+      notifications: { title: '通知记录', subtitle: '查看投递结果与历史记录' },
+      channels: { title: '渠道管理', subtitle: '配置 Webhook、SMTP 邮件和日志渠道' },
+    };
+    const page = pages[state.route] || pages.send;
+    let nav = [{ id: 'send', label: '发送通知', glyph: '↗' }];
+    if (state.role === 'admin') {
+      nav = nav.concat([
+        { id: 'notifications', label: '通知记录', glyph: '☰' },
+        { id: 'channels', label: '渠道管理', glyph: '⚙' },
+      ]);
+    }
+    const roleName = state.role === 'admin' ? '管理员密钥' : '发送密钥';
+    const roleSub = state.role === 'admin' ? '完整管理权限' : '仅发送通知';
+
+    return `
+      <div class="app-shell">
+        <aside class="sidebar">
+          <div class="sidebar-brand">
+            <div class="brand-mark" aria-hidden="true">N</div>
+            <div>
+              <div class="brand-name">notify-hub</div>
+              <div class="brand-sub">统一通知网关</div>
+            </div>
+          </div>
+          <nav class="nav" aria-label="主导航">
+            ${nav.map((item) => `
+              <a class="nav-item ${state.route === item.id ? 'active' : ''}" href="#/${item.id}" ${state.route === item.id ? 'aria-current="page"' : ''}>
+                <span class="nav-glyph" aria-hidden="true">${item.glyph}</span>
+                <span>${item.label}</span>
+              </a>
+            `).join('')}
+          </nav>
+          <div class="sidebar-footer">
+            <div class="role-box">
+              <span class="role-dot ${esc(state.role)}" aria-hidden="true"></span>
+              <div>
+                <div class="role-label">${roleName}</div>
+                <div class="role-sub">${roleSub}</div>
+              </div>
+            </div>
+            <button class="btn btn-sidebar" type="button" data-action="logout">退出登录</button>
+          </div>
+        </aside>
+        <main class="main">
+          <header class="topbar">
+            <div>
+              <h1>${page.title}</h1>
+              <p class="topbar-sub">${page.subtitle}</p>
+            </div>
+            <div class="topbar-badge">${state.role === 'admin' ? '管理员' : '仅发送'}</div>
+          </header>
+          <div class="content">${renderPage()}</div>
+        </main>
+      </div>
+    `;
+  }
+
+  function renderPage() {
+    if (state.route === 'notifications') return renderNotificationsPage();
+    if (state.route === 'channels') return renderChannelsPage();
+    return renderSendPage();
+  }
+
+  function renderSendPage() {
+    const result = state.sendResult ? renderSendResult(state.sendResult) : '';
+    return `
+      <div class="page-stack">
+        ${result}
+        <div class="card form-card">
+          <div class="card-header">
+            <div>
+              <h2>新建通知</h2>
+              <p class="muted small">一次请求可同时投递到多个渠道，投递完成后返回最终结果。</p>
+            </div>
+            ${state.role === 'admin' ? `<span class="badge badge-muted">${state.channels.filter((c) => c.enabled).length} 个启用渠道</span>` : '<span class="badge badge-muted">发送密钥</span>'}
+          </div>
+          ${state.role === 'send' ? '<div class="notice">当前使用发送密钥，只能发送通知，不能管理渠道或查看历史记录。渠道可用范围由服务端配置决定。</div>' : ''}
+          <form data-form="send" class="form-stack" novalidate>
+            <div class="field">
+              <label for="send-title">标题</label>
+              <input id="send-title" type="text" maxlength="200" placeholder="例如：部署完成" required>
+            </div>
+            <div class="form-row">
+              <div class="field">
+                <label for="send-severity">严重级别</label>
+                <select id="send-severity">
+                  ${option('info', '信息', 'info')}
+                  ${option('warning', '警告', 'warning')}
+                  ${option('critical', '严重', 'critical')}
+                </select>
+              </div>
+              <div class="field">
+                <label for="send-idempotency">Idempotency-Key（可选）</label>
+                <input id="send-idempotency" type="text" maxlength="200" placeholder="例如：deploy-2026-12-10-api" autocomplete="off">
+              </div>
+            </div>
+            <div class="field">
+              <label for="send-content">内容</label>
+              <textarea id="send-content" rows="8" maxlength="100000" placeholder="通知正文…" required></textarea>
+            </div>
+            <div class="field">
+              <label for="send-metadata">Metadata（可选，JSON 对象）</label>
+              <textarea id="send-metadata" rows="3" placeholder='{"env":"prod","service":"api"}'></textarea>
+              <p class="hint">留空表示不附加 metadata；必须是合法 JSON 对象，最大 64KB。</p>
+            </div>
+            ${renderSendChannelSelector()}
+            <div class="form-error" id="send-error" hidden></div>
+            <div class="form-actions">
+              <button class="btn btn-primary" type="submit">发送通知</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderSendChannelSelector() {
+    if (state.role === 'send') {
+      return `
+        <div class="field">
+          <label for="send-channels-manual">目标渠道（可选）</label>
+          <input id="send-channels-manual" type="text" placeholder="留空广播到允许的启用渠道；多个渠道用逗号分隔" autocomplete="off">
+          <p class="hint">可填写渠道 ID 或名称。发送密钥只能使用服务端允许的渠道。</p>
+        </div>
+      `;
+    }
+
+    if (state.channelsError) {
+      return `
+        <div class="field">
+          <label>目标渠道</label>
+          <div class="inline-error">
+            <span>${esc(state.channelsError)}</span>
+            <button class="btn btn-sm btn-ghost" type="button" data-action="refresh-channels">重试</button>
+          </div>
+        </div>
+      `;
+    }
+
+    if (!state.channels.length) {
+      return `
+        <div class="field">
+          <label>目标渠道</label>
+          <div class="empty-inline">还没有渠道，<a href="#/channels">前往渠道管理创建</a>。</div>
+        </div>
+      `;
+    }
+
+    const options = state.channels.map((channel) => {
+      const disabled = !channel.enabled;
+      return `
+        <label class="channel-option ${disabled ? 'is-disabled' : ''}">
+          <input type="checkbox" name="send-channel" value="${esc(channel.name)}" ${disabled ? 'disabled' : ''}>
+          <span class="channel-option-main">
+            <span class="channel-option-name">${esc(channel.name)}</span>
+            <span class="muted small">${esc(CHANNEL_TYPE_LABELS[channel.type] || channel.type)} · ${esc(summarizeChannelConfig(channel))}</span>
+          </span>
+          ${disabled ? '<span class="badge badge-muted">已禁用</span>' : ''}
+        </label>
+      `;
+    }).join('');
+
+    return `
+      <div class="field">
+        <label>目标渠道</label>
+        <div class="channel-picker">${options}</div>
+        <p class="hint">不勾选时广播到全部启用渠道（${state.channels.filter((c) => c.enabled).length} 个）。禁用的渠道不会显示为可选。</p>
+      </div>
+    `;
+  }
+
+  function renderSendResult(notification) {
+    const deliveries = Array.isArray(notification.deliveries) ? notification.deliveries : [];
+    return `
+      <div class="card result-card">
+        <div class="card-header">
+          <div>
+            <div class="eyebrow">发送结果</div>
+            <h2>${esc(notification.title)}</h2>
+          </div>
+          ${statusBadge(notification.status)}
+        </div>
+        <div class="meta-row">
+          <span class="meta-item"><span class="meta-label">ID</span><code>${esc(notification.id)}</code></span>
+          <span class="meta-item"><span class="meta-label">级别</span>${severityBadge(notification.severity)}</span>
+          <span class="meta-item"><span class="meta-label">创建时间</span>${esc(formatTime(notification.created_at))}</span>
+        </div>
+        <div class="detail-section">
+          <h4>投递结果（${deliveries.length}）</h4>
+          ${deliveries.length
+            ? `<div class="delivery-list">${deliveries.map((delivery) => renderDeliveryItem(delivery, false)).join('')}</div>`
+            : '<p class="muted">没有投递记录。</p>'}
+        </div>
+        <div class="form-actions">
+          <button class="btn btn-ghost" type="button" data-action="clear-send-result">继续发送</button>
+          ${state.role === 'admin' ? `<button class="btn btn-secondary" type="button" data-action="open-notification" data-id="${esc(notification.id)}">查看详情</button>` : ''}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderNotificationsPage() {
+    const n = state.notifications;
+    let body = '';
+
+    if (n.loading) {
+      body = renderLoading('正在加载通知记录…');
+    } else if (n.error) {
+      body = renderError(n.error, 'refresh-notifications');
+    } else if (!n.items.length) {
+      body = renderEmpty('暂无通知记录', '发送一条通知后，记录会显示在这里。');
+    } else {
+      const rows = n.items.map((item) => `
+        <tr>
+          <td>
+            <div class="cell-title">${esc(item.title)}</div>
+            <div class="cell-sub">${esc(truncate(item.content, 72))}</div>
+          </td>
+          <td>${severityBadge(item.severity)}</td>
+          <td>${statusBadge(item.status)}</td>
+          <td class="nowrap">${esc(formatTime(item.created_at))}</td>
+          <td class="cell-actions">
+            <button class="btn btn-sm btn-ghost" type="button" data-action="open-notification" data-id="${esc(item.id)}">查看</button>
+          </td>
+        </tr>
+      `).join('');
+
+      body = `
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>标题</th>
+                <th>级别</th>
+                <th>状态</th>
+                <th>创建时间</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+        ${renderPagination(n)}
+      `;
+    }
+
+    return `
+      <div class="page-stack">
+        <form class="card filter-card" data-form="notifications-filter" novalidate>
+          <div class="filter-grid">
+            <div class="field">
+              <label for="filter-status">状态</label>
+              <select id="filter-status">
+                ${option('', '全部状态', n.filters.status)}
+                ${option('processing', '处理中', n.filters.status)}
+                ${option('success', '成功', n.filters.status)}
+                ${option('partial', '部分成功', n.filters.status)}
+                ${option('failed', '失败', n.filters.status)}
+              </select>
+            </div>
+            <div class="field">
+              <label for="filter-severity">严重级别</label>
+              <select id="filter-severity">
+                ${option('', '全部级别', n.filters.severity)}
+                ${option('info', '信息', n.filters.severity)}
+                ${option('warning', '警告', n.filters.severity)}
+                ${option('critical', '严重', n.filters.severity)}
+              </select>
+            </div>
+            <div class="field">
+              <label for="filter-limit">每页</label>
+              <select id="filter-limit">
+                ${option('10', '10 条', n.limit)}
+                ${option('20', '20 条', n.limit)}
+                ${option('50', '50 条', n.limit)}
+                ${option('100', '100 条', n.limit)}
+              </select>
+            </div>
+            <div class="filter-actions">
+              <button class="btn btn-primary" type="submit">筛选</button>
+              <button class="btn btn-ghost" type="button" data-action="reset-filters">重置</button>
+            </div>
+          </div>
+        </form>
+
+        <div class="card table-card">
+          <div class="card-header">
+            <div>
+              <h2>发送记录</h2>
+              <p class="muted small">共 ${n.total} 条</p>
+            </div>
+            <button class="btn btn-ghost" type="button" data-action="refresh-notifications" ${n.loading ? 'disabled' : ''}>刷新</button>
+          </div>
+          ${body}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderPagination(n) {
+    const start = n.total === 0 ? 0 : n.offset + 1;
+    const end = Math.min(n.offset + n.limit, n.total);
+    return `
+      <div class="pagination">
+        <span class="muted small">第 ${start}-${end} 条，共 ${n.total} 条</span>
+        <div class="pagination-actions">
+          <button class="btn btn-sm btn-ghost" type="button" data-action="notifications-prev" ${n.offset <= 0 ? 'disabled' : ''}>上一页</button>
+          <button class="btn btn-sm btn-ghost" type="button" data-action="notifications-next" ${n.offset + n.limit >= n.total ? 'disabled' : ''}>下一页</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderChannelsPage() {
+    const enabled = state.channels.filter((c) => c.enabled).length;
+    let body = '';
+
+    if (state.channelsLoading && !state.channels.length) {
+      body = renderLoading('正在加载渠道…');
+    } else if (state.channelsError && !state.channels.length) {
+      body = renderError(state.channelsError, 'refresh-channels');
+    } else if (!state.channels.length) {
+      body = renderEmpty('还没有渠道', '创建 Webhook、SMTP 邮件或日志渠道后即可发送通知。');
+    } else {
+      const rows = state.channels.map((channel) => `
+        <tr>
+          <td>
+            <div class="cell-title">${esc(channel.name)}</div>
+            <div class="cell-sub mono">${esc(truncate(channel.id, 18))}</div>
+          </td>
+          <td>${typeBadge(channel.type)}</td>
+          <td>
+            <div class="config-summary">${esc(summarizeChannelConfig(channel))}</div>
+          </td>
+          <td>
+            <span class="badge ${channel.enabled ? 'badge-success' : 'badge-muted'}">${channel.enabled ? '已启用' : '已禁用'}</span>
+          </td>
+          <td class="nowrap">${esc(formatTime(channel.updated_at))}</td>
+          <td class="cell-actions">
+            <button class="btn btn-sm btn-ghost" type="button" data-action="toggle-channel" data-id="${esc(channel.id)}" ${state.channelsLoading ? 'disabled' : ''}>${channel.enabled ? '禁用' : '启用'}</button>
+            <button class="btn btn-sm btn-ghost" type="button" data-action="edit-channel" data-id="${esc(channel.id)}" ${state.channelsLoading ? 'disabled' : ''}>编辑</button>
+            <button class="btn btn-sm btn-danger-ghost" type="button" data-action="delete-channel" data-id="${esc(channel.id)}" ${state.channelsLoading ? 'disabled' : ''}>删除</button>
+          </td>
+        </tr>
+      `).join('');
+
+      body = `
+        ${state.channelsError ? `<div class="inline-error table-error"><span>${esc(state.channelsError)}</span></div>` : ''}
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>名称</th>
+                <th>类型</th>
+                <th>配置摘要</th>
+                <th>状态</th>
+                <th>更新时间</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="page-stack">
+        <div class="toolbar">
+          <div>
+            <h2>渠道</h2>
+            <p class="muted small">共 ${state.channels.length} 个渠道，${enabled} 个启用</p>
+          </div>
+          <div class="toolbar-actions">
+            <button class="btn btn-ghost" type="button" data-action="refresh-channels" ${state.channelsLoading ? 'disabled' : ''}>刷新</button>
+            <button class="btn btn-primary" type="button" data-action="new-channel">新建渠道</button>
+          </div>
+        </div>
+        <div class="card table-card">${body}</div>
+      </div>
+    `;
+  }
+
+  function renderLoading(message) {
+    return `<div class="state-box"><div class="spinner" aria-hidden="true"></div><p>${esc(message)}</p></div>`;
+  }
+
+  function renderError(message, action) {
+    return `
+      <div class="state-box state-error">
+        <p>${esc(message)}</p>
+        ${action ? `<button class="btn btn-sm btn-ghost" type="button" data-action="${esc(action)}">重试</button>` : ''}
+      </div>
+    `;
+  }
+
+  function renderEmpty(title, description) {
+    return `
+      <div class="state-box">
+        <div class="empty-mark" aria-hidden="true">∅</div>
+        <p class="empty-title">${esc(title)}</p>
+        <p class="muted small">${esc(description)}</p>
+      </div>
+    `;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendering: modals
+  // ---------------------------------------------------------------------------
+
+  function renderModal() {
+    const root = byId('modal-root');
+    if (!root) return;
+    let html = '';
+    if (state.detail.id !== null) {
+      html = renderDetailModal();
+    } else if (state.channelEditor) {
+      html = renderChannelEditorModal();
+    }
+    root.innerHTML = html;
+    document.body.classList.toggle('modal-open', Boolean(html));
+  }
+
+  function renderDeliveryItem(delivery, includeConfig) {
+    const finished = delivery.finished_at ? formatTime(delivery.finished_at) : '';
+    const error = delivery.error
+      ? `<div class="delivery-error">${esc(delivery.error)}</div>`
+      : '';
+    const config = includeConfig && delivery.channel_config
+      ? `<details class="config-details"><summary>渠道配置快照</summary><pre class="code-block">${esc(prettyJSON(delivery.channel_config))}</pre></details>`
+      : '';
+    return `
+      <div class="delivery-item">
+        <div class="delivery-head">
+          <div>
+            <div class="delivery-name">${esc(delivery.channel_name || '未知渠道')}</div>
+            <div class="muted small">${esc(CHANNEL_TYPE_LABELS[delivery.channel_type] || delivery.channel_type || '')}${finished ? ' · ' + esc(finished) : ''}</div>
+          </div>
+          ${statusBadge(delivery.status)}
+        </div>
+        ${error}
+        ${config}
+      </div>
+    `;
+  }
+
+  function renderDetailModal() {
+    const detail = state.detail;
+    let body = '';
+    if (detail.loading) {
+      body = renderLoading('正在加载通知详情…');
+    } else if (detail.error) {
+      body = renderError(detail.error);
+    } else if (detail.data) {
+      body = renderNotificationDetail(detail.data);
+    }
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-card modal-wide" role="dialog" aria-modal="true" aria-labelledby="detail-modal-title">
+          <div class="modal-header">
+            <h2 id="detail-modal-title">通知详情</h2>
+            <button class="icon-btn" type="button" data-action="close-modal" aria-label="关闭">×</button>
+          </div>
+          <div class="modal-body">${body}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderNotificationDetail(notification) {
+    const deliveries = Array.isArray(notification.deliveries) ? notification.deliveries : [];
+    return `
+      <div class="detail-head">
+        <div>
+          <div class="eyebrow">${severityBadge(notification.severity)} ${statusBadge(notification.status)}</div>
+          <h3>${esc(notification.title)}</h3>
+          <div class="meta-row">
+            <span class="meta-item"><span class="meta-label">ID</span><code>${esc(notification.id)}</code></span>
+            <span class="meta-item"><span class="meta-label">创建</span>${esc(formatTime(notification.created_at))}</span>
+            ${notification.finished_at ? `<span class="meta-item"><span class="meta-label">完成</span>${esc(formatTime(notification.finished_at))}</span>` : ''}
+          </div>
+        </div>
+      </div>
+      <div class="detail-section">
+        <h4>内容</h4>
+        <pre class="content-pre">${esc(notification.content)}</pre>
+      </div>
+      <div class="detail-section">
+        <h4>Metadata</h4>
+        <pre class="code-block">${esc(prettyJSON(notification.metadata))}</pre>
+      </div>
+      <div class="detail-section">
+        <h4>投递记录（${deliveries.length}）</h4>
+        ${deliveries.length
+          ? `<div class="delivery-list">${deliveries.map((delivery) => renderDeliveryItem(delivery, true)).join('')}</div>`
+          : '<p class="muted">没有投递记录。</p>'}
+      </div>
+    `;
+  }
+
+  function renderChannelEditorModal() {
+    const editor = state.channelEditor;
+    const isEdit = editor.mode === 'edit';
+    const channel = editor.channel || {};
+    const type = isEdit ? channel.type : editor.type;
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="channel-modal-title">
+          <div class="modal-header">
+            <h2 id="channel-modal-title">${isEdit ? '编辑渠道' : '新建渠道'}</h2>
+            <button class="icon-btn" type="button" data-action="close-modal" aria-label="关闭">×</button>
+          </div>
+          <form data-form="channel" class="modal-body form-stack" novalidate>
+            <div class="field">
+              <label for="channel-name">名称</label>
+              <input id="channel-name" type="text" maxlength="100" value="${esc(channel.name || '')}" placeholder="例如：ops-webhook" required>
+            </div>
+            <div class="form-row">
+              <div class="field">
+                <label for="channel-type">类型</label>
+                <select id="channel-type" ${isEdit ? 'disabled' : ''}>
+                  ${option('webhook', 'Webhook', type)}
+                  ${option('email', 'SMTP 邮件', type)}
+                  ${option('log', '本地日志', type)}
+                </select>
+                ${isEdit ? '<p class="hint">渠道类型创建后不可修改。</p>' : ''}
+              </div>
+              <div class="field checkbox-field align-end">
+                <label class="checkbox-label"><input id="channel-enabled" type="checkbox" ${channel.enabled !== false ? 'checked' : ''}> 启用该渠道</label>
+              </div>
+            </div>
+            <div id="channel-config-fields">${renderChannelConfigFields(type, channelConfigObject(channel), isEdit)}</div>
+            <div class="form-error" id="channel-error" ${editor.error ? '' : 'hidden'}>${esc(editor.error)}</div>
+            <div class="form-actions">
+              <button class="btn btn-ghost" type="button" data-action="close-modal">取消</button>
+              <button class="btn btn-primary" type="submit">${isEdit ? '保存修改' : '创建渠道'}</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderChannelConfigFields(type, config, isEdit) {
+    const cfg = config || {};
+    if (type === 'email') {
+      const hasPassword = Boolean(cfg.password);
+      const passwordHint = isEdit && hasPassword
+        ? '已设置密码，留空表示保留原密码；输入新值会替换。清空用户名会同时清除认证信息。'
+        : '用户名和密码必须同时设置；无认证时可都留空。';
+      return `
+        <div class="form-row">
+          <div class="field">
+            <label for="channel-email-host">SMTP 主机</label>
+            <input id="channel-email-host" type="text" value="${esc(cfg.host || '')}" placeholder="smtp.example.com" required>
+          </div>
+          <div class="field">
+            <label for="channel-email-port">端口</label>
+            <input id="channel-email-port" type="number" min="1" max="65535" value="${esc(cfg.port || 587)}">
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="field">
+            <label for="channel-email-tls">TLS 模式</label>
+            <select id="channel-email-tls">
+              ${TLS_MODES.map((mode) => option(mode.value, mode.label, cfg.tls_mode || 'starttls')).join('')}
+            </select>
+          </div>
+          <div class="field">
+            <label for="channel-email-username">用户名（可选）</label>
+            <input id="channel-email-username" type="text" value="${esc(cfg.username || '')}" autocomplete="off">
+          </div>
+        </div>
+        <div class="field">
+          <label for="channel-email-password">密码（可选）</label>
+          <input id="channel-email-password" type="password" value="" autocomplete="new-password" placeholder="${isEdit && hasPassword ? '留空保留原密码' : '无认证可留空'}">
+          <p class="hint">${esc(passwordHint)}</p>
+        </div>
+        <div class="field">
+          <label for="channel-email-from">发件人</label>
+          <input id="channel-email-from" type="text" value="${esc(cfg.from || '')}" placeholder="notify@example.com" required>
+        </div>
+        <div class="field">
+          <label for="channel-email-to">收件人（逗号或换行分隔）</label>
+          <textarea id="channel-email-to" rows="2" placeholder="ops@example.com" required>${esc(Array.isArray(cfg.to) ? cfg.to.join(', ') : '')}</textarea>
+        </div>
+      `;
+    }
+
+    if (type === 'log') {
+      return `
+        <div class="field">
+          <label for="channel-log-level">日志级别</label>
+          <select id="channel-log-level">
+            ${LOG_LEVELS.map((level) => option(level, level, cfg.level || 'info')).join('')}
+          </select>
+          <p class="hint">渠道级别不能低于应用日志级别，否则投递会失败。</p>
+        </div>
+      `;
+    }
+
+    const headers = cfg.headers && typeof cfg.headers === 'object' && !Array.isArray(cfg.headers) ? cfg.headers : {};
+    return `
+      <div class="field">
+        <label for="channel-webhook-url">Webhook URL</label>
+        <input id="channel-webhook-url" type="url" value="${esc(cfg.url || '')}" placeholder="https://example.com/hooks/notify" required>
+        <p class="hint">默认只允许公网目标；内网地址需要服务端配置 NOTIFY_WEBHOOK_ALLOWED_HOSTS 白名单。</p>
+      </div>
+      <div class="form-row">
+        <div class="field">
+          <label for="channel-webhook-method">HTTP 方法</label>
+          <select id="channel-webhook-method">
+            ${option('POST', 'POST', cfg.method || 'POST')}
+            ${option('PUT', 'PUT', cfg.method || 'POST')}
+            ${option('PATCH', 'PATCH', cfg.method || 'POST')}
+          </select>
+        </div>
+        <div class="field">
+          <label for="channel-webhook-timeout">超时（秒）</label>
+          <input id="channel-webhook-timeout" type="number" min="1" max="120" value="${esc(cfg.timeout_seconds || 10)}">
+        </div>
+      </div>
+      <div class="field checkbox-field">
+        <label class="checkbox-label"><input id="channel-webhook-follow" type="checkbox" ${cfg.follow_redirects ? 'checked' : ''}> 跟随同一主机重定向</label>
+        <p class="hint">默认关闭；开启后只允许同主机、同 scheme 的 3xx 重定向。</p>
+      </div>
+      <div class="field">
+        <label for="channel-webhook-headers">自定义 Headers（JSON 对象）</label>
+        <textarea id="channel-webhook-headers" rows="3" placeholder='{"Authorization":"Bearer token"}'>${esc(JSON.stringify(headers, null, 2))}</textarea>
+        <p class="hint">值为 *** 表示保留现有 Header 值；删除某个键会移除对应 Header。</p>
+      </div>
+    `;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Form data readers and submit handlers
+  // ---------------------------------------------------------------------------
+
+  function readSendForm(form) {
+    const title = valueOf('send-title').trim();
+    if (!title) throw new Error('请填写通知标题');
+    const content = valueOf('send-content');
+    if (!content.trim()) throw new Error('请填写通知内容');
+    const severity = valueOf('send-severity') || 'info';
+
+    let metadata;
+    const metadataRaw = valueOf('send-metadata').trim();
+    if (metadataRaw) {
+      try {
+        metadata = JSON.parse(metadataRaw);
+      } catch (err) {
+        throw new Error('Metadata 必须是合法的 JSON 对象');
+      }
+      if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
+        throw new Error('Metadata 必须是 JSON 对象');
+      }
+    }
+
+    let channels = [];
+    if (state.role === 'admin') {
+      channels = Array.from(form.querySelectorAll('input[name="send-channel"]:checked')).map((input) => input.value);
+    } else {
+      channels = splitList(valueOf('send-channels-manual'));
+    }
+
+    const idempotencyKey = valueOf('send-idempotency').trim();
+    const body = { title, content, severity };
+    if (metadata !== undefined) body.metadata = metadata;
+    if (channels.length) body.channels = channels;
+    return {
+      body,
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
+    };
+  }
+
+  function readChannelConfig(type, existingChannel) {
+    const isEdit = Boolean(existingChannel);
+    if (type === 'webhook') {
+      const url = valueOf('channel-webhook-url').trim();
+      if (!url) throw new Error('请填写 Webhook URL');
+      const rawHeaders = valueOf('channel-webhook-headers').trim();
+      let headers = {};
+      if (rawHeaders) {
+        try {
+          headers = JSON.parse(rawHeaders);
+        } catch (err) {
+          throw new Error('自定义 Headers 必须是合法的 JSON 对象');
+        }
+        if (!headers || typeof headers !== 'object' || Array.isArray(headers)) {
+          throw new Error('自定义 Headers 必须是 JSON 对象');
+        }
+        Object.keys(headers).forEach((name) => {
+          if (typeof headers[name] !== 'string') {
+            throw new Error(`Header ${name} 的值必须是字符串`);
+          }
+        });
+      }
+      const timeoutRaw = valueOf('channel-webhook-timeout').trim();
+      const timeout = timeoutRaw ? Number(timeoutRaw) : 10;
+      if (!Number.isInteger(timeout) || timeout < 1 || timeout > 120) {
+        throw new Error('Webhook 超时必须是 1-120 的整数');
+      }
+      return {
+        url,
+        method: valueOf('channel-webhook-method') || 'POST',
+        timeout_seconds: timeout,
+        follow_redirects: isChecked('channel-webhook-follow'),
+        headers,
+      };
+    }
+
+    if (type === 'email') {
+      const host = valueOf('channel-email-host').trim();
+      if (!host) throw new Error('请填写 SMTP 主机');
+      const portRaw = valueOf('channel-email-port').trim();
+      const port = portRaw ? Number(portRaw) : 587;
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error('SMTP 端口必须是 1-65535 的整数');
+      }
+      const username = valueOf('channel-email-username').trim();
+      const passwordInput = valueOf('channel-email-password');
+      const from = valueOf('channel-email-from').trim();
+      if (!from) throw new Error('请填写发件人');
+      const to = splitList(valueOf('channel-email-to'));
+      if (!to.length) throw new Error('请至少填写一个收件人');
+
+      const config = {
+        host,
+        port,
+        tls_mode: valueOf('channel-email-tls') || 'starttls',
+        username,
+        from,
+        to,
+      };
+      const existingHasPassword = isEdit && Boolean(channelConfigObject(existingChannel).password);
+      if (passwordInput) {
+        config.password = passwordInput;
+      } else if (!username) {
+        if (existingHasPassword) config.password = '';
+      } else if (existingHasPassword) {
+        // Omit password so the server preserves the existing value.
+      } else {
+        throw new Error('填写了用户名时必须填写密码');
+      }
+      return config;
+    }
+
+    if (type === 'log') {
+      return { level: valueOf('channel-log-level') || 'info' };
+    }
+    throw new Error('不支持的渠道类型');
+  }
+
+  async function handleLoginSubmit(form) {
+    const key = valueOf('login-key').trim();
+    if (!key) {
+      const errorEl = byId('login-error');
+      if (errorEl) {
+        errorEl.textContent = '请输入 API Key';
+        errorEl.hidden = false;
+      }
+      return;
+    }
+    const button = form.querySelector('button[type="submit"]');
+    setButtonLoading(button, true, '验证中…');
+    try {
+      const result = await authenticate(key);
+      state.apiKey = key;
+      state.role = result.role;
+      state.channels = result.channels || [];
+      state.channelsError = '';
+      state.loginError = '';
+      state.booting = false;
+      storageSet(key);
+      const route = parseRoute();
+      state.route = (result.role === 'send' && route !== 'send') ? 'send' : route;
+      if (window.location.hash !== '#/' + state.route) {
+        window.location.hash = '#/' + state.route;
+      }
+      render();
+      ensureRouteData();
+    } catch (err) {
+      setButtonLoading(button, false);
+      state.loginError = err.message;
+      const errorEl = byId('login-error');
+      if (errorEl) {
+        errorEl.textContent = err.message;
+        errorEl.hidden = false;
+      }
+    }
+  }
+
+  async function handleSendSubmit(form) {
+    let payload;
+    try {
+      payload = readSendForm(form);
+    } catch (err) {
+      showFormError('send-error', err.message);
+      showToast(err.message, 'error');
+      return;
+    }
+    const button = form.querySelector('button[type="submit"]');
+    setButtonLoading(button, true, '发送中…');
+    showFormError('send-error', '');
+    try {
+      const result = await apiRequest('/notifications', {
+        method: 'POST',
+        body: payload.body,
+        headers: payload.headers,
+      });
+      state.sendResult = result;
+      render();
+      showToast('通知已发送', 'success');
+    } catch (err) {
+      setButtonLoading(button, false);
+      if (handleUnauthorized(err)) return;
+      showFormError('send-error', err.message);
+      showToast(err.message, 'error');
+    }
+  }
+
+  function handleFilterSubmit(form) {
+    state.notifications.filters = {
+      status: valueOf('filter-status'),
+      severity: valueOf('filter-severity'),
+    };
+    state.notifications.limit = Number(valueOf('filter-limit')) || 20;
+    state.notifications.offset = 0;
+    loadNotifications();
+  }
+
+  async function handleChannelSubmit(form) {
+    const editor = state.channelEditor;
+    if (!editor) return;
+    const type = editor.mode === 'edit' ? editor.channel.type : valueOf('channel-type');
+    const name = valueOf('channel-name').trim();
+    if (!name) {
+      showFormError('channel-error', '请输入渠道名称');
+      return;
+    }
+    let config;
+    try {
+      config = readChannelConfig(type, editor.mode === 'edit' ? editor.channel : null);
+    } catch (err) {
+      showFormError('channel-error', err.message);
+      return;
+    }
+
+    const button = form.querySelector('button[type="submit"]');
+    setButtonLoading(button, true, editor.mode === 'edit' ? '保存中…' : '创建中…');
+    showFormError('channel-error', '');
+    try {
+      if (editor.mode === 'edit') {
+        await apiRequest('/channels/' + encodeURIComponent(editor.channel.id), {
+          method: 'PATCH',
+          body: { name, enabled: isChecked('channel-enabled'), config },
+        });
+      } else {
+        await apiRequest('/channels', {
+          method: 'POST',
+          body: { name, type, enabled: isChecked('channel-enabled'), config },
+        });
+      }
+      const wasEdit = editor.mode === 'edit';
+      state.channelEditor = null;
+      renderModal();
+      showToast(wasEdit ? '渠道已更新' : '渠道已创建', 'success');
+      await loadChannels();
+    } catch (err) {
+      setButtonLoading(button, false);
+      if (handleUnauthorized(err)) return;
+      showFormError('channel-error', err.message);
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function deleteChannel(button) {
+    const channel = state.channels.find((item) => item.id === button.dataset.id);
+    if (!channel) return;
+    if (!window.confirm(`确定删除渠道「${channel.name}」吗？历史投递记录会保留。`)) return;
+    setButtonLoading(button, true, '删除中…');
+    try {
+      await apiRequest('/channels/' + encodeURIComponent(channel.id), { method: 'DELETE' });
+      state.channels = state.channels.filter((item) => item.id !== channel.id);
+      showToast('渠道已删除', 'success');
+      await loadChannels();
+    } catch (err) {
+      setButtonLoading(button, false);
+      if (handleUnauthorized(err)) return;
+      showToast(err.message, 'error');
+      render();
+    }
+  }
+
+  async function toggleChannel(button) {
+    const channel = state.channels.find((item) => item.id === button.dataset.id);
+    if (!channel) return;
+    setButtonLoading(button, true, '处理中…');
+    try {
+      await apiRequest('/channels/' + encodeURIComponent(channel.id), {
+        method: 'PATCH',
+        body: { enabled: !channel.enabled },
+      });
+      showToast(channel.enabled ? '渠道已禁用' : '渠道已启用', 'success');
+      await loadChannels();
+    } catch (err) {
+      setButtonLoading(button, false);
+      if (handleUnauthorized(err)) return;
+      showToast(err.message, 'error');
+      render();
+    }
+  }
+
+  async function handleAction(action, element, event) {
+    switch (action) {
+      case 'logout':
+        clearSession('');
+        showToast('已退出登录', 'info');
+        break;
+      case 'refresh-notifications':
+        loadNotifications();
+        break;
+      case 'notifications-prev':
+        if (state.notifications.offset > 0) {
+          state.notifications.offset = Math.max(0, state.notifications.offset - state.notifications.limit);
+          loadNotifications();
+        }
+        break;
+      case 'notifications-next':
+        if (state.notifications.offset + state.notifications.limit < state.notifications.total) {
+          state.notifications.offset += state.notifications.limit;
+          loadNotifications();
+        }
+        break;
+      case 'reset-filters':
+        state.notifications.filters = { status: '', severity: '' };
+        state.notifications.limit = 20;
+        state.notifications.offset = 0;
+        loadNotifications();
+        break;
+      case 'open-notification':
+        openNotificationDetail(element.dataset.id);
+        break;
+      case 'clear-send-result':
+        state.sendResult = null;
+        render();
+        break;
+      case 'refresh-channels':
+        loadChannels();
+        break;
+      case 'new-channel':
+        openChannelEditor(null);
+        break;
+      case 'edit-channel': {
+        const channel = state.channels.find((item) => item.id === element.dataset.id);
+        if (channel) openChannelEditor(channel);
+        break;
+      }
+      case 'delete-channel':
+        deleteChannel(element);
+        break;
+      case 'toggle-channel':
+        toggleChannel(element);
+        break;
+      case 'close-modal':
+        closeModal();
+        break;
+      default:
+        break;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Event wiring
+  // ---------------------------------------------------------------------------
+
+  document.addEventListener('click', (event) => {
+    if (event.target && event.target.classList && event.target.classList.contains('modal-backdrop')) {
+      closeModal();
+      return;
+    }
+    const actionEl = event.target.closest('[data-action]');
+    if (!actionEl || actionEl.disabled) return;
+    handleAction(actionEl.dataset.action, actionEl, event);
+  });
+
+  document.addEventListener('submit', (event) => {
+    const form = event.target;
+    if (!form || !form.matches || !form.matches('form[data-form]')) return;
+    event.preventDefault();
+    const formType = form.dataset.form;
+    if (formType === 'login') handleLoginSubmit(form);
+    else if (formType === 'send') handleSendSubmit(form);
+    else if (formType === 'notifications-filter') handleFilterSubmit(form);
+    else if (formType === 'channel') handleChannelSubmit(form);
+  });
+
+  document.addEventListener('change', (event) => {
+    if (event.target && event.target.id === 'channel-type' && state.channelEditor && state.channelEditor.mode === 'create') {
+      state.channelEditor.type = event.target.value;
+      const fields = byId('channel-config-fields');
+      if (fields) fields.innerHTML = renderChannelConfigFields(event.target.value, {}, false);
+    }
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && (state.detail.id !== null || state.channelEditor)) {
+      closeModal();
+    }
+  });
+
+  window.addEventListener('hashchange', () => {
+    if (!state.role) return;
+    const route = parseRoute();
+    if (state.role === 'send' && route !== 'send') {
+      window.location.hash = '#/send';
+      return;
+    }
+    if (route === state.route) return;
+    state.route = route;
+    render();
+    ensureRouteData();
+  });
+
+  async function boot() {
+    state.booting = true;
+    render();
+    const saved = storageGet();
+    if (!saved) {
+      state.booting = false;
+      render();
+      return;
+    }
+    try {
+      const result = await authenticate(saved);
+      state.apiKey = saved;
+      state.role = result.role;
+      state.channels = result.channels || [];
+      state.channelsError = '';
+      state.loginError = '';
+      state.booting = false;
+      const route = parseRoute();
+      state.route = (result.role === 'send' && route !== 'send') ? 'send' : route;
+      if (window.location.hash !== '#/' + state.route) {
+        window.location.hash = '#/' + state.route;
+      }
+      render();
+      ensureRouteData();
+    } catch (err) {
+      storageRemove();
+      state.booting = false;
+      state.loginError = err.status === 401 ? '会话已失效，请重新输入 API 密钥' : err.message;
+      render();
+    }
+  }
+
+  boot();
+})();

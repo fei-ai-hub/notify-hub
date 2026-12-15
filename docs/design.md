@@ -17,6 +17,7 @@ internal/channel     Webhook / SMTP / 日志渠道与 SSRF 策略
 internal/store       SQLite 连接、迁移、查询与恢复
 internal/model       领域模型与状态枚举
 internal/metrics     Prometheus 指标定义
+web/                 内嵌 Web 管理台（HTML/CSS/JS，编译进二进制）
 ```
 
 依赖方向：`httpapi -> service -> channel/store -> model`。`cmd` 只做组装。

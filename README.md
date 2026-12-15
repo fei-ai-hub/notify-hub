@@ -2,7 +2,7 @@
 
 统一通知网关。业务系统只需调用一个 HTTP API，即可把通知发送到 Webhook、邮件或本地日志渠道，并保留完整的发送记录。
 
-当前版本：`v0.1.0`，仅提供 API，前端管理界面在 [`web/`](web/) 中预留。
+当前版本：`v0.1.0`，提供 HTTP API 和内置 Web 管理台（访问服务根路径 `/`）。
 
 ## 特性
 
@@ -17,6 +17,7 @@
 - Webhook SSRF 防护：默认拒绝私网、回环和链路本地目标，可按主机白名单放行
 - Prometheus 指标：`/metrics` 需要管理员密钥
 - 结构化日志、请求 ID、优雅停机
+- 内置零依赖 Web 管理台：API Key 登录、发送通知、查看投递详情、管理渠道，静态资源内嵌进二进制
 - GHCR 固定版本镜像，Docker Compose 部署；数据 bind mount 到宿主机目录
 
 ## 架构
@@ -50,7 +51,7 @@ notify-hub/
 │   ├── service/           # 业务逻辑
 │   └── store/             # SQLite 存储与迁移
 ├── scripts/e2e_test.py    # 端到端测试
-├── web/                   # 前端预留
+├── web/                   # 内嵌 Web 管理台（原生 HTML/CSS/JS）
 ├── .github/workflows/     # CI + GHCR 发布
 ├── docs/                  # API、设计与运维文档
 ├── compose.yaml           # 生产部署（只拉 GHCR 镜像）
@@ -79,6 +80,7 @@ docker compose up -d
 docker compose ps
 curl http://127.0.0.1:8080/healthz
 curl http://127.0.0.1:8080/readyz
+# 浏览器打开 http://127.0.0.1:8080/ ，使用 API Key 登录管理台
 ```
 
 镜像在 `compose.yaml` 中固定为 `ghcr.io/fei-ai-hub/notify-hub:v0.1.0`。不要使用 `latest`，也不要省略 tag。升级只修改 tag，然后重新执行 `docker compose pull && docker compose up -d`。
@@ -321,15 +323,15 @@ SQLite 使用 WAL 模式，运行中直接复制文件可能丢失未检查点�
 
 后续计划：
 
-1. `web/` 前端管理界面
-2. 异步队列、失败重试和死信记录
-3. 通知模板与变量渲染
-4. 订阅偏好、路由规则和更细粒度限流
-5. 多租户与渠道密钥加密存储
+1. 异步队列、失败重试和死信记录
+2. 通知模板与变量渲染
+3. 订阅偏好、路由规则和更细粒度限流
+4. 多租户与渠道密钥加密存储
 
 ## 文档
 
 - [API 文档](docs/api.md)
 - [设计说明](docs/design.md)
 - [部署与运维](docs/operations.md)
+- [Web 管理台](web/README.md)
 - [Release notes 模板](docs/release-notes-template.md)

@@ -107,6 +107,8 @@ curl http://127.0.0.1:8080/readyz
 curl -H "X-API-Key: $NOTIFY_API_KEY" http://127.0.0.1:8080/metrics
 ```
 
+浏览器访问 `http://127.0.0.1:8080/` 可使用内置 Web 管理台，使用管理员或发送密钥登录。
+
 - `/healthz`、`/readyz` 不需要鉴权。
 - `/metrics` 需要管理员密钥，Prometheus 指标前缀为 `notify_hub_`。
 - 日志驱动已配置轮转（`10m` x `3`），长期审计请另接日志系统。
