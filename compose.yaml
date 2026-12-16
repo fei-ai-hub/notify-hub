@@ -2,7 +2,7 @@ name: notify-hub
 
 services:
   notify-hub:
-    image: ghcr.io/fei-ai-hub/notify-hub:v0.5.2
+    image: ghcr.io/fei-ai-hub/notify-hub:v0.6.0
     container_name: notify-hub
     restart: unless-stopped
     init: true
