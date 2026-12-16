@@ -470,6 +470,29 @@ class Suite:
         status, _, body = self.client.request("GET", "/api/v1/channels", bearer=True)
         self.check("Authorization Bearer 鉴权成功", status == 200, f"{status} {body}")
 
+        # 1.1 Application creation for send keys.
+        app_name = f"e2e-app-{self.suffix}"
+        status, _, body = self.client.request(
+            "POST", "/api/v1/applications", {"name": app_name}
+        )
+        app_id = body.get("id") if isinstance(body, dict) else None
+        self.check(
+            "创建应用返回 201",
+            status == 201 and isinstance(app_id, str) and body.get("name") == app_name,
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request("GET", "/api/v1/applications")
+        app_items = body.get("items", []) if isinstance(body, dict) else []
+        self.check(
+            "应用列表包含新建应用",
+            status == 200
+            and any(
+                item.get("id") == app_id and item.get("name") == app_name
+                for item in app_items
+            ),
+            f"{status} {body}",
+        )
+
         # 2. Channel validation and CRUD.
         status, _, body = self.create_channel(f"log-{self.suffix}", "log", {"level": "info"})
         self.check(
@@ -674,7 +697,7 @@ class Suite:
         status, _, body = self.client.request(
             "POST",
             "/api/v1/send-keys",
-            {"name": f"send-only-{self.suffix}"},
+            {"name": f"send-only-{self.suffix}", "application_id": app_id},
         )
         send_only_key = body.get("api_key") if isinstance(body, dict) else None
         self.check(
@@ -682,6 +705,8 @@ class Suite:
             status == 201
             and isinstance(send_only_key, str)
             and send_only_key.startswith("nh_send_")
+            and body.get("application_id") == app_id
+            and body.get("application_name") == app_name
             and "key_hash" not in json.dumps(body),
             f"{status} keys={sorted(body.keys()) if isinstance(body, dict) else type(body).__name__}",
         )
@@ -788,6 +813,7 @@ class Suite:
             "POST",
             "/api/v1/send-keys",
             {
+                "application_id": app_id,
                 "name": f"managed-{self.suffix}",
                 "allowed_channels": [log_id],
             },
@@ -847,9 +873,12 @@ class Suite:
                 "channels": [log_id],
             },
         )
+        managed_notification_id = body.get("id") if isinstance(body, dict) else None
         self.check(
             "托管发送密钥发送到允许渠道成功",
-            status == 201,
+            status == 201
+            and body.get("application_id") == app_id
+            and body.get("application_name") == app_name,
             f"{status} {body}",
         )
         status, _, _ = managed_client.request(
@@ -863,15 +892,72 @@ class Suite:
         status, _, _ = managed_client.request("GET", "/api/v1/send/channels")
         self.check("删除后托管发送密钥立即失效返回 401", status == 401, str(status))
 
+        # Rotate the send key under the same application and verify history linkage.
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/send-keys",
+            {
+                "application_id": app_id,
+                "name": f"managed-rotated-{self.suffix}",
+                "allowed_channels": [log_id],
+            },
+        )
+        rotated_key = body.get("api_key") if isinstance(body, dict) else None
+        self.check(
+            "同应用创建轮换发送密钥返回 201",
+            status == 201
+            and isinstance(rotated_key, str)
+            and body.get("application_id") == app_id
+            and body.get("application_name") == app_name,
+            f"{status} {body}",
+        )
+        rotated_client = APIClient(self.client.base_url, rotated_key)
+        status, _, body = rotated_client.request(
+            "POST",
+            "/api/v1/notifications",
+            {
+                "title": f"轮换密钥-{self.suffix}",
+                "content": "rotated key sends under the same application",
+                "channels": [log_id],
+            },
+        )
+        rotated_notification_id = body.get("id") if isinstance(body, dict) else None
+        self.check(
+            "轮换发送密钥发送通知成功",
+            status == 201
+            and body.get("application_id") == app_id
+            and body.get("application_name") == app_name,
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "GET", f"/api/v1/notifications?application_id={app_id}"
+        )
+        app_notifications = body.get("items", []) if isinstance(body, dict) else []
+        app_notification_ids = {item.get("id") for item in app_notifications}
+        self.check(
+            "按应用筛选可关联轮换前后通知",
+            status == 200
+            and len(app_notifications) >= 3
+            and {send_only_id, managed_notification_id, rotated_notification_id}
+            <= app_notification_ids
+            and notification_id not in app_notification_ids
+            and all(
+                item.get("application_id") == app_id
+                and item.get("application_name") == app_name
+                for item in app_notifications
+            ),
+            f"{status} {body}",
+        )
+
         # 3.7 API key expiration validation and response normalization.
         for label, payload in (
             (
                 "非法过期时间格式",
-                {"name": f"expiry-bad-{self.suffix}", "expires_at": "not-a-time"},
+                {"application_id": app_id, "name": f"expiry-bad-{self.suffix}", "expires_at": "not-a-time"},
             ),
             (
                 "过去过期时间",
-                {"name": f"expiry-past-{self.suffix}", "expires_at": "2020-01-01T00:00:00Z"},
+                {"application_id": app_id, "name": f"expiry-past-{self.suffix}", "expires_at": "2020-01-01T00:00:00Z"},
             ),
         ):
             status, _, body = self.client.request("POST", "/api/v1/send-keys", payload)
@@ -884,6 +970,7 @@ class Suite:
             "POST",
             "/api/v1/send-keys",
             {
+                "application_id": app_id,
                 "name": f"expiry-future-{self.suffix}",
                 "expires_at": "2099-01-01T08:00:00+08:00",
             },
