@@ -4,6 +4,8 @@
 
 当前版本：`v0.5.1`，提供 HTTP API 和内置 Web 管理台（访问服务根路径 `/`）。
 
+外部程序（业务系统、脚本、监控告警、CI/CD 等）接入请直接阅读：[外部程序接入指南](docs/integration.md)。
+
 ## 特性
 
 - 统一发送接口：一次请求可同时投递多个渠道；`channels` 必填，不会隐式广播
@@ -378,6 +380,7 @@ SQLite 使用 WAL 模式，运行中直接复制文件可能丢失未检查点�
 
 ## 文档
 
+- [外部程序接入指南](docs/integration.md)
 - [API 文档](docs/api.md)
 - [设计说明](docs/design.md)
 - [部署与运维](docs/operations.md)
