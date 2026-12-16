@@ -86,11 +86,11 @@ func accessLogMiddleware(logger *slog.Logger) gin.HandlerFunc {
 	}
 }
 
-func authMiddleware(adminKey, sendKey string, sendAllowedChannels []string, allowSend bool, sessions *session.Manager, authFailures *authFailureLimiter, lookupSendKey sendKeyLookupFunc, logger *slog.Logger) gin.HandlerFunc {
+func authMiddleware(adminKey string, allowSend bool, sessions *session.Manager, authFailures *authFailureLimiter, lookupSendKey sendKeyLookupFunc, logger *slog.Logger) gin.HandlerFunc {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	if adminKey == "" && sendKey == "" && lookupSendKey == nil {
+	if adminKey == "" && lookupSendKey == nil {
 		return func(c *gin.Context) {
 			c.Set(authScopeKey, authScopeAdmin)
 			c.Set(authRateLimitKey, authScopeAdmin)
@@ -98,12 +98,9 @@ func authMiddleware(adminKey, sendKey string, sendAllowedChannels []string, allo
 		}
 	}
 
-	var adminHash, sendHash [sha256.Size]byte
+	var adminHash [sha256.Size]byte
 	if adminKey != "" {
 		adminHash = sha256.Sum256([]byte(adminKey))
-	}
-	if sendKey != "" {
-		sendHash = sha256.Sum256([]byte(sendKey))
 	}
 
 	return func(c *gin.Context) {
@@ -114,27 +111,11 @@ func authMiddleware(adminKey, sendKey string, sendAllowedChannels []string, allo
 		if provided != "" {
 			providedHash := sha256.Sum256([]byte(provided))
 			adminMatch := adminKey != "" && subtle.ConstantTimeCompare(providedHash[:], adminHash[:]) == 1
-			sendMatch := sendKey != "" && subtle.ConstantTimeCompare(providedHash[:], sendHash[:]) == 1
-
-			switch {
-			case adminMatch:
+			if adminMatch {
 				authFailures.reset(clientIP)
 				c.Set(authScopeKey, authScopeAdmin)
 				c.Set(authRateLimitKey, authScopeAdmin)
 				c.Next()
-				return
-			case allowSend && sendMatch:
-				authFailures.reset(clientIP)
-				setSendKeyScope(c, sendAllowedChannels, "send:env")
-				c.Next()
-				return
-			case sendMatch:
-				logger.Warn("authorization denied",
-					"client_ip", clientIP,
-					"path", c.Request.URL.Path,
-					"request_id", requestIDFrom(c),
-					"reason", "send key is not allowed on this endpoint")
-				respondError(c, http.StatusForbidden, "forbidden", "API key does not have permission for this endpoint")
 				return
 			}
 

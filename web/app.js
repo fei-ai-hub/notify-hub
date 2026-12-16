@@ -1143,7 +1143,7 @@
         <div class="toolbar">
           <div>
             <h2>发送密钥</h2>
-            <p class="muted small">共 ${keys.length} 个托管密钥；完整密钥仅在创建时显示一次，服务端只保存 SHA-256 摘要。环境变量中的静态发送密钥仍可使用，但不在此列表管理。</p>
+            <p class="muted small">共 ${keys.length} 个发送密钥；完整密钥仅在创建时显示一次，服务端只保存 SHA-256 摘要。</p>
           </div>
           <div class="toolbar-actions">
             <button class="btn btn-ghost" type="button" data-action="refresh-send-keys" ${state.sendKeysLoading ? 'disabled' : ''}>刷新</button>

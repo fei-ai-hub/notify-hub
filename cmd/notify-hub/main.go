@@ -37,10 +37,6 @@ func run() error {
 	logger := newLogger(cfg)
 	slog.SetDefault(logger)
 
-	if cfg.SendAPIKey != "" {
-		logger.Info("send-only API key is enabled")
-	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -114,7 +110,6 @@ func run() error {
 			"http_addr", cfg.HTTPAddr,
 			"db_path", cfg.DBPath,
 			"auth_enabled", cfg.AdminAPIKey != "",
-			"send_auth_enabled", cfg.SendAPIKey != "",
 			"login_user", cfg.AdminUsername)
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErr <- err

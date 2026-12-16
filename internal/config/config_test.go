@@ -11,7 +11,6 @@ import (
 
 const (
 	testAdminKey  = "0123456789abcdef0123456789abcdef"
-	testSendKey   = "fedcba9876543210fedcba9876543210"
 	testSecretKey = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 )
 
@@ -22,8 +21,6 @@ var configEnvKeys = []string{
 	"NOTIFY_API_KEY_FILE",
 	"NOTIFY_ADMIN_API_KEY",
 	"NOTIFY_ADMIN_API_KEY_FILE",
-	"NOTIFY_SEND_API_KEY",
-	"NOTIFY_SEND_API_KEY_FILE",
 	"NOTIFY_ADMIN_USERNAME",
 	"NOTIFY_ADMIN_PASSWORD",
 	"NOTIFY_ADMIN_PASSWORD_FILE",
@@ -39,7 +36,6 @@ var configEnvKeys = []string{
 	"NOTIFY_MAX_CONCURRENT_DELIVERIES",
 	"NOTIFY_RETENTION_DAYS",
 	"NOTIFY_AUTH_FAILURE_LIMIT",
-	"NOTIFY_SEND_ALLOWED_CHANNELS",
 	"NOTIFY_WEBHOOK_ALLOWED_HOSTS",
 }
 
@@ -70,8 +66,8 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.DBPath != "./data/notify-hub.db" {
 		t.Fatalf("DBPath = %q", cfg.DBPath)
 	}
-	if cfg.AdminAPIKey != testAdminKey || cfg.SendAPIKey != "" {
-		t.Fatalf("unexpected keys: admin=%q send=%q", cfg.AdminAPIKey, cfg.SendAPIKey)
+	if cfg.AdminAPIKey != testAdminKey {
+		t.Fatalf("AdminAPIKey = %q", cfg.AdminAPIKey)
 	}
 	if len(cfg.SecretKey) != 32 {
 		t.Fatalf("SecretKey length = %d, want 32", len(cfg.SecretKey))
@@ -106,8 +102,8 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.AuthFailureLimit != 10 {
 		t.Fatalf("AuthFailureLimit = %d, want 10", cfg.AuthFailureLimit)
 	}
-	if len(cfg.SendAllowedChannels) != 0 || len(cfg.WebhookAllowedHosts) != 0 {
-		t.Fatalf("unexpected allowlists: send=%v webhook=%v", cfg.SendAllowedChannels, cfg.WebhookAllowedHosts)
+	if len(cfg.WebhookAllowedHosts) != 0 {
+		t.Fatalf("WebhookAllowedHosts = %v", cfg.WebhookAllowedHosts)
 	}
 }
 
@@ -145,10 +141,8 @@ func TestLoadRateLimitAndTrustedProxies(t *testing.T) {
 func TestLoadRetentionAndAllowlists(t *testing.T) {
 	clearConfigEnv(t)
 	t.Setenv("NOTIFY_API_KEY", testAdminKey)
-	t.Setenv("NOTIFY_SEND_API_KEY", testSendKey)
 	t.Setenv("NOTIFY_RETENTION_DAYS", "0")
 	t.Setenv("NOTIFY_AUTH_FAILURE_LIMIT", "25")
-	t.Setenv("NOTIFY_SEND_ALLOWED_CHANNELS", "log, mail, log")
 	t.Setenv("NOTIFY_WEBHOOK_ALLOWED_HOSTS", "hooks.example.com, *.internal.example, 10.0.0.0/8")
 
 	cfg, err := Load()
@@ -161,9 +155,6 @@ func TestLoadRetentionAndAllowlists(t *testing.T) {
 	if cfg.AuthFailureLimit != 25 {
 		t.Fatalf("AuthFailureLimit = %d, want 25", cfg.AuthFailureLimit)
 	}
-	if strings.Join(cfg.SendAllowedChannels, ",") != "log,mail" {
-		t.Fatalf("SendAllowedChannels = %v", cfg.SendAllowedChannels)
-	}
 	if strings.Join(cfg.WebhookAllowedHosts, ",") != "hooks.example.com,*.internal.example,10.0.0.0/8" {
 		t.Fatalf("WebhookAllowedHosts = %v", cfg.WebhookAllowedHosts)
 	}
@@ -173,7 +164,6 @@ func TestLoadAdminKeyPrecedence(t *testing.T) {
 	clearConfigEnv(t)
 	t.Setenv("NOTIFY_API_KEY", strings.Repeat("l", 32))
 	t.Setenv("NOTIFY_ADMIN_API_KEY", testAdminKey)
-	t.Setenv("NOTIFY_SEND_API_KEY", testSendKey)
 
 	cfg, err := Load()
 	if err != nil {
@@ -181,25 +171,17 @@ func TestLoadAdminKeyPrecedence(t *testing.T) {
 	}
 	if cfg.AdminAPIKey != testAdminKey {
 		t.Fatalf("AdminAPIKey = %q", cfg.AdminAPIKey)
-	}
-	if cfg.SendAPIKey != testSendKey {
-		t.Fatalf("SendAPIKey = %q", cfg.SendAPIKey)
 	}
 }
 
-func TestLoadReadsKeysFromFiles(t *testing.T) {
+func TestLoadReadsAdminKeyFromFile(t *testing.T) {
 	clearConfigEnv(t)
 	dir := t.TempDir()
 	adminFile := filepath.Join(dir, "admin")
-	sendFile := filepath.Join(dir, "send")
 	if err := os.WriteFile(adminFile, []byte(testAdminKey+"\n"), 0o600); err != nil {
 		t.Fatalf("write admin key: %v", err)
 	}
-	if err := os.WriteFile(sendFile, []byte(testSendKey+"\n"), 0o600); err != nil {
-		t.Fatalf("write send key: %v", err)
-	}
 	t.Setenv("NOTIFY_API_KEY_FILE", adminFile)
-	t.Setenv("NOTIFY_SEND_API_KEY_FILE", sendFile)
 
 	cfg, err := Load()
 	if err != nil {
@@ -207,9 +189,6 @@ func TestLoadReadsKeysFromFiles(t *testing.T) {
 	}
 	if cfg.AdminAPIKey != testAdminKey {
 		t.Fatalf("AdminAPIKey = %q", cfg.AdminAPIKey)
-	}
-	if cfg.SendAPIKey != testSendKey {
-		t.Fatalf("SendAPIKey = %q", cfg.SendAPIKey)
 	}
 }
 
@@ -222,8 +201,7 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 		{
 			name: "missing admin key",
 			env: map[string]string{
-				"NOTIFY_API_KEY":      "",
-				"NOTIFY_SEND_API_KEY": testSendKey,
+				"NOTIFY_API_KEY": "",
 			},
 			wantErr: "must be set",
 		},
@@ -241,21 +219,6 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 			name:    "short admin key",
 			env:     map[string]string{"NOTIFY_API_KEY": "short-key"},
 			wantErr: "at least 32 characters",
-		},
-		{
-			name: "short send key",
-			env: map[string]string{
-				"NOTIFY_SEND_API_KEY": "short-key",
-			},
-			wantErr: "at least 32 characters",
-		},
-		{
-			name: "send key equal to admin key",
-			env: map[string]string{
-				"NOTIFY_API_KEY":      testAdminKey,
-				"NOTIFY_SEND_API_KEY": testAdminKey,
-			},
-			wantErr: "must be different",
 		},
 		{
 			name:    "invalid log format",
@@ -327,11 +290,6 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 			name:    "negative auth failure limit",
 			env:     map[string]string{"NOTIFY_AUTH_FAILURE_LIMIT": "-1"},
 			wantErr: "NOTIFY_AUTH_FAILURE_LIMIT",
-		},
-		{
-			name:    "send allowlist without send key",
-			env:     map[string]string{"NOTIFY_SEND_ALLOWED_CHANNELS": "log"},
-			wantErr: "requires NOTIFY_SEND_API_KEY",
 		},
 	}
 

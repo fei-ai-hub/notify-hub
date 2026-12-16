@@ -99,8 +99,8 @@ func NewRouter(cfg config.Config, svc *service.Service, creds *auth.Manager, log
 	api := router.Group("/api/v1")
 	api.Use(bodyLimitMiddleware(maxBodyBytes))
 
-	adminOnly := authMiddleware(cfg.AdminAPIKey, cfg.SendAPIKey, cfg.SendAllowedChannels, false, sessions, authFailures, lookupSendKey, logger)
-	adminOrSend := authMiddleware(cfg.AdminAPIKey, cfg.SendAPIKey, cfg.SendAllowedChannels, true, sessions, authFailures, lookupSendKey, logger)
+	adminOnly := authMiddleware(cfg.AdminAPIKey, false, sessions, authFailures, lookupSendKey, logger)
+	adminOrSend := authMiddleware(cfg.AdminAPIKey, true, sessions, authFailures, lookupSendKey, logger)
 	rateLimit := rateLimitMiddleware(cfg.RateLimitRPS, cfg.RateLimitBurst)
 
 	// Session endpoints manage their own cookie/CSRF checks. They are outside

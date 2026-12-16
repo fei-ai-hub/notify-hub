@@ -48,10 +48,9 @@ image: ghcr.io/fei-ai-hub/notify-hub:v0.4.0
 
 ```dotenv
 NOTIFY_API_KEY_FILE=/run/secrets/notify_api_key
-# NOTIFY_SEND_API_KEY_FILE=/run/secrets/notify_send_api_key
 ```
 
-应用会读取文件内容并去掉首尾空白。`NOTIFY_API_KEY` 与 `NOTIFY_API_KEY_FILE` 不能同时设置；管理员密钥和发送密钥必须不同且至少 32 字符。
+应用会读取文件内容并去掉首尾空白。`NOTIFY_API_KEY` 与 `NOTIFY_API_KEY_FILE` 不能同时设置，管理员密钥至少 32 字符；发送密钥通过 Web 管理台或管理员 API 创建。
 
 ### 渠道配置加密密钥
 
@@ -78,12 +77,10 @@ NOTIFY_SECRET_KEY=<64 位十六进制密钥>
 
 ### 发送密钥管理
 
-发送密钥分为托管密钥和环境变量静态密钥：
-
-- 托管密钥通过 Web 管理台「发送密钥」或管理员 API `GET/POST /api/v1/send-keys`、`DELETE /api/v1/send-keys/{id}` 管理，可新增和删除多个密钥。
+- 发送密钥通过 Web 管理台「发送密钥」或管理员 API `GET/POST /api/v1/send-keys`、`DELETE /api/v1/send-keys/{id}` 管理，可新增和删除多个密钥。
 - 创建时可选择允许的渠道；留空表示全部启用渠道。每个密钥只能投递到自己的允许渠道，并只能查询这些渠道；每个发送密钥独立限流。
 - 完整密钥只在创建响应中返回一次，服务端只保存 SHA-256 摘要和 `key_hint`；删除后立即吊销，使用该密钥的请求返回 `401`。
-- `NOTIFY_SEND_API_KEY` 仍作为可选的环境变量静态发送密钥保留兼容，`NOTIFY_SEND_ALLOWED_CHANNELS` 仅限制该静态密钥；静态密钥不会出现在托管密钥列表中。迁移时可先在界面创建托管密钥并验证，再移除环境变量并重启。
+- 升级提示：发送密钥不再从环境变量读取。升级到该版本后，请先在管理台创建发送密钥并分配给业务系统，再清理旧 `.env` 中的发送密钥配置；旧环境变量会被忽略，不会继续生效。
 
 ### Web 管理台登录
 

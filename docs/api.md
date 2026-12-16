@@ -20,12 +20,7 @@ X-API-Key: <NOTIFY_API_KEY>
 Authorization: Bearer <NOTIFY_API_KEY>
 ```
 
-`NOTIFY_API_KEY` / `NOTIFY_ADMIN_API_KEY` 是管理员密钥，可访问全部接口。发送密钥只能调用 `POST /notifications` 和 `GET /send/channels`；访问渠道管理、发信配置、发送密钥管理、通知列表、通知详情或指标返回 `403`。发送密钥有两种来源：
-
-- **托管发送密钥**：管理员通过 `POST /send-keys` 或 Web 管理台「发送密钥」创建，可配置每个密钥允许使用的渠道（`allowed_channels`），完整密钥只在创建时返回一次，数据库只保存 SHA-256 摘要；删除后立即失效。
-- **环境变量静态发送密钥**：可选的 `NOTIFY_SEND_API_KEY`，兼容旧部署；如果配置了 `NOTIFY_SEND_ALLOWED_CHANNELS`，只能使用列表中的渠道（ID 或名称），`GET /send/channels` 也只返回其中已启用的渠道。静态密钥不会出现在托管密钥列表中。
-
-发送密钥指定未授权渠道时返回 `403`。
+`NOTIFY_API_KEY` / `NOTIFY_ADMIN_API_KEY` 是管理员密钥，可访问全部接口。发送密钥只能调用 `POST /notifications` 和 `GET /send/channels`；访问渠道管理、发信配置、发送密钥管理、通知列表、通知详情或指标返回 `403`。发送密钥由管理员通过 `POST /send-keys` 或 Web 管理台「发送密钥」创建，可配置每个密钥允许使用的渠道（`allowed_channels`），完整密钥只在创建时返回一次，数据库只保存 SHA-256 摘要；删除后立即失效。发送密钥指定未授权渠道时返回 `403`。
 
 ### 2. Web 管理台会话（用户名密码）
 
@@ -362,7 +357,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 - `partial`：部分渠道成功
 - `failed`：全部渠道失败
 
-投递记录 `status` 为 `pending`、`success` 或 `failed`，失败时包含 `error`。`channel_config` 是投递时的脱敏配置快照，渠道后续修改或删除后仍可追溯当时的 URL、收件人等目标信息；邮件渠道快照包含解析后的 SMTP 主机、发件人、收件人和脱敏密码 `***`。使用发送密钥（托管密钥或 `NOTIFY_SEND_API_KEY`）调用 `POST /notifications` 时，`deliveries` 中不包含 `channel_config`；管理员密钥始终可见。
+投递记录 `status` 为 `pending`、`success` 或 `failed`，失败时包含 `error`。`channel_config` 是投递时的脱敏配置快照，渠道后续修改或删除后仍可追溯当时的 URL、收件人等目标信息；邮件渠道快照包含解析后的 SMTP 主机、发件人、收件人和脱敏密码 `***`。使用发送密钥调用 `POST /notifications` 时，`deliveries` 中不包含 `channel_config`；管理员密钥始终可见。
 
 服务启动时会收尾上次进程遗留的 `processing` 通知，并修复任何仍包含 `pending` 投递的通知：`pending` 投递标记为 `failed` 并写入中断原因，通知状态根据已完成的投递重新汇总为 `success` / `partial` / `failed`。这些记录不会自动重新投递。
 
@@ -370,7 +365,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 
 ### `GET /send/channels`
 
-返回当前 API Key 可以投递的启用渠道，不包含任何渠道配置。管理员密钥（或管理员会话）返回全部启用渠道；托管发送密钥按创建时配置的 `allowed_channels` 过滤（为空表示全部启用渠道）；环境变量静态发送密钥按 `NOTIFY_SEND_ALLOWED_CHANNELS` 过滤（按渠道 ID 或名称匹配，留空表示全部启用渠道）。
+返回当前 API Key 可以投递的启用渠道，不包含任何渠道配置。管理员密钥（或管理员会话）返回全部启用渠道；发送密钥按创建时配置的 `allowed_channels` 过滤（为空表示全部启用渠道，按渠道 ID 或名称匹配）。
 
 ```json
 {
@@ -412,7 +407,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 - 最多指定 100 个渠道，重复目标自动去重
 - 指定已禁用或不存在的渠道返回 `400`
 - 必须显式指定至少一个可用渠道，不会隐式广播到全部渠道
-- 发送密钥配置了允许渠道限制时（托管密钥的 `allowed_channels` 或静态密钥的 `NOTIFY_SEND_ALLOWED_CHANNELS`），只能使用允许且已启用的渠道；未授权渠道返回 `403`，可先调用 `GET /send/channels` 查询当前密钥可用渠道
+- 发送密钥配置了允许渠道限制时（`allowed_channels`），只能使用允许且已启用的渠道；未授权渠道返回 `403`，可先调用 `GET /send/channels` 查询当前密钥可用渠道
 
 请求会等待投递完成，返回 `201 Created` 和最终通知对象，`Location` 指向通知详情。渠道投递并发执行，整体受 `NOTIFY_DISPATCH_TIMEOUT` 限制；所有通知共用的并发出站投递数受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 限制。
 

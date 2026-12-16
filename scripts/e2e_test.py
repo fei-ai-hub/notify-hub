@@ -288,9 +288,8 @@ def read_jsonl(path):
 
 
 class Suite:
-    def __init__(self, client, mocks, mock_dir, send_key):
+    def __init__(self, client, mocks, mock_dir):
         self.client = client
-        self.send_client = APIClient(client.base_url, send_key)
         self.mocks = mocks
         self.mock_dir = Path(mock_dir)
         self.suffix = str(int(time.time()))
@@ -642,12 +641,27 @@ class Suite:
         notification_id = body.get("id") if isinstance(body, dict) else None
 
         # 3.5 Send-only key permissions and idempotency payload binding.
-        status, _, _ = self.send_client.request("GET", "/api/v1/channels")
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/send-keys",
+            {"name": f"send-only-{self.suffix}"},
+        )
+        send_only_key = body.get("api_key") if isinstance(body, dict) else None
+        self.check(
+            "创建发送密钥用于权限测试返回 201",
+            status == 201
+            and isinstance(send_only_key, str)
+            and send_only_key.startswith("nh_send_")
+            and "key_hash" not in json.dumps(body),
+            f"{status} keys={sorted(body.keys()) if isinstance(body, dict) else type(body).__name__}",
+        )
+        send_only_client = APIClient(self.client.base_url, send_only_key)
+        status, _, _ = send_only_client.request("GET", "/api/v1/channels")
         self.check("发送密钥访问渠道列表返回 403", status == 403, str(status))
-        status, _, _ = self.send_client.request("GET", "/api/v1/notifications")
+        status, _, _ = send_only_client.request("GET", "/api/v1/notifications")
         self.check("发送密钥访问通知列表返回 403", status == 403, str(status))
 
-        status, _, body = self.send_client.request("GET", "/api/v1/send/channels")
+        status, _, body = send_only_client.request("GET", "/api/v1/send/channels")
         supported_channels = body.get("items", []) if isinstance(body, dict) else []
         expected_channels = {
             f"log-{self.suffix}",
@@ -663,7 +677,7 @@ class Suite:
             f"{status} {body}",
         )
 
-        status, _, body = self.send_client.request(
+        status, _, body = send_only_client.request(
             "POST",
             "/api/v1/notifications",
             {
@@ -681,7 +695,7 @@ class Suite:
             and all("channel_config" not in item for item in send_only_deliveries),
             f"{send_only_deliveries}",
         )
-        status, _, body = self.send_client.request(
+        status, _, body = send_only_client.request(
             "GET", f"/api/v1/notifications/{send_only_id}"
         )
         self.check(
@@ -1150,14 +1164,12 @@ def main():
     # chown 10001:10001 instead.
     os.chmod(data_dir, 0o777)
     api_key = secrets.token_hex(24)
-    send_key = secrets.token_hex(24)
     api_port = free_port()
     base_url = f"http://127.0.0.1:{api_port}"
     env = os.environ.copy()
     env.update(
         {
             "NOTIFY_API_KEY": api_key,
-            "NOTIFY_SEND_API_KEY": send_key,
             "NOTIFY_SECRET_KEY": secrets.token_hex(32),
             "NOTIFY_SECRET_KEY_FILE": "",
             "NOTIFY_ADMIN_USERNAME": "admin",
@@ -1188,7 +1200,7 @@ def main():
 
         print("==> 运行端到端测试", flush=True)
         client = APIClient(base_url, api_key)
-        suite = Suite(client, mocks, mock_dir, send_key)
+        suite = Suite(client, mocks, mock_dir)
         success = suite.run()
     except subprocess.CalledProcessError as exc:
         print(f"\n错误: 命令执行失败 (exit={exc.returncode})", file=sys.stderr)

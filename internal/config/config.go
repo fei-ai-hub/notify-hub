@@ -32,7 +32,6 @@ type Config struct {
 	HTTPAddr        string
 	DBPath          string
 	AdminAPIKey     string
-	SendAPIKey      string
 	LogLevel        slog.Level
 	LogFormat       string
 	ShutdownTimeout time.Duration
@@ -44,7 +43,6 @@ type Config struct {
 	MaxConcurrentDeliveries int
 	RetentionDays           int
 	AuthFailureLimit        int
-	SendAllowedChannels     []string
 	WebhookAllowedHosts     []string
 
 	// SecretKey is the 32-byte AES-256-GCM key used to encrypt channel
@@ -70,21 +68,6 @@ func Load() (Config, error) {
 	}
 	if len(adminKey) < minAPIKeyLength {
 		return Config{}, fmt.Errorf("%s must be at least %d characters", adminKeySource, minAPIKeyLength)
-	}
-
-	sendKey, err := loadSecret("NOTIFY_SEND_API_KEY")
-	if err != nil {
-		return Config{}, err
-	}
-	if sendKey != "" && len(sendKey) < minAPIKeyLength {
-		return Config{}, fmt.Errorf("NOTIFY_SEND_API_KEY must be at least %d characters", minAPIKeyLength)
-	}
-	if sendKey != "" && sendKey == adminKey {
-		return Config{}, fmt.Errorf("NOTIFY_SEND_API_KEY must be different from the admin API key")
-	}
-	sendAllowedChannels := parseList(getenv("NOTIFY_SEND_ALLOWED_CHANNELS", ""))
-	if len(sendAllowedChannels) > 0 && sendKey == "" {
-		return Config{}, fmt.Errorf("NOTIFY_SEND_ALLOWED_CHANNELS requires NOTIFY_SEND_API_KEY")
 	}
 
 	secretKeyRaw, err := loadSecret("NOTIFY_SECRET_KEY")
@@ -132,7 +115,6 @@ func Load() (Config, error) {
 		HTTPAddr:                  strings.TrimSpace(getenv("NOTIFY_HTTP_ADDR", ":8080")),
 		DBPath:                    strings.TrimSpace(getenv("NOTIFY_DB_PATH", "./data/notify-hub.db")),
 		AdminAPIKey:               adminKey,
-		SendAPIKey:                sendKey,
 		SecretKey:                 secretKey,
 		LogFormat:                 strings.ToLower(strings.TrimSpace(getenv("NOTIFY_LOG_FORMAT", "text"))),
 		AdminUsername:             adminUsername,
@@ -235,7 +217,6 @@ func Load() (Config, error) {
 	}
 	cfg.AuthFailureLimit = authFailureLimit
 
-	cfg.SendAllowedChannels = sendAllowedChannels
 	cfg.WebhookAllowedHosts = parseList(getenv("NOTIFY_WEBHOOK_ALLOWED_HOSTS", ""))
 
 	return cfg, nil

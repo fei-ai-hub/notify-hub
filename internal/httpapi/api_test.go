@@ -655,11 +655,7 @@ func TestIdempotencyKeyPreventsDuplicateSends(t *testing.T) {
 }
 
 func TestSendOnlyAPIKeyPermissions(t *testing.T) {
-	const sendKey = "send-only-key"
-	api := newTestAPIWithConfig(t, config.Config{
-		AdminAPIKey: testAPIKey,
-		SendAPIKey:  sendKey,
-	})
+	api := newTestAPI(t)
 
 	resp, data := api.do(http.MethodPost, "/api/v1/channels", map[string]any{
 		"name":   "local-log",
@@ -668,6 +664,17 @@ func TestSendOnlyAPIKeyPermissions(t *testing.T) {
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("admin create channel status = %d, body = %s", resp.StatusCode, data)
+	}
+
+	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{"name": "send-only"})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("admin create send key status = %d, body = %s", resp.StatusCode, data)
+	}
+	sendKey := decode[struct {
+		APIKey string `json:"api_key"`
+	}](t, data).APIKey
+	if sendKey == "" {
+		t.Fatal("created send key missing api_key")
 	}
 
 	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
@@ -817,12 +824,7 @@ func TestAuthFailureRateLimit(t *testing.T) {
 }
 
 func TestSendKeyChannelAllowlist(t *testing.T) {
-	const sendKey = "send-only-key"
-	api := newTestAPIWithConfig(t, config.Config{
-		AdminAPIKey:         testAPIKey,
-		SendAPIKey:          sendKey,
-		SendAllowedChannels: []string{"allowed", "disabled-allowed"},
-	})
+	api := newTestAPI(t)
 
 	for _, tc := range []struct {
 		name    string
@@ -846,6 +848,20 @@ func TestSendKeyChannelAllowlist(t *testing.T) {
 		}
 	}
 
+	resp, data := api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
+		"name":             "allowlist",
+		"allowed_channels": []string{"allowed", "disabled-allowed"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create allowlisted send key status = %d, body = %s", resp.StatusCode, data)
+	}
+	sendKey := decode[struct {
+		APIKey string `json:"api_key"`
+	}](t, data).APIKey
+	if sendKey == "" {
+		t.Fatal("created allowlisted send key missing api_key")
+	}
+
 	type supportedChannel struct {
 		ID     string          `json:"id"`
 		Name   string          `json:"name"`
@@ -856,7 +872,7 @@ func TestSendKeyChannelAllowlist(t *testing.T) {
 		Items []supportedChannel `json:"items"`
 	}
 
-	resp, data := api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, sendKey)
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, sendKey)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("send key supported channels status = %d, want 200, body = %s", resp.StatusCode, data)
 	}
@@ -907,15 +923,10 @@ func TestSendKeyChannelAllowlist(t *testing.T) {
 }
 
 func TestSendKeyManagementAndAuthentication(t *testing.T) {
-	const envSendKey = "env-send-key"
-	api := newTestAPIWithConfig(t, config.Config{
-		AdminAPIKey:         testAPIKey,
-		SendAPIKey:          envSendKey,
-		SendAllowedChannels: []string{"env-allowed"},
-	})
+	api := newTestAPI(t)
 
 	channelIDs := make(map[string]string)
-	for _, name := range []string{"allowed", "blocked", "env-allowed"} {
+	for _, name := range []string{"allowed", "blocked", "other"} {
 		resp, data := api.do(http.MethodPost, "/api/v1/channels", map[string]any{
 			"name":   name,
 			"type":   "log",
@@ -1032,20 +1043,6 @@ func TestSendKeyManagementAndAuthentication(t *testing.T) {
 		}
 	}
 
-	// Existing environment send key keeps its configured allowlist.
-	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, envSendKey)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("env send key supported channels status = %d, body = %s", resp.StatusCode, data)
-	}
-	envSupported := decode[struct {
-		Items []struct {
-			Name string `json:"name"`
-		} `json:"items"`
-	}](t, data)
-	if len(envSupported.Items) != 1 || envSupported.Items[0].Name != "env-allowed" {
-		t.Fatalf("env send key supported channels = %+v, want env-allowed only", envSupported.Items)
-	}
-
 	// An unrestricted managed key can use every enabled channel.
 	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{"name": "all-channels"})
 	if resp.StatusCode != http.StatusCreated {
@@ -1058,6 +1055,21 @@ func TestSendKeyManagementAndAuthentication(t *testing.T) {
 	}](t, data)
 	if len(unrestricted.AllowedChannels) != 0 || unrestricted.APIKey == "" {
 		t.Fatalf("unrestricted send key = %+v", unrestricted)
+	}
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, unrestricted.APIKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unrestricted key supported channels status = %d, body = %s", resp.StatusCode, data)
+	}
+	unrestrictedChannels := decode[struct {
+		Items []struct {
+			Name string `json:"name"`
+		} `json:"items"`
+	}](t, data)
+	if len(unrestrictedChannels.Items) != 3 ||
+		unrestrictedChannels.Items[0].Name != "allowed" ||
+		unrestrictedChannels.Items[1].Name != "blocked" ||
+		unrestrictedChannels.Items[2].Name != "other" {
+		t.Fatalf("unrestricted key supported channels = %+v, want all enabled", unrestrictedChannels.Items)
 	}
 
 	// A valid send key cannot delete send keys; admin deletion revokes it.

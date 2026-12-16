@@ -40,8 +40,8 @@ make test-e2e-build # 从当前源码构建后运行 E2E
 
 ## 安全约定
 
-- API Key 至少 32 字符；管理员密钥和发送密钥必须不同。支持 `NOTIFY_API_KEY_FILE` / `NOTIFY_SEND_API_KEY_FILE`。
-- 托管发送密钥（`/api/v1/send-keys`）完整密钥只在创建响应中返回一次，数据库只保存 SHA-256 摘要；禁止在列表、日志、错误响应和审计日志中输出完整密钥或摘要；删除密钥后立即失效。
+- API Key：管理员密钥至少 32 字符，支持 `NOTIFY_API_KEY` / `NOTIFY_ADMIN_API_KEY` 及 `*_FILE`；发送密钥只能通过管理台或 `/api/v1/send-keys` 创建，不从环境变量读取。
+- 发送密钥（`/api/v1/send-keys`）完整密钥只在创建响应中返回一次，数据库只保存 SHA-256 摘要；禁止在列表、日志、错误响应和审计日志中输出完整密钥或摘要；删除密钥后立即失效。
 - Web 管理台使用用户名密码登录（默认 `admin` / `notify-hub`，首次登录强制改密，新密码至少 12 字符），会话 Cookie 使用 HttpOnly + SameSite=Strict，非安全方法校验 `X-CSRF-Token`；API Key 继续用于 API 客户端。
 - 不在日志、错误响应、测试输出中打印密钥、邮件密码或 Webhook 鉴权头。
 - 渠道配置与共享发信配置（含 SMTP 密码、Webhook 鉴权头）必须使用 `NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE` 提供的 32 字节密钥以 AES-256-GCM 加密后存入 SQLite；禁止回退到明文存储。密钥丢失后无法解密，需单独备份。
