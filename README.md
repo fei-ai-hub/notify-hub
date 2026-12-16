@@ -347,7 +347,7 @@ make docker-build   # 本地构建镜像（开发覆盖文件）
 make deploy         # 生产：docker compose pull && up -d
 ```
 
-CI 配置位于 `.github/workflows/ci.yml`：push 和 PR 会运行 `gofmt`、`go vet`、`go test -race`、`govulncheck`，并单独运行 Docker Compose 端到端测试。默认分支 push 和 GitHub Release 会调用组织 reusable workflow 发布 GHCR 镜像。
+CI 配置位于 `.github/workflows/ci.yml`：push 和 PR 会运行 `gofmt`、`go vet`、`go test -race`、`govulncheck`，并单独运行 Docker Compose 端到端测试。默认分支 push 只运行测试；本项目未启用 `:main` 开发镜像。发布非 draft、非 prerelease 的 GitHub Release（tag `vX.Y.Z`）后，才会在测试和 E2E 通过后调用组织 reusable workflow 发布 `ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z` 与 `latest` 多架构镜像并校验 Public 可见性；单纯推送 `v*` tag 不发布镜像。
 
 ### 端到端测试
 
@@ -392,7 +392,7 @@ curl -H "X-API-Key: $API_KEY" http://127.0.0.1:8080/metrics
 | 运行镜像 | alpine:3.25.0 |
 | 应用镜像 | ghcr.io/fei-ai-hub/notify-hub:v0.5.2 |
 
-发布新版本前需显式修改 `Dockerfile`、`compose.yaml` 和 `Makefile` 中的版本号，不允许使用 `latest`；Dockerfile 基础镜像版本按需单独升级。部署节点只修改固定镜像 tag，然后 `docker compose pull && docker compose up -d`，禁止 `git clone`、`docker build` 或 `docker compose up --build`。
+发布新版本前需按组织发布规约判断版本号（纯文档、测试、CI 或无行为变化的内部重构不发版），并显式修改 `Dockerfile`、`compose.yaml`、`Makefile` 等文件中的版本号，不允许使用 `latest`；Dockerfile 基础镜像版本按需单独升级。部署节点只修改固定镜像 tag，然后 `docker compose pull && docker compose up -d`，禁止 `git clone`、`docker build` 或 `docker compose up --build`。
 
 升级默认保留现有数据库和数据目录内容；只有用户明确指示不保留数据时，才可重建或清空数据。
 

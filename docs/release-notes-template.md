@@ -1,6 +1,8 @@
 # Release notes 模板
 
-参考 `tickd` 的 Release 页面格式。发布前把占位内容替换为实际内容；首次发布使用初始提交到当前 tag 的 compare。
+参考 `tickd` 的 Release 页面格式，并遵循组织版本发布规约。发布前先确认已收到用户/维护者明确发布指令；纯文档、测试、CI 或没有行为变化的内部重构不发版。
+
+把占位内容替换为实际内容；首次发布使用初始提交到当前 tag 的 compare。
 
 ```markdown
 ## <repo> vX.Y.Z
@@ -36,6 +38,8 @@
 要求：
 
 - Release 标题使用 `<repo> vX.Y.Z`，正文以同名二级标题开头。
-- 提交记录必须包含上一个 Release 到当前 tag 的全部 commit，使用 7 位短 SHA。
+- 按变更类型使用 `### 新增`、`### 修复与安全加固`、`### 工程与部署`；无内容的小节不写。
+- 提交记录必须包含上一个 Release/tag 到当前 tag 的全部 commit，使用 7 位短 SHA 并以行内代码包裹。
 - 必须附完整 compare 链接和镜像地址。
-- 预发布标记 prerelease，不更新 `latest`。
+- 预发布使用 `vX.Y.Z-rc.N` 并标记 prerelease，不更新 `latest`，生产不部署预发布。
+- 已发布 tag 不可移动、删除或重打；发布有误时发布下一个 PATCH 版本。

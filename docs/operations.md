@@ -172,27 +172,54 @@ curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
 
 > **禁止自动发布 Release**：Agent 未收到用户/维护者明确发布指令前，不得创建或推送 `vX.Y.Z` tag，不得创建或发布 GitHub Release，也不得自动执行发布版本号升级提交；完成开发/修复后停在默认分支并等待指令。
 
-1. 在 `main` 上通过 CI（格式、vet、race、govulncheck、E2E）。
-2. 打 annotated tag：
+### 8.1 版本策略
+
+使用语义化版本 `vMAJOR.MINOR.PATCH`，tag 使用 annotated tag；`1.0.0` 之前把 MINOR 当作大版本：
+
+| 变更类型 | 0.x 阶段 | 1.0+ |
+| --- | --- | --- |
+| Bug 修复、安全修复、依赖小升级 | PATCH | PATCH |
+| 新功能、新 API 字段、新配置项 | MINOR | MINOR |
+| 行为变化、DB migration、配置/API 不兼容 | MINOR | MAJOR |
+| 纯文档、测试、CI、注释、无行为变化的内部重构 | 不发版 | 不发版 |
+
+- 预发布使用 `vX.Y.Z-rc.N`，GitHub Release 标记 prerelease；不更新 `latest`，生产不部署预发布。
+- tag 一旦发布视为不可变，不要移动、删除或重打已发布 tag；发布有误时发下一个 PATCH 版本修正。
+- tag 必须打在已通过 CI 的默认分支提交上；修改发布 workflow 时，先合并且确认默认分支 CI 通过，再打 tag。
+- 版本号必须与 `README.md`、镜像 tag、Release notes 保持一致。
+
+### 8.2 版本发布步骤
+
+1. 确认已收到用户/维护者明确的发布指令，并按 8.1 判断应发版本号；纯文档、测试、CI 或无行为变化的内部重构不发版。
+2. 在默认分支准备发布提交：显式修改 `Dockerfile`、`compose.yaml`、`compose.dev.yaml`、`compose.e2e.yaml`、`Makefile`、`README.md`、`AGENTS.md` 等文件中的版本号（如适用），提交并推送。
+3. 等待默认分支 CI 全部通过（格式、vet、race、govulncheck、E2E）。默认分支 push 只运行测试；本项目未启用 `:main` 开发镜像，不发布镜像。
+4. 通过 CI 后，在对应提交上创建并推送 annotated tag：
+
    ```bash
-   git tag -a v0.5.2 -m "notify-hub v0.5.2"
-   git push origin v0.5.2
+   git tag -a vX.Y.Z -m "notify-hub vX.Y.Z"
+   git push origin vX.Y.Z
    ```
-3. 按 [`release-notes-template.md`](release-notes-template.md) 编写 Release notes：分类小节、上一个 Release 到当前 tag 的 commit 列表、完整对比链接和镜像地址。
-4. 创建并发布 GitHub Release（非 draft、非 prerelease）。
-5. 组织 reusable workflow 发布 `ghcr.io/fei-ai-hub/notify-hub:v0.5.2` 和 `latest`，并校验包可见性。
-6. 在未登录 GHCR 的环境验证匿名拉取：
+
+   单纯推送 `v*` tag 不发布镜像。
+5. 按 [`release-notes-template.md`](release-notes-template.md) 编写 Release notes：标题 `<repo> vX.Y.Z`，正文以 `## notify-hub vX.Y.Z` 开头；按变更类型分 `### 新增`、`### 修复与安全加固`、`### 工程与部署`（无内容的小节不写）；提交记录列出上一个 Release/tag 到当前 tag 的全部 commit（7 位短 SHA）、完整 compare 链接和镜像地址。
+6. 创建并发布 GitHub Release（非 draft、非 prerelease）。Release 的 `published` 事件触发 `.github/workflows/ci.yml` 中的 `publish` job；该 job 依赖 `test` 和 `e2e`，调用组织 reusable workflow `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main` 发布 `ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z` 和 `latest` 多架构镜像，并校验 package 可公共访问。
+7. 确认 Release workflow 成功。在未登录 GHCR 的环境验证匿名拉取：
+
    ```bash
-   DOCKER_CONFIG=$(mktemp -d) docker pull ghcr.io/fei-ai-hub/notify-hub:v0.5.2
+   DOCKER_CONFIG=$(mktemp -d) docker pull ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z
+   docker buildx imagetools inspect ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z
    ```
-7. 生产只部署固定版本 tag，不部署 `latest`。
+
+   确认 `linux/amd64`、`linux/arm64` 均存在。
+8. 生产部署只引用固定版本 tag（`ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z`），不部署 `latest`；部署节点只执行 `docker compose pull && docker compose up -d`，禁止本地构建。
+9. 升级默认保留现有数据库和数据目录；只有用户明确指示不保留数据时才可重建或清空。部署完成后更新节点部署手册的记录。
 
 ## 9. 常见故障
 
 | 现象 | 排查 |
 | --- | --- |
 | `docker compose pull` 返回 401/403 | 检查 GHCR 包可见性和部署节点登录凭据；不要改为本地构建 |
-| tag 不存在 | 检查 Release 是否成功、tag 是否以 `v` 开头 |
+| tag 不存在 | 检查是否已发布非 draft、非 prerelease 的 GitHub Release，且 tag 以 `v` 开头；单纯推送 tag 不发布镜像 |
 | 容器启动即退出 | 查看日志；通常是 `NOTIFY_SECRET_KEY` 缺失或格式错误，或密钥文件不可读 |
 | 管理 API 返回 401 | 确认已在 Web 管理台「管理员密钥」创建管理员密钥且未删除；默认不存在管理员密钥 |
 | `/readyz` 返回 503 | 检查数据目录权限是否为 `10001:10001` 且可写 |
