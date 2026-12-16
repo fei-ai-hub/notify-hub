@@ -11,7 +11,7 @@
 
 - 统一通知网关：HTTP API 接收通知，投递到 Webhook、SMTP 邮件或本地日志渠道，SQLite 记录通知与投递结果。
 - 入口：`cmd/notify-hub`；业务代码：`internal/`；API 文档：`docs/api.md`；设计说明：`docs/design.md`；部署运维：`docs/operations.md`。
-- 版本：`v0.5.0`。版本号由 `Makefile` / Compose build arg `VERSION` 注入。
+- 版本：`v0.5.1`。版本号由 `Makefile` / Compose build arg `VERSION` 注入。
 
 ## 开发命令
 
@@ -34,6 +34,7 @@ make test-e2e-build # 从当前源码构建后运行 E2E
 - 本地开发使用 `compose.dev.yaml` 覆盖文件或 `make up`，不得把 `build:` 加回生产 `compose.yaml`。
 - 持久化数据必须 bind mount 到宿主机目录，默认 `/srv/notify-hub/data`，通过 `NOTIFY_DATA_DIR` 覆盖。禁止命名卷和匿名卷。
 - 数据目录属主为容器用户 `10001:10001`。
+- 升级默认必须保留现有数据库和数据目录内容；只有用户明确指示“不保留数据”时，才可重建、清空或丢弃现有数据。
 - 发布使用组织 reusable workflow `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main`，发布 `vX.Y.Z` annotated tag 和 GitHub Release。
 - **禁止自动发布 Release**：未收到用户/维护者明确发布指令前，不得创建或推送 `vX.Y.Z` tag，不得创建或发布 GitHub Release，也不得自动执行发布版本号升级提交；完成开发/修复后应停在默认分支并等待指令。
 - Release notes 按 `docs/release-notes-template.md`（参考 tickd 格式）编写：分类小节、commit 列表、完整对比链接和镜像地址。
