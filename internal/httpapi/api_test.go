@@ -2,6 +2,8 @@ package httpapi_test
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -901,6 +903,225 @@ func TestSendKeyChannelAllowlist(t *testing.T) {
 	}, sendKey)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("allowed channel status = %d, want 201, body = %s", resp.StatusCode, data)
+	}
+}
+
+func TestSendKeyManagementAndAuthentication(t *testing.T) {
+	const envSendKey = "env-send-key"
+	api := newTestAPIWithConfig(t, config.Config{
+		AdminAPIKey:         testAPIKey,
+		SendAPIKey:          envSendKey,
+		SendAllowedChannels: []string{"env-allowed"},
+	})
+
+	channelIDs := make(map[string]string)
+	for _, name := range []string{"allowed", "blocked", "env-allowed"} {
+		resp, data := api.do(http.MethodPost, "/api/v1/channels", map[string]any{
+			"name":   name,
+			"type":   "log",
+			"config": map[string]string{"level": "info"},
+		})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create channel %s status = %d, body = %s", name, resp.StatusCode, data)
+		}
+		channelIDs[name] = decode[model.Channel](t, data).ID
+	}
+
+	resp, data := api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
+		"name":             "billing",
+		"allowed_channels": []string{channelIDs["allowed"]},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create send key status = %d, want 201, body = %s", resp.StatusCode, data)
+	}
+	if strings.Contains(string(data), "key_hash") {
+		t.Fatalf("create send key response leaked key hash: %s", data)
+	}
+	created := decode[struct {
+		ID              string   `json:"id"`
+		Name            string   `json:"name"`
+		KeyHint         string   `json:"key_hint"`
+		AllowedChannels []string `json:"allowed_channels"`
+		APIKey          string   `json:"api_key"`
+	}](t, data)
+	if created.ID == "" || created.Name != "billing" || created.APIKey == "" || created.KeyHint == "" {
+		t.Fatalf("created send key = %+v", created)
+	}
+	if created.KeyHint == created.APIKey || !strings.HasPrefix(created.APIKey, "nh_send_") {
+		t.Fatalf("send key secret/hint unexpected: key=%q hint=%q", created.APIKey, created.KeyHint)
+	}
+	if len(created.AllowedChannels) != 1 || created.AllowedChannels[0] != channelIDs["allowed"] {
+		t.Fatalf("created allowed_channels = %v", created.AllowedChannels)
+	}
+
+	resp, data = api.do(http.MethodGet, "/api/v1/send-keys", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list send keys status = %d, body = %s", resp.StatusCode, data)
+	}
+	if strings.Contains(string(data), created.APIKey) || strings.Contains(string(data), "api_key") {
+		t.Fatalf("list send keys leaked secret or api_key field: %s", data)
+	}
+	listed := decode[struct {
+		Items []struct {
+			ID              string   `json:"id"`
+			Name            string   `json:"name"`
+			KeyHint         string   `json:"key_hint"`
+			AllowedChannels []string `json:"allowed_channels"`
+		} `json:"items"`
+	}](t, data)
+	if len(listed.Items) != 1 || listed.Items[0].ID != created.ID || listed.Items[0].KeyHint != created.KeyHint {
+		t.Fatalf("listed send keys = %+v", listed.Items)
+	}
+
+	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{"name": "billing"})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("duplicate send key name status = %d, want 409, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{"name": " "})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty send key name status = %d, want 400, body = %s", resp.StatusCode, data)
+	}
+
+	// Managed key can query only its allowed channels and send only there.
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, created.APIKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("managed key supported channels status = %d, body = %s", resp.StatusCode, data)
+	}
+	supported := decode[struct {
+		Items []struct {
+			Name string `json:"name"`
+		} `json:"items"`
+	}](t, data)
+	if len(supported.Items) != 1 || supported.Items[0].Name != "allowed" {
+		t.Fatalf("managed key supported channels = %+v, want allowed only", supported.Items)
+	}
+
+	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
+		"title":    "managed-key",
+		"content":  "allowed channel",
+		"channels": []string{"allowed"},
+	}, created.APIKey)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("managed key send allowed status = %d, body = %s", resp.StatusCode, data)
+	}
+	var sendResponse struct {
+		Deliveries []map[string]json.RawMessage `json:"deliveries"`
+	}
+	if err := json.Unmarshal(data, &sendResponse); err != nil {
+		t.Fatalf("decode managed key send response: %v", err)
+	}
+	if len(sendResponse.Deliveries) != 1 {
+		t.Fatalf("managed key send deliveries = %+v", sendResponse.Deliveries)
+	}
+	if _, ok := sendResponse.Deliveries[0]["channel_config"]; ok {
+		t.Fatalf("managed key send response leaked channel_config: %s", data)
+	}
+	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
+		"title":    "managed-key-forbidden",
+		"content":  "blocked channel",
+		"channels": []string{"blocked"},
+	}, created.APIKey)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("managed key send blocked status = %d, want 403, body = %s", resp.StatusCode, data)
+	}
+
+	for _, path := range []string{"/api/v1/channels", "/api/v1/send-keys", "/api/v1/notifications"} {
+		resp, data = api.doWithKey(http.MethodGet, path, nil, created.APIKey)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("managed key GET %s status = %d, want 403, body = %s", path, resp.StatusCode, data)
+		}
+	}
+
+	// Existing environment send key keeps its configured allowlist.
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, envSendKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("env send key supported channels status = %d, body = %s", resp.StatusCode, data)
+	}
+	envSupported := decode[struct {
+		Items []struct {
+			Name string `json:"name"`
+		} `json:"items"`
+	}](t, data)
+	if len(envSupported.Items) != 1 || envSupported.Items[0].Name != "env-allowed" {
+		t.Fatalf("env send key supported channels = %+v, want env-allowed only", envSupported.Items)
+	}
+
+	// An unrestricted managed key can use every enabled channel.
+	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{"name": "all-channels"})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create unrestricted send key status = %d, body = %s", resp.StatusCode, data)
+	}
+	unrestricted := decode[struct {
+		ID              string   `json:"id"`
+		AllowedChannels []string `json:"allowed_channels"`
+		APIKey          string   `json:"api_key"`
+	}](t, data)
+	if len(unrestricted.AllowedChannels) != 0 || unrestricted.APIKey == "" {
+		t.Fatalf("unrestricted send key = %+v", unrestricted)
+	}
+
+	// A valid send key cannot delete send keys; admin deletion revokes it.
+	resp, data = api.doWithKey(http.MethodDelete, "/api/v1/send-keys/"+created.ID, nil, created.APIKey)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("managed key delete send key status = %d, want 403, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodDelete, "/api/v1/send-keys/"+created.ID, nil)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("admin delete send key status = %d, want 204, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, created.APIKey)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("deleted send key status = %d, want 401, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodDelete, "/api/v1/send-keys/"+created.ID, nil)
+	if resp.StatusCode != http.StatusNotFound || errorCode(t, data) != "send_key_not_found" {
+		t.Fatalf("delete missing send key = %d %s", resp.StatusCode, data)
+	}
+}
+
+func TestSendKeysHaveIndependentRateLimits(t *testing.T) {
+	api := newTestAPIWithConfig(t, config.Config{
+		AdminAPIKey:    testAPIKey,
+		RateLimitRPS:   0.001,
+		RateLimitBurst: 1,
+	})
+	ctx := t.Context()
+	now := time.Now().UTC()
+	if err := api.st.CreateChannel(ctx, &model.Channel{
+		ID: "ch_rate", Name: "local-log", Type: model.ChannelTypeLog, Enabled: true,
+		Config: json.RawMessage(`{"level":"info"}`), CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	keys := []string{
+		"rate-limit-secret-key-one",
+		"rate-limit-secret-key-two",
+	}
+	for i, secret := range keys {
+		sum := sha256.Sum256([]byte(secret))
+		if err := api.st.CreateSendKey(ctx, &model.SendKey{
+			ID:              "send-key-rate-" + string(rune('0'+i)),
+			Name:            "rate-key-" + string(rune('0'+i)),
+			KeyHash:         hex.EncodeToString(sum[:]),
+			KeyHint:         "nh_send_…test",
+			AllowedChannels: []string{},
+			CreatedAt:       now,
+		}); err != nil {
+			t.Fatalf("create send key %d: %v", i, err)
+		}
+	}
+
+	resp, data := api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, keys[0])
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("first key request status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, keys[0])
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("first key second request status = %d, want 429, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, keys[1])
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("second key request status = %d, want 200, body = %s", resp.StatusCode, data)
 	}
 }
 

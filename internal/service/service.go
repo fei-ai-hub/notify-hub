@@ -39,6 +39,8 @@ var (
 	ErrSenderNotFound = errors.New("sender not found")
 	// ErrSenderInUse marks a sender still referenced by one or more channels.
 	ErrSenderInUse = errors.New("sender is in use")
+	// ErrSendKeyNotFound marks an unknown managed send API key.
+	ErrSendKeyNotFound = errors.New("send key not found")
 )
 
 const (

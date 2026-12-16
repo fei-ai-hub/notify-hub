@@ -1,0 +1,107 @@
+package httpapi
+
+import (
+	"net/http"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"notify-hub/internal/model"
+	"notify-hub/internal/service"
+)
+
+type sendKeyView struct {
+	ID              string    `json:"id"`
+	Name            string    `json:"name"`
+	KeyHint         string    `json:"key_hint"`
+	AllowedChannels []string  `json:"allowed_channels"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+type createdSendKeyView struct {
+	ID              string    `json:"id"`
+	Name            string    `json:"name"`
+	KeyHint         string    `json:"key_hint"`
+	AllowedChannels []string  `json:"allowed_channels"`
+	CreatedAt       time.Time `json:"created_at"`
+	APIKey          string    `json:"api_key"`
+}
+
+func newSendKeyView(value *model.SendKey) sendKeyView {
+	allowed := value.AllowedChannels
+	if allowed == nil {
+		allowed = []string{}
+	}
+	return sendKeyView{
+		ID:              value.ID,
+		Name:            value.Name,
+		KeyHint:         value.KeyHint,
+		AllowedChannels: allowed,
+		CreatedAt:       value.CreatedAt,
+	}
+}
+
+func newCreatedSendKeyView(value *model.SendKey, apiKey string) createdSendKeyView {
+	view := newSendKeyView(value)
+	return createdSendKeyView{
+		ID:              view.ID,
+		Name:            view.Name,
+		KeyHint:         view.KeyHint,
+		AllowedChannels: view.AllowedChannels,
+		CreatedAt:       view.CreatedAt,
+		APIKey:          apiKey,
+	}
+}
+
+func (h *Handlers) listSendKeys(c *gin.Context) {
+	keys, err := h.service.ListSendKeys(c.Request.Context())
+	if err != nil {
+		h.serviceError(c, err)
+		return
+	}
+	items := make([]sendKeyView, 0, len(keys))
+	for i := range keys {
+		items = append(items, newSendKeyView(&keys[i]))
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items})
+}
+
+func (h *Handlers) createSendKey(c *gin.Context) {
+	var req struct {
+		Name            string   `json:"name"`
+		AllowedChannels []string `json:"allowed_channels"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeBindError(c, err)
+		return
+	}
+	created, apiKey, err := h.service.CreateSendKey(c.Request.Context(), service.SendKeyInput{
+		Name:            req.Name,
+		AllowedChannels: req.AllowedChannels,
+	})
+	if err != nil {
+		h.serviceError(c, err)
+		return
+	}
+	h.auditSendKey(c, "create", created.ID, created.Name)
+	c.JSON(http.StatusCreated, newCreatedSendKeyView(created, apiKey))
+}
+
+func (h *Handlers) deleteSendKey(c *gin.Context) {
+	id := c.Param("id")
+	if err := h.service.DeleteSendKey(c.Request.Context(), id); err != nil {
+		h.serviceError(c, err)
+		return
+	}
+	h.auditSendKey(c, "delete", id, "")
+	c.Status(http.StatusNoContent)
+}
+
+func (h *Handlers) auditSendKey(c *gin.Context, action, id, name string) {
+	h.logger.Info("send key audit",
+		"action", action,
+		"send_key_id", id,
+		"send_key_name", name,
+		"client_ip", c.ClientIP(),
+		"request_id", requestIDFrom(c))
+}

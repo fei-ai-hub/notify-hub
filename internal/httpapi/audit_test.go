@@ -84,12 +84,50 @@ func TestChannelAuditLogOmitsSecrets(t *testing.T) {
 		t.Fatalf("create status = %d, want 201", resp.StatusCode)
 	}
 
+	sendKeyBody := `{"name":"audit-key","allowed_channels":["log"]}`
+	req, err = http.NewRequest(http.MethodPost, server.URL+"/api/v1/send-keys", bytes.NewReader([]byte(sendKeyBody)))
+	if err != nil {
+		t.Fatalf("build send key request: %v", err)
+	}
+	req.Header.Set("X-API-Key", testAPIKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("create send key: %v", err)
+	}
+	sendKeyPayload, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create send key status = %d, body = %s, want 201", resp.StatusCode, sendKeyPayload)
+	}
+	var sendKey struct {
+		ID     string `json:"id"`
+		APIKey string `json:"api_key"`
+	}
+	if err := json.Unmarshal(sendKeyPayload, &sendKey); err != nil || sendKey.ID == "" || sendKey.APIKey == "" {
+		t.Fatalf("decode send key: %v body=%s", err, sendKeyPayload)
+	}
+	req, err = http.NewRequest(http.MethodDelete, server.URL+"/api/v1/send-keys/"+sendKey.ID, nil)
+	if err != nil {
+		t.Fatalf("build delete send key request: %v", err)
+	}
+	req.Header.Set("X-API-Key", testAPIKey)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("delete send key: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete send key status = %d, want 204", resp.StatusCode)
+	}
+
 	logged := logs.String()
 	if !strings.Contains(logged, "sender audit") || !strings.Contains(logged, "channel audit") ||
-		!strings.Contains(logged, "action=create") {
+		!strings.Contains(logged, "send key audit") || !strings.Contains(logged, "action=create") ||
+		!strings.Contains(logged, "action=delete") {
 		t.Fatalf("audit log missing: %s", logged)
 	}
-	if strings.Contains(logged, "super-secret") {
-		t.Fatalf("audit log leaked the sender password: %s", logged)
+	if strings.Contains(logged, "super-secret") || strings.Contains(logged, sendKey.APIKey) {
+		t.Fatalf("audit log leaked a secret: %s", logged)
 	}
 }

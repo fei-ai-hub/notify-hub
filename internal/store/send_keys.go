@@ -1,0 +1,116 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"notify-hub/internal/model"
+)
+
+// CreateSendKey inserts a managed send API key. Only its hash and hint are
+// stored; the plaintext key is returned by the service layer once.
+func (s *SQLiteStore) CreateSendKey(ctx context.Context, key *model.SendKey) error {
+	allowed := key.AllowedChannels
+	if allowed == nil {
+		allowed = []string{}
+	}
+	allowedJSON, err := json.Marshal(allowed)
+	if err != nil {
+		return fmt.Errorf("encode send key allowed channels: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO send_keys (id, name, key_hash, key_hint, allowed_channels, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)`,
+		key.ID,
+		key.Name,
+		key.KeyHash,
+		key.KeyHint,
+		string(allowedJSON),
+		formatTimestamp(key.CreatedAt),
+	)
+	return mapConstraintError(err)
+}
+
+// GetSendKeyByHash fetches a managed send key by its SHA-256 hash.
+func (s *SQLiteStore) GetSendKeyByHash(ctx context.Context, hash string) (*model.SendKey, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, name, key_hash, key_hint, allowed_channels, created_at
+		FROM send_keys WHERE key_hash = ?`, hash)
+	key, err := scanSendKey(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get send key by hash: %w", err)
+	}
+	return key, nil
+}
+
+// ListSendKeys returns all managed send keys ordered by name.
+func (s *SQLiteStore) ListSendKeys(ctx context.Context) ([]model.SendKey, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, key_hash, key_hint, allowed_channels, created_at
+		FROM send_keys ORDER BY name`)
+	if err != nil {
+		return nil, fmt.Errorf("list send keys: %w", err)
+	}
+	defer rows.Close()
+
+	keys := make([]model.SendKey, 0)
+	for rows.Next() {
+		key, err := scanSendKey(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan send key: %w", err)
+		}
+		keys = append(keys, *key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list send keys: %w", err)
+	}
+	return keys, nil
+}
+
+// DeleteSendKey removes a managed send key by ID.
+func (s *SQLiteStore) DeleteSendKey(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM send_keys WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("delete send key: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("delete send key: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func scanSendKey(scanner interface{ Scan(dest ...any) error }) (*model.SendKey, error) {
+	var (
+		key           model.SendKey
+		allowedString string
+		createdAt     string
+	)
+	if err := scanner.Scan(
+		&key.ID,
+		&key.Name,
+		&key.KeyHash,
+		&key.KeyHint,
+		&allowedString,
+		&createdAt,
+	); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal([]byte(allowedString), &key.AllowedChannels); err != nil {
+		return nil, fmt.Errorf("decode send key allowed channels: %w", err)
+	}
+	if key.AllowedChannels == nil {
+		key.AllowedChannels = []string{}
+	}
+	key.CreatedAt = parseTimestamp(createdAt)
+	return &key, nil
+}

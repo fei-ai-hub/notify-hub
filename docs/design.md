@@ -16,7 +16,7 @@ internal/session     浏览器会话与 CSRF token（内存）
 internal/httpapi     Gin 路由、鉴权、限流、请求体限制、指标中间件
 internal/channel     Webhook / SMTP / 日志渠道、共享发信配置校验与 SSRF 策略
 internal/service     通知编排、发信配置解析、幂等、并发投递、保留清理
-internal/store       SQLite 连接、迁移（含旧内联邮件渠道迁移）、查询、恢复与加密存储
+internal/store       SQLite 连接、迁移（含旧内联邮件渠道迁移、发送密钥）、查询、恢复与加密存储
 internal/secure      AES-256-GCM 加密（渠道配置密钥）
 internal/model       领域模型与状态枚举
 internal/metrics     Prometheus 指标定义
@@ -29,7 +29,7 @@ web/                 内嵌 Web 管理台（HTML/CSS/JS，编译进二进制）
 
 1. 校验标题、内容、严重级别、metadata、必填的渠道列表（至少一个）和幂等键。
 2. 如果带 `Idempotency-Key`，先查已有记录；内容指纹一致则直接返回，不一致返回 `409`。
-3. 解析目标渠道：按显式 ID/名称查找并校验启用状态；发送密钥还会受 `NOTIFY_SEND_ALLOWED_CHANNELS` 限制。`GET /send/channels` 复用同一白名单/启用过滤规则列出当前密钥可用渠道。
+3. 解析目标渠道：按显式 ID/名称查找并校验启用状态；托管发送密钥受各自的 `allowed_channels` 限制，环境变量静态发送密钥受 `NOTIFY_SEND_ALLOWED_CHANNELS` 限制。`GET /send/channels` 复用同一白名单/启用过滤规则列出当前密钥可用渠道。
 4. 解析邮件渠道的共享发信配置：邮件渠道只保存 `sender_id` 和收件人 `to`，投递前加载发信配置并合并为完整 SMTP 运行时配置，再生成脱敏投递快照。
 5. 在一个事务中写入 `processing` 通知和 `pending` 投递记录。
 6. 并发调用各渠道，受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 限制，整体受 `NOTIFY_DISPATCH_TIMEOUT` 限制。
@@ -69,10 +69,10 @@ pending -> success
 ## 6. 安全边界
 
 - Web 登录：管理员用户名密码登录，首次访问使用默认密码（`admin` / `notify-hub`）并强制修改；新密码 12-72 字节，bcrypt 哈希保存在 SQLite，环境变量仅作为初始/重置密码，修改后不会被普通重启覆盖。会话使用 HttpOnly + SameSite=Strict Cookie（HTTPS 下 Secure），非安全方法要求 `X-CSRF-Token`；未改密前的会话只能访问会话端点。
-- API 鉴权：管理员 API 密钥和可选的发送密钥继续用于程序化客户端，使用 SHA-256 摘要和恒定时间比较；密钥至少 32 字符。
-- 限流：鉴权通过后按鉴权范围使用令牌桶；鉴权失败按客户端 IP 单独计数。
+- API 鉴权：管理员 API 密钥、环境变量静态发送密钥和数据库托管发送密钥继续用于程序化客户端，使用 SHA-256 摘要和恒定时间比较；管理员密钥和发送密钥至少 32 字符。托管发送密钥仅在创建响应中返回一次完整密钥，数据库只保存 SHA-256 摘要和非敏感提示，支持按密钥配置允许渠道；删除立即吊销，审计日志不记录完整密钥或摘要。
+- 限流：鉴权通过后按凭据使用令牌桶（管理员凭据共享一个桶，每个发送密钥独立一个桶）；鉴权失败按客户端 IP 单独计数。
 - 请求体：`/api/v1` 限制 1 MiB，并拒绝未知 JSON 字段。
-- 发送授权：`POST /notifications` 的 `channels` 必填且必须显式指定至少一个渠道，不会隐式广播；`GET /send/channels` 只返回当前密钥可投递的启用渠道（`id`/`name`/`type`，不含配置），发送密钥同时受 `NOTIFY_SEND_ALLOWED_CHANNELS` 限制。
+- 发送授权：`POST /notifications` 的 `channels` 必填且必须显式指定至少一个渠道，不会隐式广播；`GET /send/channels` 只返回当前密钥可投递的启用渠道（`id`/`name`/`type`，不含配置），托管发送密钥受各自的 `allowed_channels` 限制，环境变量静态发送密钥受 `NOTIFY_SEND_ALLOWED_CHANNELS` 限制。
 - 代理：只有配置 `NOTIFY_TRUSTED_PROXIES` 时才信任 `X-Forwarded-For`。
 - SSRF：Webhook 默认只允许公网目标。配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 后，只允许列表中的主机、域名、IP 或 CIDR，并允许这些目标访问内网。未配置白名单时，DNS 解析和拨号阶段都会拒绝私网、回环、链路本地和组播地址，拨号直接使用校验后的 IP，降低 DNS rebinding 风险。
 - 渠道删除：删除渠道时在同一事务中删除所有包含该渠道投递记录的通知，并级联删除这些通知的全部投递记录；不涉及该渠道的通知保留，相关幂等键随通知记录释放。

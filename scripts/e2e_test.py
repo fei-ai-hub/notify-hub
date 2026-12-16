@@ -739,6 +739,86 @@ class Suite:
             f"{status} {body}",
         )
 
+        # 3.6 Managed send keys: create, restrict, list and revoke.
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/send-keys",
+            {
+                "name": f"managed-{self.suffix}",
+                "allowed_channels": [log_id],
+            },
+        )
+        managed_key = body.get("api_key") if isinstance(body, dict) else None
+        managed_id = body.get("id") if isinstance(body, dict) else None
+        self.check(
+            "创建托管发送密钥返回 201 和一次性明文",
+            status == 201
+            and isinstance(managed_key, str)
+            and managed_key.startswith("nh_send_")
+            and "key_hash" not in json.dumps(body),
+            f"{status} keys={sorted(body.keys()) if isinstance(body, dict) else type(body).__name__}",
+        )
+        status, _, body = self.client.request("GET", "/api/v1/send-keys")
+        key_items = body.get("items", []) if isinstance(body, dict) else []
+        self.check(
+            "发送密钥列表不返回完整密钥",
+            status == 200
+            and any(item.get("id") == managed_id for item in key_items)
+            and managed_key not in json.dumps(body)
+            and all("api_key" not in item for item in key_items),
+            f"{status} {body}",
+        )
+        managed_client = APIClient(self.client.base_url, managed_key)
+        status, _, body = managed_client.request("GET", "/api/v1/send/channels")
+        supported_managed = body.get("items", []) if isinstance(body, dict) else []
+        self.check(
+            "托管发送密钥只能查询允许渠道",
+            status == 200
+            and len(supported_managed) == 1
+            and supported_managed[0].get("name") == f"log-{self.suffix}",
+            f"{status} {body}",
+        )
+        status, _, _ = managed_client.request("GET", "/api/v1/channels")
+        self.check("托管发送密钥访问渠道管理返回 403", status == 403, str(status))
+        status, _, body = managed_client.request(
+            "POST",
+            "/api/v1/notifications",
+            {
+                "title": f"托管密钥-{self.suffix}",
+                "content": "blocked channel",
+                "channels": [webhook_ok_id],
+            },
+        )
+        self.check(
+            "托管发送密钥发送到未允许渠道返回 403",
+            status == 403,
+            f"{status} {body}",
+        )
+        status, _, body = managed_client.request(
+            "POST",
+            "/api/v1/notifications",
+            {
+                "title": f"托管密钥-{self.suffix}",
+                "content": "allowed log channel",
+                "channels": [log_id],
+            },
+        )
+        self.check(
+            "托管发送密钥发送到允许渠道成功",
+            status == 201,
+            f"{status} {body}",
+        )
+        status, _, _ = managed_client.request(
+            "DELETE", f"/api/v1/send-keys/{managed_id}"
+        )
+        self.check("托管发送密钥不能删除密钥返回 403", status == 403, str(status))
+        status, _, _ = self.client.request(
+            "DELETE", f"/api/v1/send-keys/{managed_id}"
+        )
+        self.check("管理员删除托管发送密钥返回 204", status == 204, str(status))
+        status, _, _ = managed_client.request("GET", "/api/v1/send/channels")
+        self.check("删除后托管发送密钥立即失效返回 401", status == 401, str(status))
+
         # 4. Verify the webhook actually received the expected requests.
         webhook_records = [
             record

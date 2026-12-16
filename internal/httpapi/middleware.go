@@ -1,8 +1,10 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -13,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"notify-hub/internal/metrics"
+	"notify-hub/internal/model"
 	"notify-hub/internal/session"
 )
 
@@ -20,9 +23,14 @@ const (
 	requestIDKey = "request_id"
 	authScopeKey = "auth_scope"
 
+	authRateLimitKey       = "auth_rate_limit_key"
+	authAllowedChannelsKey = "auth_allowed_channels"
+
 	authScopeAdmin = "admin"
 	authScopeSend  = "send"
 )
+
+type sendKeyLookupFunc func(ctx context.Context, hash string) (*model.SendKey, error)
 
 func requestIDMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -78,13 +86,14 @@ func accessLogMiddleware(logger *slog.Logger) gin.HandlerFunc {
 	}
 }
 
-func authMiddleware(adminKey, sendKey string, allowSend bool, sessions *session.Manager, authFailures *authFailureLimiter, logger *slog.Logger) gin.HandlerFunc {
+func authMiddleware(adminKey, sendKey string, sendAllowedChannels []string, allowSend bool, sessions *session.Manager, authFailures *authFailureLimiter, lookupSendKey sendKeyLookupFunc, logger *slog.Logger) gin.HandlerFunc {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	if adminKey == "" && sendKey == "" {
+	if adminKey == "" && sendKey == "" && lookupSendKey == nil {
 		return func(c *gin.Context) {
 			c.Set(authScopeKey, authScopeAdmin)
+			c.Set(authRateLimitKey, authScopeAdmin)
 			c.Next()
 		}
 	}
@@ -111,11 +120,12 @@ func authMiddleware(adminKey, sendKey string, allowSend bool, sessions *session.
 			case adminMatch:
 				authFailures.reset(clientIP)
 				c.Set(authScopeKey, authScopeAdmin)
+				c.Set(authRateLimitKey, authScopeAdmin)
 				c.Next()
 				return
 			case allowSend && sendMatch:
 				authFailures.reset(clientIP)
-				c.Set(authScopeKey, authScopeSend)
+				setSendKeyScope(c, sendAllowedChannels, "send:env")
 				c.Next()
 				return
 			case sendMatch:
@@ -126,6 +136,35 @@ func authMiddleware(adminKey, sendKey string, allowSend bool, sessions *session.
 					"reason", "send key is not allowed on this endpoint")
 				respondError(c, http.StatusForbidden, "forbidden", "API key does not have permission for this endpoint")
 				return
+			}
+
+			if lookupSendKey != nil {
+				hash := hex.EncodeToString(providedHash[:])
+				key, err := lookupSendKey(c.Request.Context(), hash)
+				if err != nil {
+					logger.Error("send key lookup failed",
+						"client_ip", clientIP,
+						"path", c.Request.URL.Path,
+						"request_id", requestIDFrom(c),
+						"error", err)
+					respondError(c, http.StatusInternalServerError, "internal_error", "could not verify credentials")
+					return
+				}
+				if key != nil && subtle.ConstantTimeCompare([]byte(key.KeyHash), []byte(hash)) == 1 {
+					authFailures.reset(clientIP)
+					if !allowSend {
+						logger.Warn("authorization denied",
+							"client_ip", clientIP,
+							"path", c.Request.URL.Path,
+							"request_id", requestIDFrom(c),
+							"reason", "send key is not allowed on this endpoint")
+						respondError(c, http.StatusForbidden, "forbidden", "API key does not have permission for this endpoint")
+						return
+					}
+					setSendKeyScope(c, key.AllowedChannels, "send:"+key.ID)
+					c.Next()
+					return
+				}
 			}
 			// An explicitly supplied API key must be valid; do not silently
 			// fall back to a browser cookie session.
@@ -146,6 +185,7 @@ func authMiddleware(adminKey, sendKey string, allowSend bool, sessions *session.
 					}
 					authFailures.reset(clientIP)
 					c.Set(authScopeKey, authScopeAdmin)
+					c.Set(authRateLimitKey, authScopeAdmin)
 					c.Next()
 					return
 				}
@@ -166,6 +206,23 @@ func authMiddleware(adminKey, sendKey string, allowSend bool, sessions *session.
 			"request_id", requestIDFrom(c))
 		respondError(c, http.StatusUnauthorized, "unauthorized", "missing or invalid API key")
 	}
+}
+
+func setSendKeyScope(c *gin.Context, allowedChannels []string, rateLimitKey string) {
+	allowed := make([]string, len(allowedChannels))
+	copy(allowed, allowedChannels)
+	c.Set(authScopeKey, authScopeSend)
+	c.Set(authAllowedChannelsKey, allowed)
+	c.Set(authRateLimitKey, rateLimitKey)
+}
+
+func authAllowedChannelsFrom(c *gin.Context) []string {
+	value, ok := c.Get(authAllowedChannelsKey)
+	if !ok {
+		return nil
+	}
+	channels, _ := value.([]string)
+	return channels
 }
 
 func safeMethod(method string) bool {

@@ -15,9 +15,8 @@ import (
 
 // Handlers holds HTTP dependencies.
 type Handlers struct {
-	service             *service.Service
-	logger              *slog.Logger
-	sendAllowedChannels []string
+	service *service.Service
+	logger  *slog.Logger
 
 	credentials    *auth.Manager
 	sessions       *session.Manager
@@ -38,6 +37,8 @@ func (h *Handlers) serviceError(c *gin.Context, err error) {
 		respondError(c, http.StatusNotFound, "sender_not_found", "email sender not found")
 	case errors.Is(err, service.ErrSenderInUse):
 		respondError(c, http.StatusConflict, "sender_in_use", err.Error())
+	case errors.Is(err, service.ErrSendKeyNotFound):
+		respondError(c, http.StatusNotFound, "send_key_not_found", "send key not found")
 	case errors.Is(err, store.ErrNotFound):
 		respondError(c, http.StatusNotFound, "not_found", "resource not found")
 	case errors.Is(err, service.ErrIdempotencyConflict):

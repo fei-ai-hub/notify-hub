@@ -872,6 +872,24 @@ textarea:disabled {
   gap: 8px;
 }
 
+.channel-picker.scrollable {
+  max-height: 240px;
+  overflow: auto;
+  padding-right: 2px;
+}
+
+.key-hint {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.key-secret {
+  margin: 0;
+  word-break: break-all;
+  user-select: all;
+}
+
 .channel-option {
   display: flex;
   align-items: center;

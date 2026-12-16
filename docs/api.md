@@ -20,7 +20,12 @@ X-API-Key: <NOTIFY_API_KEY>
 Authorization: Bearer <NOTIFY_API_KEY>
 ```
 
-`NOTIFY_API_KEY` / `NOTIFY_ADMIN_API_KEY` 是管理员密钥，可访问全部接口。可选的 `NOTIFY_SEND_API_KEY` 只能调用 `POST /notifications` 和 `GET /send/channels`；访问渠道管理、通知列表或通知详情返回 `403`。如果配置了 `NOTIFY_SEND_ALLOWED_CHANNELS`，发送密钥只能使用允许的渠道（ID 或名称），指定其他渠道返回 `403`，`GET /send/channels` 也只返回其中已启用的渠道。
+`NOTIFY_API_KEY` / `NOTIFY_ADMIN_API_KEY` 是管理员密钥，可访问全部接口。发送密钥只能调用 `POST /notifications` 和 `GET /send/channels`；访问渠道管理、发信配置、发送密钥管理、通知列表、通知详情或指标返回 `403`。发送密钥有两种来源：
+
+- **托管发送密钥**：管理员通过 `POST /send-keys` 或 Web 管理台「发送密钥」创建，可配置每个密钥允许使用的渠道（`allowed_channels`），完整密钥只在创建时返回一次，数据库只保存 SHA-256 摘要；删除后立即失效。
+- **环境变量静态发送密钥**：可选的 `NOTIFY_SEND_API_KEY`，兼容旧部署；如果配置了 `NOTIFY_SEND_ALLOWED_CHANNELS`，只能使用列表中的渠道（ID 或名称），`GET /send/channels` 也只返回其中已启用的渠道。静态密钥不会出现在托管密钥列表中。
+
+发送密钥指定未授权渠道时返回 `403`。
 
 ### 2. Web 管理台会话（用户名密码）
 
@@ -59,7 +64,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 - 响应不允许被缓存（`Cache-Control: no-store`）
 - 未知 JSON 字段会被拒绝并返回 `400`，避免拼写错误导致意外行为；`404` / `405` 也返回统一 JSON 错误格式
 - 空渠道列表返回 `{"items":[]}`
-- 所有 `/api/v1` 接口在鉴权后按管理员密钥/发送密钥分别限流。超过限制返回 `429`，并带 `Retry-After` 头。可通过 `NOTIFY_RATE_LIMIT_RPS` / `NOTIFY_RATE_LIMIT_BURST` 调整，`RPS=0` 关闭
+- 所有 `/api/v1` 接口在鉴权后按凭据限流：管理员密钥和管理员会话共享管理员桶，每个发送密钥使用独立桶。超过限制返回 `429`，并带 `Retry-After` 头。可通过 `NOTIFY_RATE_LIMIT_RPS` / `NOTIFY_RATE_LIMIT_BURST` 调整，`RPS=0` 关闭
 - 同一客户端 IP 连续鉴权失败会触发独立限流（默认每分钟 10 次），超限返回 `429 too_many_auth_failures`；已通过鉴权的请求不会被该限制阻断
 - 错误格式：
 
@@ -80,7 +85,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 | `401` | API Key/登录凭据缺失或错误、会话无效 |
 | `403` | 发送密钥访问了仅管理员可用的接口、使用了未授权渠道、会话需要先改密或 CSRF token 无效 |
 | `404` | 资源不存在 |
-| `409` | 渠道/发信配置名称冲突、发信配置仍被渠道引用（`sender_in_use`），或 `Idempotency-Key` 被用于不同的请求内容 |
+| `409` | 渠道/发信配置/发送密钥名称冲突、发信配置仍被渠道引用（`sender_in_use`），或 `Idempotency-Key` 被用于不同的请求内容 |
 | `413` | 请求体过大 |
 | `429` | 超过请求速率限制，或同一 IP 的鉴权失败次数过多 |
 | `500` | 服务内部错误 |
@@ -185,6 +190,64 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 ### `DELETE /senders/{id}`
 
 成功返回 `204 No Content`。仍被任一邮件渠道引用时返回 `409 sender_in_use`，必须先修改或删除相关渠道。
+
+## 发送密钥
+
+发送密钥用于外部程序调用发送接口和查询自身可用渠道。仅管理员密钥或管理员会话可管理；发送密钥访问 `/send-keys` 返回 `403`。
+
+发送密钥列表对象（不含完整密钥）：
+
+```json
+{
+  "id": "0199c0b0-...",
+  "name": "支付系统",
+  "key_hint": "nh_send_…a1b2",
+  "allowed_channels": ["0199c0a1-..."],
+  "created_at": "2026-12-16T08:00:00Z"
+}
+```
+
+- `name` 必填且唯一，最长 100 个字符
+- `allowed_channels` 可省略或为空数组，表示允许所有已启用渠道；非空时按渠道 ID 或名称匹配，自动去重并忽略首尾空白；最多 100 项，不能包含空字符串或超过 200 字节的值
+- 完整发送密钥格式为 `nh_send_<随机值>`，只在创建响应中返回一次；数据库只保存 SHA-256 摘要和非敏感提示 `key_hint`
+- 删除发送密钥后，使用该密钥的后续请求立即返回 `401`；已创建的通知和投递记录不受影响
+
+### `GET /send-keys`
+
+返回全部托管发送密钥（不含完整密钥和摘要），按名称排序：
+
+```json
+{"items": [/* 发送密钥列表对象 */]}
+```
+
+### `POST /send-keys`
+
+```json
+{
+  "name": "支付系统",
+  "allowed_channels": ["0199c0a1-...", "ops-webhook"]
+}
+```
+
+成功返回 `201 Created`：
+
+```json
+{
+  "id": "0199c0b0-...",
+  "name": "支付系统",
+  "key_hint": "nh_send_…a1b2",
+  "allowed_channels": ["0199c0a1-...", "ops-webhook"],
+  "created_at": "2026-12-16T08:00:00Z",
+  "api_key": "nh_send_<完整密钥，仅此一次返回>"
+}
+```
+
+- 名称重复返回 `409`；请求体校验失败返回 `400`
+- 审计日志记录创建事件、密钥 ID 和名称，不记录完整密钥或摘要
+
+### `DELETE /send-keys/{id}`
+
+成功返回 `204 No Content`；不存在返回 `404 send_key_not_found`。删除会立即吊销该密钥。
 
 ## 渠道
 
@@ -299,7 +362,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 - `partial`：部分渠道成功
 - `failed`：全部渠道失败
 
-投递记录 `status` 为 `pending`、`success` 或 `failed`，失败时包含 `error`。`channel_config` 是投递时的脱敏配置快照，渠道后续修改或删除后仍可追溯当时的 URL、收件人等目标信息；邮件渠道快照包含解析后的 SMTP 主机、发件人、收件人和脱敏密码 `***`。使用 `NOTIFY_SEND_API_KEY` 调用 `POST /notifications` 时，`deliveries` 中不包含 `channel_config`；管理员密钥始终可见。
+投递记录 `status` 为 `pending`、`success` 或 `failed`，失败时包含 `error`。`channel_config` 是投递时的脱敏配置快照，渠道后续修改或删除后仍可追溯当时的 URL、收件人等目标信息；邮件渠道快照包含解析后的 SMTP 主机、发件人、收件人和脱敏密码 `***`。使用发送密钥（托管密钥或 `NOTIFY_SEND_API_KEY`）调用 `POST /notifications` 时，`deliveries` 中不包含 `channel_config`；管理员密钥始终可见。
 
 服务启动时会收尾上次进程遗留的 `processing` 通知，并修复任何仍包含 `pending` 投递的通知：`pending` 投递标记为 `failed` 并写入中断原因，通知状态根据已完成的投递重新汇总为 `success` / `partial` / `failed`。这些记录不会自动重新投递。
 
@@ -307,7 +370,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 
 ### `GET /send/channels`
 
-返回当前 API Key 可以投递的启用渠道，不包含任何渠道配置。管理员密钥（或管理员会话）返回全部启用渠道；发送密钥还会按 `NOTIFY_SEND_ALLOWED_CHANNELS` 过滤（按渠道 ID 或名称匹配，留空表示全部启用渠道）。
+返回当前 API Key 可以投递的启用渠道，不包含任何渠道配置。管理员密钥（或管理员会话）返回全部启用渠道；托管发送密钥按创建时配置的 `allowed_channels` 过滤（为空表示全部启用渠道）；环境变量静态发送密钥按 `NOTIFY_SEND_ALLOWED_CHANNELS` 过滤（按渠道 ID 或名称匹配，留空表示全部启用渠道）。
 
 ```json
 {
@@ -349,7 +412,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 - 最多指定 100 个渠道，重复目标自动去重
 - 指定已禁用或不存在的渠道返回 `400`
 - 必须显式指定至少一个可用渠道，不会隐式广播到全部渠道
-- 发送密钥配置了 `NOTIFY_SEND_ALLOWED_CHANNELS` 时，只能使用列表中的渠道；未授权渠道返回 `403`，可先调用 `GET /send/channels` 查询当前密钥可用渠道
+- 发送密钥配置了允许渠道限制时（托管密钥的 `allowed_channels` 或静态密钥的 `NOTIFY_SEND_ALLOWED_CHANNELS`），只能使用允许且已启用的渠道；未授权渠道返回 `403`，可先调用 `GET /send/channels` 查询当前密钥可用渠道
 
 请求会等待投递完成，返回 `201 Created` 和最终通知对象，`Location` 指向通知详情。渠道投递并发执行，整体受 `NOTIFY_DISPATCH_TIMEOUT` 限制；所有通知共用的并发出站投递数受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 限制。
 

@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const ROUTES = ['send', 'notifications', 'channels'];
+  const ROUTES = ['send', 'notifications', 'channels', 'send-keys'];
   const NOTIFICATION_STATUS_LABELS = {
     processing: '处理中',
     success: '成功',
@@ -59,6 +59,12 @@
     sendResult: null,
     channelEditor: null,
     senderEditor: null,
+    sendKeys: [],
+    sendKeysLoading: false,
+    sendKeysLoaded: false,
+    sendKeysError: '',
+    sendKeyEditor: null,
+    newSendKey: null,
     detail: { id: null, loading: false, data: null, error: '' },
   };
 
@@ -265,6 +271,12 @@
     state.sendResult = null;
     state.channelEditor = null;
     state.senderEditor = null;
+    state.sendKeys = [];
+    state.sendKeysLoading = false;
+    state.sendKeysLoaded = false;
+    state.sendKeysError = '';
+    state.sendKeyEditor = null;
+    state.newSendKey = null;
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.loginError = message || '';
     state.changePasswordError = '';
@@ -297,8 +309,38 @@
       loadNotifications();
     } else if (state.route === 'channels') {
       loadChannels();
+    } else if (state.route === 'send-keys') {
+      loadSendKeys();
     } else if (state.route === 'send' && !state.channelsLoaded && !state.channelsLoading) {
       loadChannels();
+    }
+  }
+
+  async function loadSendKeys() {
+    if (!state.authenticated) return;
+    const routeAtStart = state.route;
+    state.sendKeysLoading = true;
+    if (routeAtStart === 'send-keys') render();
+    try {
+      const [keyData, channelData, senderData] = await Promise.all([
+        apiRequest('/send-keys'),
+        apiRequest('/channels'),
+        apiRequest('/senders'),
+      ]);
+      state.sendKeys = (keyData && keyData.items) || [];
+      state.channels = (channelData && channelData.items) || [];
+      state.senders = (senderData && senderData.items) || [];
+      state.channelsError = '';
+      state.channelsLoaded = true;
+      state.sendKeysError = '';
+      state.sendKeysLoaded = true;
+    } catch (err) {
+      if (handleUnauthorized(err)) return;
+      state.sendKeysError = err.message;
+      state.sendKeysLoaded = true;
+    } finally {
+      state.sendKeysLoading = false;
+      if (state.route === routeAtStart && routeAtStart === 'send-keys') render();
     }
   }
 
@@ -362,6 +404,8 @@
     if (!id) return;
     state.channelEditor = null;
     state.senderEditor = null;
+    state.sendKeyEditor = null;
+    state.newSendKey = null;
     state.detail = { id, loading: true, data: null, error: '' };
     renderModal();
     apiRequest('/notifications/' + encodeURIComponent(id))
@@ -381,6 +425,8 @@
   function openChannelEditor(channel) {
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.senderEditor = null;
+    state.sendKeyEditor = null;
+    state.newSendKey = null;
     state.channelEditor = {
       mode: channel ? 'edit' : 'create',
       type: channel ? channel.type : 'webhook',
@@ -397,6 +443,8 @@
   function openSenderEditor(sender) {
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.channelEditor = null;
+    state.sendKeyEditor = null;
+    state.newSendKey = null;
     state.senderEditor = {
       mode: sender ? 'edit' : 'create',
       sender: sender || null,
@@ -409,10 +457,34 @@
     });
   }
 
+  function openSendKeyEditor() {
+    state.detail = { id: null, loading: false, data: null, error: '' };
+    state.channelEditor = null;
+    state.senderEditor = null;
+    state.newSendKey = null;
+    state.sendKeyEditor = { error: '' };
+    renderModal();
+    window.requestAnimationFrame(() => {
+      const name = byId('send-key-name');
+      if (name) name.focus();
+    });
+  }
+
+  function openNewSendKey(created) {
+    state.detail = { id: null, loading: false, data: null, error: '' };
+    state.channelEditor = null;
+    state.senderEditor = null;
+    state.sendKeyEditor = null;
+    state.newSendKey = created;
+    renderModal();
+  }
+
   function closeModal() {
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.channelEditor = null;
     state.senderEditor = null;
+    state.sendKeyEditor = null;
+    state.newSendKey = null;
     renderModal();
   }
 
@@ -464,6 +536,16 @@
     const cfg = channelConfigObject(sender);
     const tls = cfg.tls_mode || 'starttls';
     return `${cfg.host || ''}:${cfg.port || 587} · ${cfg.from || '未设置发件人'} · ${tls}`;
+  }
+
+  function allowedChannelLabel(value) {
+    const channel = (state.channels || []).find((item) => item.id === value || item.name === value);
+    return channel ? channel.name : value;
+  }
+
+  function summarizeAllowedChannels(allowed) {
+    if (!Array.isArray(allowed) || !allowed.length) return '全部启用渠道';
+    return allowed.map((item) => allowedChannelLabel(item)).join(', ');
   }
 
   // ---------------------------------------------------------------------------
@@ -561,12 +643,14 @@
       send: { title: '发送通知', subtitle: '通过已配置的渠道快速投递一条通知' },
       notifications: { title: '通知记录', subtitle: '查看投递结果与历史记录' },
       channels: { title: '渠道管理', subtitle: '配置 Webhook、SMTP 邮件和日志渠道' },
+      'send-keys': { title: '发送密钥', subtitle: '管理外部程序调用发送接口使用的 API Key' },
     };
     const page = pages[state.route] || pages.send;
     const nav = [
       { id: 'send', label: '发送通知', glyph: '↗' },
       { id: 'notifications', label: '通知记录', glyph: '☰' },
       { id: 'channels', label: '渠道管理', glyph: '⚙' },
+      { id: 'send-keys', label: '发送密钥', glyph: '⚿' },
     ];
 
     return `
@@ -615,6 +699,7 @@
   function renderPage() {
     if (state.route === 'notifications') return renderNotificationsPage();
     if (state.route === 'channels') return renderChannelsPage();
+    if (state.route === 'send-keys') return renderSendKeysPage();
     return renderSendPage();
   }
 
@@ -1010,6 +1095,66 @@
     `;
   }
 
+  function renderSendKeysPage() {
+    const keys = state.sendKeys || [];
+    let body = '';
+    if (state.sendKeysLoading && !keys.length) {
+      body = renderLoading('正在加载发送密钥…');
+    } else if (state.sendKeysError && !keys.length) {
+      body = renderError(state.sendKeysError, 'refresh-send-keys');
+    } else if (!keys.length) {
+      body = renderEmpty('还没有发送密钥', '创建发送密钥后，可将其提供给外部程序调用通知发送接口；完整密钥只在创建时显示一次。');
+    } else {
+      const rows = keys.map((key) => `
+        <tr>
+          <td>
+            <div class="cell-title">${esc(key.name)}</div>
+            <div class="cell-sub mono">${esc(truncate(key.id, 18))}</div>
+          </td>
+          <td><code class="key-hint">${esc(key.key_hint || '—')}</code></td>
+          <td><div class="config-summary">${esc(summarizeAllowedChannels(key.allowed_channels))}</div></td>
+          <td class="nowrap">${esc(formatTime(key.created_at))}</td>
+          <td class="cell-actions">
+            <button class="btn btn-sm btn-danger-ghost" type="button" data-action="delete-send-key" data-id="${esc(key.id)}" ${state.sendKeysLoading ? 'disabled' : ''}>删除</button>
+          </td>
+        </tr>
+      `).join('');
+      body = `
+        ${state.sendKeysError ? `<div class="inline-error table-error"><span>${esc(state.sendKeysError)}</span></div>` : ''}
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>名称</th>
+                <th>密钥提示</th>
+                <th>允许渠道</th>
+                <th>创建时间</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="page-stack">
+        <div class="toolbar">
+          <div>
+            <h2>发送密钥</h2>
+            <p class="muted small">共 ${keys.length} 个托管密钥；完整密钥仅在创建时显示一次，服务端只保存 SHA-256 摘要。环境变量中的静态发送密钥仍可使用，但不在此列表管理。</p>
+          </div>
+          <div class="toolbar-actions">
+            <button class="btn btn-ghost" type="button" data-action="refresh-send-keys" ${state.sendKeysLoading ? 'disabled' : ''}>刷新</button>
+            <button class="btn btn-primary" type="button" data-action="new-send-key" ${state.sendKeysLoading ? 'disabled' : ''}>新建发送密钥</button>
+          </div>
+        </div>
+        <div class="card table-card">${body}</div>
+      </div>
+    `;
+  }
+
   function renderLoading(message) {
     return `<div class="state-box"><div class="spinner" aria-hidden="true"></div><p>${esc(message)}</p></div>`;
   }
@@ -1048,6 +1193,10 @@
         html = renderChannelEditorModal();
       } else if (state.senderEditor) {
         html = renderSenderEditorModal();
+      } else if (state.sendKeyEditor) {
+        html = renderSendKeyEditorModal();
+      } else if (state.newSendKey) {
+        html = renderNewSendKeyModal();
       }
     }
     root.innerHTML = html;
@@ -1232,6 +1381,79 @@
               <button class="btn btn-primary" type="submit">${isEdit ? '保存修改' : '创建发信配置'}</button>
             </div>
           </form>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderSendKeyEditorModal() {
+    const editor = state.sendKeyEditor;
+    const channels = state.channels || [];
+    const channelOptions = channels.length
+      ? channels.map((channel) => `
+          <label class="channel-option">
+            <input type="checkbox" name="send-key-channel" value="${esc(channel.id)}">
+            <span class="channel-option-main">
+              <span class="channel-option-name">${esc(channel.name)}</span>
+              <span class="muted small">${esc(CHANNEL_TYPE_LABELS[channel.type] || channel.type)}${channel.enabled ? '' : ' · 已禁用，启用后才可用'}</span>
+            </span>
+          </label>
+        `).join('')
+      : '<div class="empty-inline">还没有渠道；不勾选允许渠道表示使用所有已启用渠道。</div>';
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="send-key-modal-title">
+          <div class="modal-header">
+            <h2 id="send-key-modal-title">新建发送密钥</h2>
+            <button class="icon-btn" type="button" data-action="close-modal" aria-label="关闭">×</button>
+          </div>
+          <form data-form="send-key" class="modal-body form-stack" novalidate>
+            <div class="field">
+              <label for="send-key-name">名称</label>
+              <input id="send-key-name" type="text" maxlength="100" placeholder="例如：支付系统" required>
+              <p class="hint">用于识别调用方；名称唯一，不能重复。</p>
+            </div>
+            <div class="field">
+              <label>允许的渠道（可选）</label>
+              <div class="channel-picker scrollable">${channelOptions}</div>
+              <p class="hint">不勾选表示允许所有启用渠道；勾选后该密钥只能投递到选中的渠道，并且只能用其查询可用渠道。</p>
+            </div>
+            <div class="form-error" id="send-key-error" ${editor.error ? '' : 'hidden'}>${esc(editor.error)}</div>
+            <div class="form-actions">
+              <button class="btn btn-ghost" type="button" data-action="close-modal">取消</button>
+              <button class="btn btn-primary" type="submit">创建发送密钥</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderNewSendKeyModal() {
+    const created = state.newSendKey;
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-card modal-wide" role="dialog" aria-modal="true" aria-labelledby="new-send-key-title">
+          <div class="modal-header">
+            <h2 id="new-send-key-title">发送密钥已创建</h2>
+            <button class="icon-btn" type="button" data-action="close-modal" aria-label="关闭">×</button>
+          </div>
+          <div class="modal-body form-stack">
+            <div class="notice">请立即复制并妥善保存此密钥。关闭此窗口后，将无法再次查看完整密钥；服务端只保存其 SHA-256 摘要。</div>
+            <div class="field">
+              <label>名称</label>
+              <div class="cell-title">${esc(created.name)}</div>
+            </div>
+            <div class="field">
+              <label>发送密钥</label>
+              <pre class="code-block key-secret">${esc(created.api_key)}</pre>
+              <p class="hint">允许的渠道：${esc(summarizeAllowedChannels(created.allowed_channels))}</p>
+            </div>
+            <div class="form-actions">
+              <button class="btn btn-ghost" type="button" data-action="close-modal">我已保存，关闭</button>
+              <button class="btn btn-primary" type="button" data-action="copy-send-key">复制密钥</button>
+            </div>
+          </div>
         </div>
       </div>
     `;
@@ -1480,6 +1702,77 @@
       if (handleUnauthorized(err)) return;
       showToast(err.message, 'error');
       render();
+    }
+  }
+
+  async function handleSendKeySubmit(form) {
+    const editor = state.sendKeyEditor;
+    if (!editor) return;
+    const name = valueOf('send-key-name').trim();
+    if (!name) {
+      showFormError('send-key-error', '请输入发送密钥名称');
+      return;
+    }
+    const allowedChannels = Array.from(form.querySelectorAll('input[name="send-key-channel"]:checked'))
+      .map((input) => input.value);
+    const button = form.querySelector('button[type="submit"]');
+    setButtonLoading(button, true, '创建中…');
+    showFormError('send-key-error', '');
+    try {
+      const created = await apiRequest('/send-keys', {
+        method: 'POST',
+        body: { name, allowed_channels: allowedChannels },
+      });
+      openNewSendKey(created);
+      showToast('发送密钥已创建，请立即复制保存', 'success');
+      await loadSendKeys();
+    } catch (err) {
+      setButtonLoading(button, false);
+      if (handleUnauthorized(err)) return;
+      showFormError('send-key-error', err.message);
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function deleteSendKey(button) {
+    const key = state.sendKeys.find((item) => item.id === button.dataset.id);
+    if (!key) return;
+    if (!window.confirm(`确定删除发送密钥「${key.name}」吗？使用该密钥的外部程序将立即无法调用接口。`)) return;
+    setButtonLoading(button, true, '删除中…');
+    try {
+      await apiRequest('/send-keys/' + encodeURIComponent(key.id), { method: 'DELETE' });
+      state.sendKeys = state.sendKeys.filter((item) => item.id !== key.id);
+      showToast('发送密钥已删除', 'success');
+      await loadSendKeys();
+    } catch (err) {
+      setButtonLoading(button, false);
+      if (handleUnauthorized(err)) return;
+      showToast(err.message, 'error');
+      render();
+    }
+  }
+
+  async function copyNewSendKey() {
+    const key = state.newSendKey && state.newSendKey.api_key;
+    if (!key) return;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(key);
+      } else {
+        const textarea = document.createElement('textarea');
+        textarea.value = key;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        const copied = document.execCommand && document.execCommand('copy');
+        textarea.remove();
+        if (!copied) throw new Error('copy failed');
+      }
+      showToast('已复制发送密钥', 'success');
+    } catch (err) {
+      showToast('复制失败，请手动选择密钥复制', 'error');
     }
   }
 
@@ -1775,6 +2068,18 @@
       case 'delete-sender':
         deleteSender(element);
         break;
+      case 'refresh-send-keys':
+        loadSendKeys();
+        break;
+      case 'new-send-key':
+        openSendKeyEditor();
+        break;
+      case 'delete-send-key':
+        deleteSendKey(element);
+        break;
+      case 'copy-send-key':
+        copyNewSendKey();
+        break;
       case 'close-modal':
         closeModal();
         break;
@@ -1808,6 +2113,7 @@
     else if (formType === 'notifications-filter') handleFilterSubmit(form);
     else if (formType === 'channel') handleChannelSubmit(form);
     else if (formType === 'sender') handleSenderSubmit(form);
+    else if (formType === 'send-key') handleSendKeySubmit(form);
   });
 
   document.addEventListener('change', (event) => {
@@ -1819,7 +2125,7 @@
   });
 
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && (state.detail.id !== null || state.channelEditor || state.senderEditor)) {
+    if (event.key === 'Escape' && (state.detail.id !== null || state.channelEditor || state.senderEditor || state.sendKeyEditor || state.newSendKey)) {
       closeModal();
     }
   });

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"runtime/debug"
@@ -13,6 +14,7 @@ import (
 
 	"notify-hub/internal/auth"
 	"notify-hub/internal/config"
+	"notify-hub/internal/model"
 	"notify-hub/internal/service"
 	"notify-hub/internal/session"
 	"notify-hub/web"
@@ -32,12 +34,21 @@ func NewRouter(cfg config.Config, svc *service.Service, creds *auth.Manager, log
 	authFailures := newAuthFailureLimiter(cfg.AuthFailureLimit)
 	sessions := session.NewManager()
 	handlers := &Handlers{
-		service:             svc,
-		logger:              logger,
-		sendAllowedChannels: cfg.SendAllowedChannels,
-		credentials:         creds,
-		sessions:            sessions,
-		authFailures:        authFailures,
+		service:      svc,
+		logger:       logger,
+		credentials:  creds,
+		sessions:     sessions,
+		authFailures: authFailures,
+	}
+	var lookupSendKey sendKeyLookupFunc
+	if svc != nil {
+		lookupSendKey = func(ctx context.Context, hash string) (*model.SendKey, error) {
+			key, err := svc.FindSendKeyByHash(ctx, hash)
+			if errors.Is(err, service.ErrSendKeyNotFound) {
+				return nil, nil
+			}
+			return key, err
+		}
 	}
 
 	router := gin.New()
@@ -88,8 +99,8 @@ func NewRouter(cfg config.Config, svc *service.Service, creds *auth.Manager, log
 	api := router.Group("/api/v1")
 	api.Use(bodyLimitMiddleware(maxBodyBytes))
 
-	adminOnly := authMiddleware(cfg.AdminAPIKey, cfg.SendAPIKey, false, sessions, authFailures, logger)
-	adminOrSend := authMiddleware(cfg.AdminAPIKey, cfg.SendAPIKey, true, sessions, authFailures, logger)
+	adminOnly := authMiddleware(cfg.AdminAPIKey, cfg.SendAPIKey, cfg.SendAllowedChannels, false, sessions, authFailures, lookupSendKey, logger)
+	adminOrSend := authMiddleware(cfg.AdminAPIKey, cfg.SendAPIKey, cfg.SendAllowedChannels, true, sessions, authFailures, lookupSendKey, logger)
 	rateLimit := rateLimitMiddleware(cfg.RateLimitRPS, cfg.RateLimitBurst)
 
 	// Session endpoints manage their own cookie/CSRF checks. They are outside
@@ -116,6 +127,9 @@ func NewRouter(cfg config.Config, svc *service.Service, creds *auth.Manager, log
 	adminAPI.GET("/senders/:id", handlers.getSender)
 	adminAPI.PATCH("/senders/:id", handlers.updateSender)
 	adminAPI.DELETE("/senders/:id", handlers.deleteSender)
+	adminAPI.GET("/send-keys", handlers.listSendKeys)
+	adminAPI.POST("/send-keys", handlers.createSendKey)
+	adminAPI.DELETE("/send-keys/:id", handlers.deleteSendKey)
 	adminAPI.GET("/notifications", handlers.listNotifications)
 	// Send-only keys get the final result from POST /notifications, including
 	// idempotent replays. Reading arbitrary notifications stays admin-only.

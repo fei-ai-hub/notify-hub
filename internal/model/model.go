@@ -122,6 +122,18 @@ type Sender struct {
 	UpdatedAt time.Time       `json:"updated_at"`
 }
 
+// SendKey is an API key managed through the admin UI/API that may only send
+// notifications and query its available channels. Only the SHA-256 hash of the
+// secret is persisted; KeyHint is a non-sensitive display fragment.
+type SendKey struct {
+	ID              string    `json:"id"`
+	Name            string    `json:"name"`
+	KeyHash         string    `json:"-"`
+	KeyHint         string    `json:"key_hint"`
+	AllowedChannels []string  `json:"allowed_channels"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
 // User is the persisted Web UI administrator credential. The password hash is
 // stored as bcrypt; the environment-provided password is only a bootstrap or
 // reset secret.

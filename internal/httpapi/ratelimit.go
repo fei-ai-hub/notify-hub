@@ -91,7 +91,7 @@ func rateLimitMiddleware(rps float64, burst int) gin.HandlerFunc {
 
 	limiter := newRateLimiter(rps, burst)
 	return func(c *gin.Context) {
-		if !limiter.allow(authScopeFrom(c), time.Now()) {
+		if !limiter.allow(rateLimitKeyFrom(c), time.Now()) {
 			c.Header("Retry-After", strconv.Itoa(limiter.retryAfterSeconds()))
 			respondError(c, http.StatusTooManyRequests, "rate_limited", "too many requests")
 			c.Abort()
@@ -99,6 +99,18 @@ func rateLimitMiddleware(rps float64, burst int) gin.HandlerFunc {
 		}
 		c.Next()
 	}
+}
+
+func rateLimitKeyFrom(c *gin.Context) string {
+	value, ok := c.Get(authRateLimitKey)
+	if !ok {
+		return authScopeFrom(c)
+	}
+	key, _ := value.(string)
+	if key == "" {
+		return authScopeFrom(c)
+	}
+	return key
 }
 
 func authScopeFrom(c *gin.Context) string {

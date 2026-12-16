@@ -40,7 +40,7 @@ func (h *Handlers) sendNotification(c *gin.Context) {
 		IdempotencyKey: c.GetHeader("Idempotency-Key"),
 	}
 	if c.GetString(authScopeKey) == authScopeSend {
-		input.AllowedChannels = h.sendAllowedChannels
+		input.AllowedChannels = authAllowedChannelsFrom(c)
 	}
 	notification, err := h.service.Send(c.Request.Context(), input)
 	if err != nil {
@@ -61,7 +61,7 @@ func (h *Handlers) sendNotification(c *gin.Context) {
 func (h *Handlers) listSupportedChannels(c *gin.Context) {
 	var allowed []string
 	if c.GetString(authScopeKey) == authScopeSend {
-		allowed = h.sendAllowedChannels
+		allowed = authAllowedChannelsFrom(c)
 	}
 	channels, err := h.service.ListSupportedChannels(c.Request.Context(), allowed)
 	if err != nil {
