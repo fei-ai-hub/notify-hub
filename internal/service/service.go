@@ -43,6 +43,8 @@ var (
 	ErrSendKeyNotFound = errors.New("send key not found")
 	// ErrAdminKeyNotFound marks an unknown managed administrator API key.
 	ErrAdminKeyNotFound = errors.New("admin key not found")
+	// ErrApplicationNotFound marks an unknown application.
+	ErrApplicationNotFound = errors.New("application not found")
 )
 
 const (
@@ -98,6 +100,9 @@ type SendInput struct {
 	// AllowedChannels optionally restricts which channel IDs or names the
 	// caller may target. It is used to scope send-only API keys.
 	AllowedChannels []string
+	// ApplicationID attributes the notification to a caller application. It is
+	// set for send-key requests and empty for admin or session requests.
+	ApplicationID string
 }
 
 // Send persists a notification, delivers it to the selected channels and returns the final record.
@@ -169,6 +174,7 @@ func (s *Service) Send(ctx context.Context, in SendInput) (*model.Notification, 
 		Severity:               severity,
 		Metadata:               metadata,
 		Status:                 model.StatusProcessing,
+		ApplicationID:          in.ApplicationID,
 		IdempotencyKey:         idempotencyKey,
 		IdempotencyFingerprint: fingerprint,
 		CreatedAt:              now,

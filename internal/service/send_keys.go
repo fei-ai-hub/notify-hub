@@ -26,6 +26,7 @@ const (
 
 // SendKeyInput describes a new managed send API key.
 type SendKeyInput struct {
+	ApplicationID   string
 	Name            string
 	AllowedChannels []string
 	ExpiresAt       *time.Time
@@ -39,6 +40,17 @@ func (s *Service) ListSendKeys(ctx context.Context) ([]model.SendKey, error) {
 // CreateSendKey generates a new send-only API key. The plaintext key is
 // returned once and only its SHA-256 hash is persisted.
 func (s *Service) CreateSendKey(ctx context.Context, in SendKeyInput) (*model.SendKey, string, error) {
+	applicationID := strings.TrimSpace(in.ApplicationID)
+	if applicationID == "" {
+		return nil, "", fmt.Errorf("%w: application_id is required", ErrInvalidInput)
+	}
+	app, err := s.store.GetApplication(ctx, applicationID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, "", fmt.Errorf("%w: application not found", ErrInvalidInput)
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("find application: %w", err)
+	}
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
 		return nil, "", fmt.Errorf("%w: send key name is required", ErrInvalidInput)
@@ -62,6 +74,8 @@ func (s *Service) CreateSendKey(ctx context.Context, in SendKeyInput) (*model.Se
 	sum := sha256.Sum256([]byte(plaintext))
 	key := &model.SendKey{
 		ID:              newID(),
+		ApplicationID:   app.ID,
+		ApplicationName: app.Name,
 		Name:            name,
 		KeyHash:         hex.EncodeToString(sum[:]),
 		KeyHint:         sendKeyPrefix + "…" + plaintext[len(plaintext)-4:],

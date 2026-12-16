@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"notify-hub/internal/model"
 	"notify-hub/internal/secure"
 )
 
@@ -175,6 +176,152 @@ func TestMigration010PreservesLegacyKeysWithoutExpiry(t *testing.T) {
 		}
 	})
 	if _, err := reopened.GetSendKeyByHash(ctx, "legacy-send-hash"); err != nil {
+		t.Fatalf("legacy send key after reopen = %v", err)
+	}
+}
+
+func TestMigration011MigratesLegacyKeysToApplications(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "legacy-applications.db")
+
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open legacy database: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE schema_migrations (
+			version    TEXT PRIMARY KEY,
+			applied_at TEXT NOT NULL
+		)`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	entries, err := fs.ReadDir(migrationFS, "migrations")
+	if err != nil {
+		t.Fatalf("read migrations: %v", err)
+	}
+	for _, entry := range entries {
+		version := entry.Name()
+		if version >= "011_applications.sql" {
+			continue
+		}
+		script, err := migrationFS.ReadFile("migrations/" + version)
+		if err != nil {
+			t.Fatalf("read migration %s: %v", version, err)
+		}
+		if _, err := db.ExecContext(ctx, string(script)); err != nil {
+			t.Fatalf("apply migration %s: %v", version, err)
+		}
+		if _, err := db.ExecContext(ctx,
+			`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
+			version, "2026-12-16T00:00:00.000000000Z"); err != nil {
+			t.Fatalf("record migration %s: %v", version, err)
+		}
+	}
+	firstCreated := "2026-12-16T10:00:00.123456789Z"
+	secondCreated := "2026-12-16T11:00:00.123456789Z"
+	expiresAt := "2027-01-01T00:00:00.000000000Z"
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO send_keys (id, name, key_hash, key_hint, allowed_channels, expires_at, created_at)
+		VALUES ('snd_legacy_a', 'legacy-a', 'hash-a', 'nh_send_…aaaa', '["ch_a"]', ?, ?)`,
+		expiresAt, firstCreated); err != nil {
+		t.Fatalf("insert legacy send key a: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO send_keys (id, name, key_hash, key_hint, allowed_channels, expires_at, created_at)
+		VALUES ('snd_legacy_b', 'legacy-b', 'hash-b', 'nh_send_…bbbb', '[]', NULL, ?)`,
+		secondCreated); err != nil {
+		t.Fatalf("insert legacy send key b: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO notifications (id, title, content, severity, metadata, status, created_at, finished_at)
+		VALUES ('ntf_legacy', 'old', 'body', 'info', '{}', 'success', ?, ?)`,
+		firstCreated, firstCreated); err != nil {
+		t.Fatalf("insert legacy notification: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close legacy database: %v", err)
+	}
+
+	st, err := Open(ctx, path, testStoreKey)
+	if err != nil {
+		t.Fatalf("upgrade database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+
+	apps, err := st.ListApplications(ctx)
+	if err != nil {
+		t.Fatalf("ListApplications() error = %v", err)
+	}
+	if len(apps) != 2 {
+		t.Fatalf("applications = %+v, want 2", apps)
+	}
+	byID := make(map[string]model.Application, len(apps))
+	for _, app := range apps {
+		byID[app.ID] = app
+	}
+	wantFirstTime, _ := time.Parse(time.RFC3339Nano, firstCreated)
+	wantSecondTime, _ := time.Parse(time.RFC3339Nano, secondCreated)
+	if app := byID["snd_legacy_a"]; app.Name != "legacy-a" || !app.CreatedAt.Equal(wantFirstTime) || !app.UpdatedAt.Equal(wantFirstTime) {
+		t.Fatalf("migrated app a = %+v", app)
+	}
+	if app := byID["snd_legacy_b"]; app.Name != "legacy-b" || !app.CreatedAt.Equal(wantSecondTime) || !app.UpdatedAt.Equal(wantSecondTime) {
+		t.Fatalf("migrated app b = %+v", app)
+	}
+
+	gotA, err := st.GetSendKeyByHash(ctx, "hash-a")
+	if err != nil {
+		t.Fatalf("GetSendKeyByHash(hash-a) error = %v", err)
+	}
+	wantExpires, _ := time.Parse(time.RFC3339Nano, expiresAt)
+	if gotA.ApplicationID != "snd_legacy_a" || gotA.ApplicationName != "legacy-a" ||
+		gotA.Name != "legacy-a" || gotA.KeyHint != "nh_send_…aaaa" ||
+		len(gotA.AllowedChannels) != 1 || gotA.AllowedChannels[0] != "ch_a" ||
+		gotA.ExpiresAt == nil || !gotA.ExpiresAt.Equal(wantExpires) || !gotA.CreatedAt.Equal(wantFirstTime) {
+		t.Fatalf("migrated send key a = %+v", gotA)
+	}
+	gotB, err := st.GetSendKeyByHash(ctx, "hash-b")
+	if err != nil {
+		t.Fatalf("GetSendKeyByHash(hash-b) error = %v", err)
+	}
+	if gotB.ApplicationID != "snd_legacy_b" || gotB.ApplicationName != "legacy-b" ||
+		gotB.Name != "legacy-b" || gotB.ExpiresAt != nil || !gotB.CreatedAt.Equal(wantSecondTime) {
+		t.Fatalf("migrated send key b = %+v", gotB)
+	}
+
+	notification, err := st.GetNotification(ctx, "ntf_legacy")
+	if err != nil {
+		t.Fatalf("GetNotification(legacy) error = %v", err)
+	}
+	if notification.ApplicationID != "" || notification.ApplicationName != "" {
+		t.Fatalf("legacy notification application = %q/%q, want empty", notification.ApplicationID, notification.ApplicationName)
+	}
+
+	var migrations int
+	if err := st.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM schema_migrations WHERE version = '011_applications.sql'`).Scan(&migrations); err != nil {
+		t.Fatalf("check migration 011: %v", err)
+	}
+	if migrations != 1 {
+		t.Fatalf("migration 011 records = %d, want 1", migrations)
+	}
+
+	if err := st.Close(); err != nil {
+		t.Fatalf("close upgraded store: %v", err)
+	}
+	reopened, err := Open(ctx, path, testStoreKey)
+	if err != nil {
+		t.Fatalf("reopen upgraded database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("close reopened store: %v", err)
+		}
+	})
+	if _, err := reopened.GetSendKeyByHash(ctx, "hash-a"); err != nil {
 		t.Fatalf("legacy send key after reopen = %v", err)
 	}
 }

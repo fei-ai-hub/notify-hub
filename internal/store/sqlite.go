@@ -346,9 +346,10 @@ func (s *SQLiteStore) CreateNotification(ctx context.Context, notification *mode
 	defer tx.Rollback()
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO notifications (id, title, content, severity, metadata, status, idempotency_key, idempotency_fingerprint, created_at, finished_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+		INSERT INTO notifications (id, application_id, title, content, severity, metadata, status, idempotency_key, idempotency_fingerprint, created_at, finished_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
 		notification.ID,
+		nullableString(notification.ApplicationID),
 		notification.Title,
 		notification.Content,
 		string(notification.Severity),
@@ -388,8 +389,9 @@ func (s *SQLiteStore) CreateNotification(ctx context.Context, notification *mode
 // GetNotification fetches a notification with its deliveries.
 func (s *SQLiteStore) GetNotification(ctx context.Context, id string) (*model.Notification, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, title, content, severity, metadata, status, created_at, finished_at
-		FROM notifications WHERE id = ?`, id)
+		SELECT n.id, COALESCE(n.application_id, ''), COALESCE(a.name, ''), n.title, n.content, n.severity, n.metadata, n.status, n.created_at, n.finished_at
+		FROM notifications n LEFT JOIN applications a ON a.id = n.application_id
+		WHERE n.id = ?`, id)
 
 	notification, err := scanNotification(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -459,25 +461,30 @@ func (s *SQLiteStore) ListNotifications(ctx context.Context, filter model.Notifi
 	where := []string{"1 = 1"}
 	var args []any
 	if filter.Status != "" {
-		where = append(where, "status = ?")
+		where = append(where, "n.status = ?")
 		args = append(args, string(filter.Status))
 	}
 	if filter.Severity != "" {
-		where = append(where, "severity = ?")
+		where = append(where, "n.severity = ?")
 		args = append(args, string(filter.Severity))
+	}
+	if filter.ApplicationID != "" {
+		where = append(where, "n.application_id = ?")
+		args = append(args, filter.ApplicationID)
 	}
 	clause := strings.Join(where, " AND ")
 
 	var total int
 	if err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM notifications WHERE `+clause, args...).Scan(&total); err != nil {
+		`SELECT COUNT(*) FROM notifications n WHERE `+clause, args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("count notifications: %w", err)
 	}
 
 	query := `
-		SELECT id, title, content, severity, metadata, status, created_at, finished_at
-		FROM notifications WHERE ` + clause + `
-		ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+		SELECT n.id, COALESCE(n.application_id, ''), COALESCE(a.name, ''), n.title, n.content, n.severity, n.metadata, n.status, n.created_at, n.finished_at
+		FROM notifications n LEFT JOIN applications a ON a.id = n.application_id
+		WHERE ` + clause + `
+		ORDER BY n.created_at DESC, n.id DESC LIMIT ? OFFSET ?`
 	queryArgs := append(append([]any{}, args...), limit, offset)
 
 	rows, err := s.db.QueryContext(ctx, query, queryArgs...)
@@ -699,6 +706,8 @@ func scanNotification(scanner interface{ Scan(dest ...any) error }) (*model.Noti
 	)
 	if err := scanner.Scan(
 		&notification.ID,
+		&notification.ApplicationID,
+		&notification.ApplicationName,
 		&notification.Title,
 		&notification.Content,
 		&severity,

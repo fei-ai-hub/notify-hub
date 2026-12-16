@@ -33,6 +33,11 @@ type Store interface {
 	UpdateSender(ctx context.Context, sender *model.Sender) error
 	DeleteSender(ctx context.Context, id string) error
 
+	CreateApplication(ctx context.Context, app *model.Application) error
+	GetApplication(ctx context.Context, id string) (*model.Application, error)
+	ListApplications(ctx context.Context) ([]model.Application, error)
+	UpdateApplication(ctx context.Context, app *model.Application) error
+
 	CreateSendKey(ctx context.Context, key *model.SendKey) error
 	GetSendKeyByHash(ctx context.Context, hash string) (*model.SendKey, error)
 	ListSendKeys(ctx context.Context) ([]model.SendKey, error)

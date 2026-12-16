@@ -83,6 +83,14 @@ const (
 	DeliveryStatusFailed  DeliveryStatus = "failed"
 )
 
+// Application is a stable caller identity that owns one or more send keys.
+type Application struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 // Notification is one notification submission and its delivery results.
 type Notification struct {
 	ID                     string             `json:"id"`
@@ -91,6 +99,8 @@ type Notification struct {
 	Severity               Severity           `json:"severity"`
 	Metadata               json.RawMessage    `json:"metadata"`
 	Status                 NotificationStatus `json:"status"`
+	ApplicationID          string             `json:"application_id,omitempty"`
+	ApplicationName        string             `json:"application_name,omitempty"`
 	IdempotencyKey         string             `json:"-"`
 	IdempotencyFingerprint string             `json:"-"`
 	CreatedAt              time.Time          `json:"created_at"`
@@ -127,6 +137,8 @@ type Sender struct {
 // secret is persisted; KeyHint is a non-sensitive display fragment.
 type SendKey struct {
 	ID              string     `json:"id"`
+	ApplicationID   string     `json:"application_id"`
+	ApplicationName string     `json:"application_name,omitempty"`
 	Name            string     `json:"name"`
 	KeyHash         string     `json:"-"`
 	KeyHint         string     `json:"key_hint"`
@@ -161,8 +173,9 @@ type User struct {
 
 // NotificationFilter narrows notification list queries.
 type NotificationFilter struct {
-	Status   NotificationStatus
-	Severity Severity
-	Limit    int
-	Offset   int
+	Status        NotificationStatus
+	Severity      Severity
+	ApplicationID string
+	Limit         int
+	Offset        int
 }

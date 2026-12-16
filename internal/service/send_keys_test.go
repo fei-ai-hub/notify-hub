@@ -17,15 +17,20 @@ import (
 func TestSendKeyLifecycleAndHashing(t *testing.T) {
 	svc, _ := newTestService(t, 2*time.Second)
 	ctx := t.Context()
+	app, err := svc.CreateApplication(ctx, service.ApplicationInput{Name: "支付系统"})
+	if err != nil {
+		t.Fatalf("CreateApplication() error = %v", err)
+	}
 
 	created, secret, err := svc.CreateSendKey(ctx, service.SendKeyInput{
+		ApplicationID:   app.ID,
 		Name:            " billing-system ",
 		AllowedChannels: []string{" channel-a ", "channel-a", "channel-b"},
 	})
 	if err != nil {
 		t.Fatalf("CreateSendKey() error = %v", err)
 	}
-	if created.ID == "" || created.Name != "billing-system" {
+	if created.ID == "" || created.Name != "billing-system" || created.ApplicationID != app.ID || created.ApplicationName != "支付系统" {
 		t.Fatalf("created send key = %+v", created)
 	}
 	if !strings.HasPrefix(secret, "nh_send_") || len(secret) < 32 {
@@ -66,12 +71,12 @@ func TestSendKeyLifecycleAndHashing(t *testing.T) {
 		t.Fatalf("FindSendKeyByHash() = %+v", found)
 	}
 
-	if _, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{Name: "billing-system"}); !errors.Is(err, store.ErrConflict) {
+	if _, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{ApplicationID: app.ID, Name: "billing-system"}); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("duplicate send key name error = %v, want store.ErrConflict", err)
 	}
 	for _, input := range []service.SendKeyInput{
-		{Name: " "},
-		{Name: "empty-channel", AllowedChannels: []string{""}},
+		{ApplicationID: app.ID, Name: " "},
+		{ApplicationID: app.ID, Name: "empty-channel", AllowedChannels: []string{""}},
 	} {
 		if _, _, err := svc.CreateSendKey(ctx, input); !errors.Is(err, service.ErrInvalidInput) {
 			t.Fatalf("CreateSendKey(%+v) error = %v, want ErrInvalidInput", input, err)
@@ -94,10 +99,15 @@ func TestSendKeyExpiration(t *testing.T) {
 	ctx := t.Context()
 	now := time.Now().UTC()
 	future := now.Add(time.Hour).Truncate(time.Microsecond)
+	app, err := svc.CreateApplication(ctx, service.ApplicationInput{Name: "支付系统"})
+	if err != nil {
+		t.Fatalf("CreateApplication() error = %v", err)
+	}
 
 	created, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{
-		Name:      "expiring",
-		ExpiresAt: &future,
+		ApplicationID: app.ID,
+		Name:          "expiring",
+		ExpiresAt:     &future,
 	})
 	if err != nil {
 		t.Fatalf("CreateSendKey(expiring) error = %v", err)
@@ -111,7 +121,7 @@ func TestSendKeyExpiration(t *testing.T) {
 	}
 
 	past := now.Add(-time.Minute)
-	if _, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{Name: "expired", ExpiresAt: &past}); !errors.Is(err, service.ErrInvalidInput) {
+	if _, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{ApplicationID: app.ID, Name: "expired", ExpiresAt: &past}); !errors.Is(err, service.ErrInvalidInput) {
 		t.Fatalf("CreateSendKey(past expiry) error = %v, want ErrInvalidInput", err)
 	}
 
@@ -119,6 +129,7 @@ func TestSendKeyExpiration(t *testing.T) {
 	sum := sha256.Sum256([]byte(secret))
 	if err := st.CreateSendKey(ctx, &model.SendKey{
 		ID:              "snd_expired",
+		ApplicationID:   app.ID,
 		Name:            "expired-seeded",
 		KeyHash:         hex.EncodeToString(sum[:]),
 		KeyHint:         "nh_send_…test",
@@ -130,5 +141,79 @@ func TestSendKeyExpiration(t *testing.T) {
 	}
 	if _, err := svc.FindSendKeyByHash(ctx, hex.EncodeToString(sum[:])); !errors.Is(err, service.ErrSendKeyNotFound) {
 		t.Fatalf("FindSendKeyByHash(expired) error = %v, want ErrSendKeyNotFound", err)
+	}
+}
+
+func TestSendKeyRotationPreservesApplicationHistory(t *testing.T) {
+	svc, _ := newTestService(t, 2*time.Second)
+	ctx := t.Context()
+	createTestChannel(t, svc, "log", json.RawMessage(`{"level":"info"}`))
+
+	app, err := svc.CreateApplication(ctx, service.ApplicationInput{Name: "支付系统"})
+	if err != nil {
+		t.Fatalf("CreateApplication() error = %v", err)
+	}
+	firstKey, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{
+		ApplicationID:   app.ID,
+		Name:            "primary-20261216",
+		AllowedChannels: []string{"log"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSendKey(first) error = %v", err)
+	}
+	first, err := svc.Send(ctx, service.SendInput{
+		Title:         "before rotation",
+		Content:       "first",
+		Channels:      []string{"log"},
+		ApplicationID: firstKey.ApplicationID,
+	})
+	if err != nil {
+		t.Fatalf("Send(first) error = %v", err)
+	}
+	if err := svc.DeleteSendKey(ctx, firstKey.ID); err != nil {
+		t.Fatalf("DeleteSendKey(first) error = %v", err)
+	}
+
+	secondKey, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{
+		ApplicationID:   app.ID,
+		Name:            "primary-rotated",
+		AllowedChannels: []string{"log"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSendKey(second) error = %v", err)
+	}
+	second, err := svc.Send(ctx, service.SendInput{
+		Title:         "after rotation",
+		Content:       "second",
+		Channels:      []string{"log"},
+		ApplicationID: secondKey.ApplicationID,
+	})
+	if err != nil {
+		t.Fatalf("Send(second) error = %v", err)
+	}
+	unattributed, err := svc.Send(ctx, service.SendInput{
+		Title:    "admin send",
+		Content:  "no application",
+		Channels: []string{"log"},
+	})
+	if err != nil {
+		t.Fatalf("Send(unattributed) error = %v", err)
+	}
+
+	items, total, err := svc.ListNotifications(ctx, model.NotificationFilter{ApplicationID: app.ID})
+	if err != nil {
+		t.Fatalf("ListNotifications(app) error = %v", err)
+	}
+	if total != 2 || len(items) != 2 {
+		t.Fatalf("ListNotifications(app) total=%d items=%+v, want 2", total, items)
+	}
+	ids := map[string]bool{items[0].ID: true, items[1].ID: true}
+	if !ids[first.ID] || !ids[second.ID] || ids[unattributed.ID] {
+		t.Fatalf("application notifications ids = %+v, want first+second only", ids)
+	}
+	for _, item := range items {
+		if item.ApplicationID != app.ID || item.ApplicationName != "支付系统" {
+			t.Fatalf("notification application = %q/%q", item.ApplicationID, item.ApplicationName)
+		}
 	}
 }

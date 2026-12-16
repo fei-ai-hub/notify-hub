@@ -22,9 +22,10 @@ func (s *SQLiteStore) CreateSendKey(ctx context.Context, key *model.SendKey) err
 		return fmt.Errorf("encode send key allowed channels: %w", err)
 	}
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO send_keys (id, name, key_hash, key_hint, allowed_channels, expires_at, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO send_keys (id, application_id, name, key_hash, key_hint, allowed_channels, expires_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		key.ID,
+		key.ApplicationID,
 		key.Name,
 		key.KeyHash,
 		key.KeyHint,
@@ -38,8 +39,9 @@ func (s *SQLiteStore) CreateSendKey(ctx context.Context, key *model.SendKey) err
 // GetSendKeyByHash fetches a managed send key by its SHA-256 hash.
 func (s *SQLiteStore) GetSendKeyByHash(ctx context.Context, hash string) (*model.SendKey, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, key_hash, key_hint, allowed_channels, expires_at, created_at
-		FROM send_keys WHERE key_hash = ?`, hash)
+		SELECT k.id, k.application_id, a.name, k.name, k.key_hash, k.key_hint, k.allowed_channels, k.expires_at, k.created_at
+		FROM send_keys k JOIN applications a ON a.id = k.application_id
+		WHERE k.key_hash = ?`, hash)
 	key, err := scanSendKey(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -50,11 +52,12 @@ func (s *SQLiteStore) GetSendKeyByHash(ctx context.Context, hash string) (*model
 	return key, nil
 }
 
-// ListSendKeys returns all managed send keys ordered by name.
+// ListSendKeys returns all managed send keys ordered by application and key name.
 func (s *SQLiteStore) ListSendKeys(ctx context.Context) ([]model.SendKey, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, key_hash, key_hint, allowed_channels, expires_at, created_at
-		FROM send_keys ORDER BY name`)
+		SELECT k.id, k.application_id, a.name, k.name, k.key_hash, k.key_hint, k.allowed_channels, k.expires_at, k.created_at
+		FROM send_keys k JOIN applications a ON a.id = k.application_id
+		ORDER BY a.name, k.name`)
 	if err != nil {
 		return nil, fmt.Errorf("list send keys: %w", err)
 	}
@@ -99,6 +102,8 @@ func scanSendKey(scanner interface{ Scan(dest ...any) error }) (*model.SendKey, 
 	)
 	if err := scanner.Scan(
 		&key.ID,
+		&key.ApplicationID,
+		&key.ApplicationName,
 		&key.Name,
 		&key.KeyHash,
 		&key.KeyHint,

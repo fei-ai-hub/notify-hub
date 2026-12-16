@@ -453,6 +453,76 @@ func TestNotificationLifecycle(t *testing.T) {
 	}
 }
 
+func TestNotificationApplicationAttributionAndFilter(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	for _, app := range []*model.Application{
+		{ID: "app_a", Name: "A 应用", CreatedAt: now, UpdatedAt: now},
+		{ID: "app_b", Name: "B 应用", CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := st.CreateApplication(ctx, app); err != nil {
+			t.Fatalf("CreateApplication(%s) error = %v", app.ID, err)
+		}
+	}
+
+	insert := func(id, appID string) {
+		t.Helper()
+		notification := &model.Notification{
+			ID:            id,
+			Title:         id,
+			Content:       "body",
+			Severity:      model.SeverityInfo,
+			Metadata:      json.RawMessage(`{}`),
+			Status:        model.StatusSuccess,
+			ApplicationID: appID,
+			CreatedAt:     now,
+		}
+		if err := st.CreateNotification(ctx, notification, []model.Delivery{}); err != nil {
+			t.Fatalf("CreateNotification(%s) error = %v", id, err)
+		}
+	}
+	insert("ntf_a", "app_a")
+	insert("ntf_b", "app_b")
+	insert("ntf_none", "")
+
+	got, err := st.GetNotification(ctx, "ntf_a")
+	if err != nil {
+		t.Fatalf("GetNotification(ntf_a) error = %v", err)
+	}
+	if got.ApplicationID != "app_a" || got.ApplicationName != "A 应用" {
+		t.Fatalf("GetNotification(ntf_a) application = %q/%q", got.ApplicationID, got.ApplicationName)
+	}
+	items, total, err := st.ListNotifications(ctx, model.NotificationFilter{ApplicationID: "app_a", Limit: 10})
+	if err != nil {
+		t.Fatalf("ListNotifications(app_a) error = %v", err)
+	}
+	if total != 1 || len(items) != 1 || items[0].ID != "ntf_a" || items[0].ApplicationName != "A 应用" {
+		t.Fatalf("ListNotifications(app_a) = total %d items %+v", total, items)
+	}
+
+	if err := st.UpdateApplication(ctx, &model.Application{
+		ID: "app_a", Name: "A 应用-新", CreatedAt: now, UpdatedAt: now.Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("UpdateApplication(app_a) error = %v", err)
+	}
+	renamed, err := st.GetNotification(ctx, "ntf_a")
+	if err != nil {
+		t.Fatalf("GetNotification(ntf_a renamed) error = %v", err)
+	}
+	if renamed.ApplicationName != "A 应用-新" {
+		t.Fatalf("renamed application name = %q, want A 应用-新", renamed.ApplicationName)
+	}
+	none, err := st.GetNotification(ctx, "ntf_none")
+	if err != nil {
+		t.Fatalf("GetNotification(ntf_none) error = %v", err)
+	}
+	if none.ApplicationID != "" || none.ApplicationName != "" {
+		t.Fatalf("unattributed notification application = %q/%q, want empty", none.ApplicationID, none.ApplicationName)
+	}
+}
+
 func TestPurgeNotificationsBefore(t *testing.T) {
 	st := newTestStore(t)
 	ctx := context.Background()
