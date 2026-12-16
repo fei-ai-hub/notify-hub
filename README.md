@@ -1,75 +1,32 @@
 # notify-hub
 
-统一通知网关。业务系统只需调用一个 HTTP API，即可把通知发送到 Webhook、邮件或本地日志渠道，并保留完整的发送记录。
+统一通知网关。业务系统只需调用一个 HTTP API，即可把通知并发投递到 Webhook、SMTP 邮件或本地日志渠道，并保留完整的发送审计记录。
 
-当前版本：`v0.5.1`，提供 HTTP API 和内置 Web 管理台（访问服务根路径 `/`）。
+当前版本：`v0.5.1`。提供 HTTP API 和内置 Web 管理台（访问服务根路径 `/`），静态资源已编译进二进制，无需额外前端服务。
 
-外部程序（业务系统、脚本、监控告警、CI/CD 等）接入请直接阅读：[外部程序接入指南](docs/integration.md)。
+- 外部程序接入：[外部程序接入指南](docs/integration.md)
+- 接口参考：[API 文档](docs/api.md)
+- 部署运维：[部署与运维](docs/operations.md)
 
 ## 特性
 
-- 统一发送接口：一次请求可同时投递多个渠道；`channels` 必填，不会隐式广播
-- 发送密钥管理：Web 管理台可新增、删除多个发送密钥并按密钥限制允许渠道；完整密钥只在创建时显示一次，服务端只保存 SHA-256 摘要
-- 发送密钥可用渠道查询：`GET /api/v1/send/channels` 按当前发送密钥的 `allowed_channels` 返回可投递的启用渠道（不含配置）
-- 渠道管理：Webhook、SMTP 邮件、本地日志三种内置渠道
-- 共享发信配置：多个邮件渠道可复用同一 SMTP 发送端（账号/密码只保存一份），每个收件目标作为独立邮件渠道管理
-- 发送审计：通知与每个渠道的投递结果落库，可查询、筛选、分页
-- SQLite 持久化：纯 Go 驱动，无需额外数据库；WAL 模式
-- API Key 鉴权：管理员 API 密钥默认关闭，可在 Web 管理台「管理员密钥」按需创建/删除；发送密钥按业务系统独立创建，支持 `X-API-Key` 或 `Authorization: Bearer`
-- Web 管理台用户名密码登录：首次登录使用默认账号 `admin` / 默认密码 `notify-hub`，强制修改密码；bcrypt 哈希存储在 SQLite
-- 内置限流：管理员密钥和每个发送密钥分别限流，登录与鉴权失败按客户端 IP 限流并记录审计日志
-- 崩溃恢复：启动时自动收尾上次进程遗留的 `processing` / `pending` 记录
-- 数据保留：按 `NOTIFY_RETENTION_DAYS` 每天清理过期通知
-- Webhook SSRF 防护：默认拒绝私网、CGNAT、回环、链路本地、文档/基准测试/保留和组播目标，可按主机白名单放行
-- 渠道密钥加密存储：SMTP 密码、Webhook 鉴权头等渠道配置使用 AES-256-GCM 加密后写入 SQLite，密钥由 `NOTIFY_SECRET_KEY` 提供
-- Prometheus 指标：`/metrics` 需要管理员密钥
-- 结构化日志、请求 ID、优雅停机
-- 内置零依赖 Web 管理台：用户名密码登录、首次登录强制改密、发送通知、查看投递详情、管理渠道与发送密钥，静态资源内嵌进二进制
-- GHCR 固定版本镜像，Docker Compose 部署；数据 bind mount 到宿主机目录
+- **显式多渠道发送**：`channels` 必填（渠道 ID 或名称），不会隐式广播；单次最多 100 个目标，自动去重并并发投递
+- **密钥由管理员在控制台创建**：管理员 API 密钥默认关闭；发送密钥按业务系统独立创建、删除并配置允许渠道；完整密钥只在创建时显示一次，服务端只保存 SHA-256 摘要
+- **发送密钥可用渠道查询**：`GET /api/v1/send/channels` 只返回当前密钥可投递的启用渠道（不含配置）
+- **共享发信配置**：多个邮件渠道可复用同一 SMTP 发送端（主机、端口、账号、密码、发件人只保存一份），每个收件目标作为独立邮件渠道管理
+- **内置渠道**：Webhook、SMTP 邮件、本地日志三种
+- **发送审计**：通知与每个渠道的投递结果落库，支持查询、筛选、分页和幂等键
+- **加密存储**：共享发信配置密码、Webhook 鉴权头等敏感配置使用 AES-256-GCM 加密后写入 SQLite
+- **Web 管理台**：用户名密码登录、首次登录强制改密、发送通知、查看投递详情、管理渠道/发信配置/发送密钥/管理员密钥
+- **安全防护**：API Key 鉴权、按凭据限流、登录与鉴权失败限流、Webhook SSRF 防护（默认限制公网目标，可配置主机白名单）
+- **可靠性与可观测性**：SQLite WAL + 崩溃恢复、结构化日志、请求 ID、Prometheus 指标、优雅停机
+- **部署友好**：固定版本 GHCR 多架构镜像，Docker Compose 部署，SQLite 数据目录 bind mount 到宿主机
 
-## 架构
+## 快速开始（Docker Compose + GHCR）
 
-```text
-HTTP API (Gin)
-    │
-    ▼
-Notification Service ──────► Channel Registry
-    │                         ├── webhook
-    │                         ├── email (SMTP)
-    │                         └── log
-    ▼
-SQLite
-  ├── channels
-  ├── notifications
-  └── deliveries
-```
+生产部署只拉取已发布镜像，不在部署节点构建源码。默认仅监听 `127.0.0.1:8080`；公网访问必须前置 Caddy、Nginx 等 TLS 反向代理。
 
-一次发送会先写入 `processing` 状态的通知和 `pending` 状态的投递记录，再并发调用各渠道；全部完成后汇总为 `success` / `partial` / `failed`。详细设计见 [`docs/design.md`](docs/design.md)。
-
-```text
-notify-hub/
-├── cmd/notify-hub/        # 程序入口
-├── internal/
-│   ├── channel/           # 渠道实现、配置校验与 SSRF 策略
-│   ├── config/            # 环境变量配置与密钥文件
-│   ├── httpapi/           # 路由、中间件、处理器、指标
-│   ├── metrics/           # Prometheus 指标定义
-│   ├── model/             # 领域模型
-│   ├── service/           # 业务逻辑
-│   └── store/             # SQLite 存储与迁移
-├── scripts/e2e_test.py    # 端到端测试
-├── web/                   # 内嵌 Web 管理台（原生 HTML/CSS/JS）
-├── .github/workflows/     # CI + GHCR 发布
-├── docs/                  # API、外部接入、设计、运维文档与发布模板
-├── compose.yaml           # 生产部署（只拉 GHCR 镜像）
-├── compose.dev.yaml       # 本地开发覆盖（允许源码构建）
-├── compose.e2e.yaml       # 端到端测试覆盖
-└── Dockerfile
-```
-
-## 快速开始（GHCR + Docker Compose）
-
-生产部署只拉取已发布镜像，不在部署节点构建源码。
+### 1. 准备配置与数据目录
 
 ```bash
 cp .env.example .env
@@ -81,35 +38,41 @@ chmod 600 .env
 sudo mkdir -p /srv/notify-hub/data
 sudo chown 10001:10001 /srv/notify-hub/data
 sudo chmod 700 /srv/notify-hub/data
+```
 
+### 2. 启动服务
+
+```bash
 docker compose pull
 docker compose up -d
 docker compose ps
 curl http://127.0.0.1:8080/healthz
 curl http://127.0.0.1:8080/readyz
-# 浏览器打开 http://127.0.0.1:8080/
-# 首次登录默认账号 admin / 默认密码 notify-hub，登录后强制修改密码
-# 管理员 API 密钥默认关闭；如需通过 API 管理，请在「管理员密钥」页面创建
 ```
 
-镜像在 `compose.yaml` 中固定为 `ghcr.io/fei-ai-hub/notify-hub:v0.5.1`。不要使用 `latest`，也不要省略 tag。升级只修改 tag，然后重新执行 `docker compose pull && docker compose up -d`。
+镜像在 `compose.yaml` 中固定为 `ghcr.io/fei-ai-hub/notify-hub:v0.5.1`，不要使用 `latest` 或省略 tag。升级时只修改 tag，然后执行 `docker compose pull && docker compose up -d`。
 
-> 生产部署：API Key 和通知内容默认通过明文 HTTP 传输。默认端口只绑定 `127.0.0.1`；公网访问必须前置 Caddy、Nginx 等 TLS 反向代理。
+### 3. 登录管理台并创建密钥
 
-创建日志渠道：
+浏览器打开 `http://127.0.0.1:8080/`：
+
+1. 首次登录使用默认账号 `admin` / 默认密码 `notify-hub`，登录后必须立即修改密码。
+2. 在「渠道管理」创建渠道；邮件渠道需先创建「发信配置」，再创建引用它的邮件渠道。
+3. 外部业务系统使用发送密钥：在「发送密钥」页面创建，可选择允许使用的渠道。完整密钥只在创建时显示一次。
+4. 如需通过 API 管理渠道、密钥或查询历史记录，在「管理员密钥」页面按需创建管理员 API 密钥（默认关闭）。
+
+### 4. 调用 API
 
 ```bash
 export API_KEY='<在 Web 管理台「管理员密钥」中创建的管理员密钥>'
 
+# 创建日志渠道
 curl -s -X POST http://127.0.0.1:8080/api/v1/channels \
   -H "X-API-Key: $API_KEY" \
   -H 'Content-Type: application/json' \
   -d '{"name":"local-log","type":"log","config":{"level":"info"}}'
-```
 
-发送一条通知：
-
-```bash
+# 发送通知：channels 必填
 curl -s -X POST http://127.0.0.1:8080/api/v1/notifications \
   -H "X-API-Key: $API_KEY" \
   -H 'Content-Type: application/json' \
@@ -120,28 +83,109 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/notifications \
     "metadata": {"env": "prod"},
     "channels": ["local-log"]
   }'
-```
 
-查询发送记录：
-
-```bash
+# 查询发送记录
 curl -s "http://127.0.0.1:8080/api/v1/notifications?limit=10" \
   -H "X-API-Key: $API_KEY"
 ```
 
-发送通知必须显式填写 `channels`（至少一个渠道 ID 或名称）；省略或传入空数组返回 `400`，不会发送。程序化客户端可使用发送密钥先查询当前可用渠道：
+业务程序应使用发送密钥，而不是管理员密钥：
 
 ```bash
 export SEND_API_KEY='<在 Web 管理台「发送密钥」中创建的发送密钥>'
+
+# 查询当前发送密钥可用的渠道
 curl -s http://127.0.0.1:8080/api/v1/send/channels \
   -H "X-API-Key: $SEND_API_KEY"
 ```
 
-管理员可在 Web 管理台「发送密钥」页面创建或删除供不同业务系统使用的发送密钥；创建时可选择允许的渠道，完整密钥只显示一次。
+发送通知必须显式填写 `channels`（至少一个渠道 ID 或名称）；省略、`null` 或传入空数组会返回 `400`，不会发送。发送密钥只能调用 `POST /api/v1/notifications` 和 `GET /api/v1/send/channels`，可配置允许渠道，支持每个发送密钥独立限流。
 
-完整接口说明见 [`docs/api.md`](docs/api.md)，外部程序接入指南见 [`docs/integration.md`](docs/integration.md)，部署、升级、备份和回滚见 [`docs/operations.md`](docs/operations.md)。
+> 生产部署注意：未经 TLS 代理时，API Key 和通知内容通过明文 HTTP 传输；请仅在本机或可信内网访问，公网必须使用 HTTPS。
+
+## 架构与发送流程
+
+```text
+HTTP API (Gin)
+    │
+    ▼
+Notification Service ──────► Channel Registry
+    │                         ├── webhook
+    │                         ├── email (SMTP)
+    │                         └── log
+    ▼
+SQLite
+  ├── channels / senders
+  ├── notifications
+  ├── deliveries
+  └── send_keys / admin_keys
+```
+
+一次发送的流程：
+
+1. 校验标题、内容、严重级别、metadata、必填的 `channels` 和幂等键。
+2. 带 `Idempotency-Key` 时先检查已有通知：内容指纹一致则返回已有结果，不一致返回 `409`。
+3. 解析目标渠道（按密钥白名单校验）并加载邮件渠道引用的共享发信配置；合并为完整的 SMTP 运行时配置。
+4. 在一个事务中写入 `processing` 通知和 `pending` 投递记录。
+5. 并发调用各渠道，受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 和 `NOTIFY_DISPATCH_TIMEOUT` 限制。
+6. 写回各投递结果并汇总通知状态为 `success` / `partial` / `failed`。
+
+请求取消不会中断已开始的落库；投递使用独立超时上下文。详细设计见 [`docs/design.md`](docs/design.md)。
+
+### 目录结构
+
+```text
+notify-hub/
+├── cmd/notify-hub/        # 程序入口
+├── internal/
+│   ├── auth/              # Web 登录凭据（bcrypt）与密码策略
+│   ├── channel/           # 渠道实现、配置校验与 SSRF 策略
+│   ├── config/            # 环境变量配置与密钥文件
+│   ├── httpapi/           # 路由、鉴权、中间件、处理器、指标
+│   ├── metrics/           # Prometheus 指标定义
+│   ├── model/             # 领域模型
+│   ├── secure/            # AES-256-GCM 加密
+│   ├── service/           # 通知编排、密钥、发信配置、幂等与并发投递
+│   ├── session/           # Web 会话与 CSRF token（内存）
+│   └── store/             # SQLite 连接、迁移、查询与加密存储
+├── scripts/e2e_test.py    # 端到端测试
+├── web/                   # 内嵌 Web 管理台（原生 HTML/CSS/JS）
+├── .github/workflows/     # CI + GHCR 发布
+├── docs/                  # API、外部接入、设计、运维文档与发布模板
+├── compose.yaml           # 生产部署（只拉 GHCR 镜像）
+├── compose.dev.yaml       # 本地开发覆盖（允许源码构建）
+├── compose.e2e.yaml       # 端到端测试覆盖
+└── Dockerfile
+```
+
+## 鉴权与密钥
+
+### 管理员密钥与发送密钥
+
+- **管理员 API 密钥默认关闭**：初始不存在任何管理员密钥，也不会从环境变量读取。需要在「管理员密钥」页面或由管理员会话调用 `POST /api/v1/admin-keys` 创建，可访问全部管理接口。
+- **发送密钥**：在「发送密钥」页面或通过 `POST /api/v1/send-keys` 创建，仅供业务程序调用 `POST /api/v1/notifications` 和 `GET /api/v1/send/channels`；访问渠道、发信配置、密钥管理、通知历史或 `/metrics` 返回 `403`。
+- 两类密钥的完整内容都只在创建响应中返回一次，数据库仅保存 SHA-256 摘要和 `key_hint`；删除后立即吊销。
+- 发送密钥可配置 `allowed_channels`（渠道 ID 或名称，最多 100 项）；留空表示允许所有已启用渠道。可用 `GET /api/v1/send/channels` 查询当前密钥可用的渠道。
+- API Key 支持两种请求头：`X-API-Key: <key>` 或 `Authorization: Bearer <key>`。
+
+### Web 管理台会话
+
+- 使用用户名密码登录，默认账号 `admin` / 默认密码 `notify-hub`，首次登录强制改密；新密码长度 12-72 字节，bcrypt 哈希保存在 SQLite。
+- 会话 Cookie 名为 `notify_hub_session`，带 `HttpOnly`、`SameSite=Strict`，HTTPS 或可信代理转发 `X-Forwarded-Proto: https` 时带 `Secure`。
+- 非 GET/HEAD/OPTIONS 请求必须携带 `X-CSRF-Token`；改密后旧会话全部失效。
+- 未改密前的会话只能访问会话相关端点，业务接口返回 `403 password_change_required`。
+- 可通过 `NOTIFY_ADMIN_USERNAME`、`NOTIFY_ADMIN_PASSWORD` / `NOTIFY_ADMIN_PASSWORD_FILE` 设置或重置登录凭据；重置后下次登录仍需改密。
+
+### 限流与审计
+
+- 管理员凭据共享管理员限流桶，每个发送密钥使用独立限流桶；超过限制返回 `429` 并带 `Retry-After`。
+- 未鉴权请求返回 `401`，不进入业务限流桶；同一 IP 连续鉴权失败会触发独立限流（默认每分钟 10 次，超限返回 `429 too_many_auth_failures`）。
+- 鉴权失败、密钥和渠道变更写入审计日志，不包含完整密钥、密码或渠道配置。
+- 只有配置 `NOTIFY_TRUSTED_PROXIES` 后，服务才信任反向代理传入的 `X-Forwarded-For`，否则访问日志使用直连地址。
 
 ## 渠道配置
+
+渠道对象包含 `id`、`name`、`type`、`enabled`、`config`、`created_at`、`updated_at`。`type` 支持 `webhook`、`email`、`log`，创建后不可修改类型。
 
 ### Webhook
 
@@ -165,7 +209,7 @@ curl -s http://127.0.0.1:8080/api/v1/send/channels \
 - 自定义 `headers` 在创建/更新时即校验名称和值，禁止覆盖 `Host`、`Content-Length` 等由 HTTP 客户端管理的头
 - 默认拒绝私网、CGNAT、回环、链路本地、文档/基准测试/保留和组播地址。需要访问内网 Webhook 时，把目标主机、IP 或 CIDR 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`；配置后只允许列表内主机
 
-未配置白名单时，DNS 解析和拨号阶段都会检查目标 IP，并直接拨号到校验后的公网地址，避免 DNS rebinding。渠道配置中的 `headers` 在 API 响应中会被替换为 `***`，更新时原样回传 `***` 即可保留旧值。
+未配置白名单时，DNS 解析和拨号阶段都会检查目标 IP，并直接拨号到校验后的公网地址，降低 DNS rebinding 风险。渠道配置中的 `headers` 在 API 响应中会被替换为 `***`，更新时省略或原样回传 `***` 即可保留旧值。
 
 ### 发信配置（共享 SMTP）
 
@@ -188,12 +232,13 @@ curl -s http://127.0.0.1:8080/api/v1/send/channels \
 ```
 
 - `tls_mode`：`starttls`（默认）、`implicit`（通常配 465 端口）、`none`
-- `username` 为空时不进行 SMTP 认证；用户名和密码必须同时设置
+- `username` 和 `password` 必须同时设置或同时为空；为空时不进行 SMTP 认证
+- `tls_mode=none` 且配置认证时，仅允许 localhost/回环地址，避免凭据明文发送到远程服务器
 - `password` 是只写字段：API 响应中显示为 `***`，PATCH 时省略或回传 `***` 表示保留旧密码；密码使用 AES-256-GCM 加密落库
 - 修改发信配置会影响所有引用它的邮件渠道；仍被渠道引用的发信配置禁止删除（返回 `409 sender_in_use`）
-- Web 管理台的「渠道管理 → 发信配置」可管理共享发送端
+- Web 管理台「渠道管理 → 发信配置」可管理共享发送端
 
-### 邮件（SMTP）
+### 邮件渠道（SMTP）
 
 邮件渠道通过 `sender_id` 引用发信配置，并填写自己的收件人列表：
 
@@ -209,15 +254,15 @@ curl -s http://127.0.0.1:8080/api/v1/send/channels \
 ```
 
 - 一个邮件渠道允许填写一个或多个收件人；多个收件人仍属于同一渠道、同一条投递记录
-- 多个收件目标需要分别统计时，创建多个邮件渠道并引用同一 `sender_id` 即可，例如 `163-运维` 和 `163-开发` 是两个独立渠道
-- 每个邮件渠道可单独启用/禁用、修改收件人、被发送密钥白名单单独控制
-- 删除任一渠道时，会级联删除所有包含该渠道投递记录的通知（及这些通知的全部投递记录）；其他通知保留
+- 多个收件目标需要分别统计时，创建多个邮件渠道并引用同一 `sender_id` 即可
+- 每个邮件渠道可单独启用/禁用、修改收件人、被发送密钥允许渠道单独控制
 - `sender_id` 不存在时创建/更新渠道返回 `400`
-- 邮件正文为纯文本，附带严重级别、通知 ID 和 metadata
+- 邮件正文为纯文本，主题为通知标题，附带严重级别、通知 ID 和 metadata
 - 投递快照记录解析后的脱敏配置（含 SMTP 主机、发件人、收件人和 `"password":"***"`）
 - 升级时旧版本的内联 SMTP 邮件渠道会自动迁移为共享发信配置 + 原邮件渠道，保留渠道 ID 和名称
+- 删除任一渠道时会级联删除所有包含该渠道投递记录的通知（及这些通知的全部投递记录）；不涉及该渠道的通知保留
 
-### 日志
+### 日志渠道
 
 ```json
 {"name": "local-log", "type": "log", "config": {"level": "info"}}
@@ -225,25 +270,34 @@ curl -s http://127.0.0.1:8080/api/v1/send/channels \
 
 `level` 支持 `debug`、`info`、`warn`、`error`。如果渠道级别低于应用日志级别（例如渠道 `debug`、应用 `info`），该次投递会返回失败，避免出现“日志被过滤但仍标记成功”的情况。
 
-## 环境变量
+## 配置参考
+
+### Compose 部署变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `NOTIFY_BIND_ADDR` | `127.0.0.1` | Compose 宿主机监听地址 |
+| `NOTIFY_PORT` | `8080` | Compose 宿主机端口 |
+| `NOTIFY_DATA_DIR` | `./data` | Compose 宿主机数据目录；生产建议 `/srv/notify-hub/data` |
+
+容器内数据库路径固定为 `/data/notify-hub.db`，数据目录 bind mount 到 `/data`，不使用命名卷。`compose.yaml` 的 `stop_grace_period` 固定为 `40s`；若调大 `NOTIFY_SHUTDOWN_TIMEOUT`，必须同步调大该值，否则容器会在优雅停机完成前被强制终止。
+
+### 应用与安全变量
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `NOTIFY_HTTP_ADDR` | `:8080` | 容器内 HTTP 监听地址 |
 | `NOTIFY_DB_PATH` | `./data/notify-hub.db` | SQLite 文件路径；容器内为 `/data/notify-hub.db` |
-| `NOTIFY_SECRET_KEY` | 无 | 渠道配置加密密钥，必填，32 字节（64 位十六进制或 base64）；丢失后已有渠道配置无法解密 |
-| `NOTIFY_SECRET_KEY_FILE` | 无 | 从文件读取渠道配置加密密钥；与 `NOTIFY_SECRET_KEY` 不能同时设置 |
+| `NOTIFY_SECRET_KEY` | 无 | 配置加密密钥，必填，32 字节（64 位十六进制或 base64）；丢失后已有渠道/发信配置无法解密 |
+| `NOTIFY_SECRET_KEY_FILE` | 无 | 从文件读取配置加密密钥；与 `NOTIFY_SECRET_KEY` 不能同时设置 |
 | `NOTIFY_ADMIN_USERNAME` | `admin` | Web 管理台登录用户名 |
 | `NOTIFY_ADMIN_PASSWORD` | 内置默认 `notify-hub` | 首次密码或重置密码，至少 12 字符；未设置时使用内置默认密码，首次登录强制修改；设置后同样强制首次修改 |
 | `NOTIFY_ADMIN_PASSWORD_FILE` | 空 | 从文件读取初始/重置密码；与 `NOTIFY_ADMIN_PASSWORD` 不能同时设置 |
-| `NOTIFY_BIND_ADDR` | `127.0.0.1` | Compose 宿主机监听地址 |
-| `NOTIFY_PORT` | `8080` | Compose 宿主机端口 |
-| `NOTIFY_DATA_DIR` | `./data` | Compose 宿主机数据目录；生产建议 `/srv/notify-hub/data` |
 | `NOTIFY_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 | `NOTIFY_LOG_FORMAT` | `text` | `text` / `json` |
 | `NOTIFY_SHUTDOWN_TIMEOUT` | `30s` | 优雅停机超时，必须大于 `NOTIFY_DISPATCH_TIMEOUT` |
 | `NOTIFY_DISPATCH_TIMEOUT` | `15s` | 单次通知全部渠道投递的总超时 |
-| `NOTIFY_RATE_LIMIT_RPS` | `20` | 管理员密钥与每个发送密钥分别计数的令牌补充速率；`0` 关闭限流 |
+| `NOTIFY_RATE_LIMIT_RPS` | `20` | 管理员凭据与每个发送密钥分别计数的令牌补充速率；`0` 关闭限流 |
 | `NOTIFY_RATE_LIMIT_BURST` | `40` | 每个令牌桶的容量；限流开启时必须大于 0 |
 | `NOTIFY_TRUSTED_PROXIES` | 空 | 可信反向代理 IP/CIDR，逗号分隔；留空时不信任 `X-Forwarded-For` |
 | `NOTIFY_MAX_CONCURRENT_DELIVERIES` | `64` | 所有通知共用的最大并发出站投递数，范围 1-4096 |
@@ -251,19 +305,13 @@ curl -s http://127.0.0.1:8080/api/v1/send/channels \
 | `NOTIFY_AUTH_FAILURE_LIMIT` | `10` | 同一客户端 IP 每分钟允许的鉴权失败次数，超过后返回 `429`；`0` 关闭 |
 | `NOTIFY_WEBHOOK_ALLOWED_HOSTS` | 空 | Webhook 出站白名单，支持精确主机、`*.example.com`、IP、CIDR；留空时允许公网目标并拒绝私网、CGNAT、回环、链路本地及其他保留地址 |
 
-Compose 会读取 `.env`。容器内数据库固定为 `/data/notify-hub.db`，宿主机目录由 `NOTIFY_DATA_DIR` 指定并 bind mount 到 `/data`，不使用命名卷。`compose.yaml` 的 `stop_grace_period` 固定为 `40s`；若调大 `NOTIFY_SHUTDOWN_TIMEOUT`，必须同步调大该值，否则容器会在优雅停机完成前被强制终止。
+> **升级提示**：默认保留 30 天通知和投递记录。首次升级到启用保留策略的版本时，30 天前的记录会被清理；如需保留全部历史数据，请在升级前设置 `NOTIFY_RETENTION_DAYS=0`。
 
-> 升级提示：历史版本没有保留策略。本版本默认保留 30 天，首次启动会删除 30 天前的通知和投递记录。如需保留全部历史数据，请在升级前设置 `NOTIFY_RETENTION_DAYS=0`。
-
-> 安全提示：Web 管理台首次登录使用默认账号 `admin` / 默认密码 `notify-hub`，登录后必须立即修改密码（新密码至少 12 个字符）；修改后的 bcrypt 哈希保存在 SQLite。可通过 `NOTIFY_ADMIN_PASSWORD` / `NOTIFY_ADMIN_PASSWORD_FILE` 设置初始密码或重置已忘记的密码，重置后首次登录仍需修改。未修改默认密码前，Web 会话只能访问修改密码接口，不能操作业务接口。
-
-> 安全提示：管理员 API 密钥默认关闭，不提供默认或环境变量管理员密钥；如需程序化管理（管理渠道、发送密钥、管理员密钥或查询历史），请登录 Web 管理台后在「管理员密钥」页面创建。完整密钥只在创建时显示一次，服务端只保存 SHA-256 摘要；删除后立即吊销。请勿把管理员密钥作为业务系统发送密钥分发；若要把密钥分发给多个业务系统，请在 Web 管理台「发送密钥」中为每个系统创建独立的发送密钥。发送密钥完整内容只在创建时显示一次，服务端只保存 SHA-256 摘要；删除后立即吊销。发送密钥只能调用 `POST /notifications` 和 `GET /send/channels`，不能查询通知列表、通知详情或管理渠道；发送接口会直接返回最终投递结果，重试时配合 `Idempotency-Key` 获取首次结果。发送密钥创建时可选择允许渠道，未列出的渠道会返回 `403`。
-
-限流按管理员凭据和每个发送密钥分别计数；未通过鉴权的请求直接返回 `401`，不进入限流桶，因此无法通过伪造 API Key 消耗或撑大限流状态。同一 IP 持续失败会触发独立的鉴权失败限流（`NOTIFY_AUTH_FAILURE_LIMIT`），返回 `429`；有效密钥不会被该限制误伤。鉴权失败和发送密钥/渠道变更会写入审计日志（不含密钥和渠道配置）。只有配置了 `NOTIFY_TRUSTED_PROXIES`，服务才会采信反向代理传入的 `X-Forwarded-For`，否则访问日志使用直连地址。
+> **安全提示**：Web 管理台首次登录必须修改默认密码；管理员 API 密钥默认关闭，需要时在「管理员密钥」页面创建。两类密钥完整内容都只在创建时显示一次，服务端只保存 SHA-256 摘要；请勿在日志、页面或仓库中保存密钥明文。
 
 ## 本地开发
 
-要求 Go 1.27.5 或更高版本：
+要求 Go `1.27.5`（以 `go.mod` 为准）：
 
 ```bash
 export NOTIFY_SECRET_KEY="$(openssl rand -hex 32)"
@@ -273,7 +321,9 @@ make run
 
 本地启动后打开 `http://127.0.0.1:8080/`，使用默认账号 `admin` / 默认密码 `notify-hub` 登录，首次登录强制修改密码；管理员密钥和发送密钥可在登录后的管理台页面创建。
 
-本地 Docker 开发使用开发覆盖文件，允许从源码构建；生产 `compose.yaml` 不包含 `build:`：
+### 本地 Docker 开发
+
+本地开发使用开发覆盖文件，允许从源码构建；生产 `compose.yaml` 不包含 `build:`，禁止在部署节点构建：
 
 ```bash
 make up          # 构建并以当前用户身份启动，自动创建可写的 ./data
@@ -283,7 +333,7 @@ make logs
 
 `make up` 使用 `compose.dev.yaml` 覆盖生产配置，并传入当前 UID/GID；生产部署仍以镜像内的 `10001:10001` 运行，数据目录需要 `chown 10001:10001`。
 
-常用命令：
+### 常用命令
 
 ```bash
 make test           # 运行单元测试和 API 测试
@@ -312,19 +362,16 @@ CI 配置位于 `.github/workflows/ci.yml`：push 和 PR 会运行 `gofmt`、`go
 make test-e2e                      # 复用当前 notify-hub:e2e 镜像
 make test-e2e-build                # 先构建最新代码，再执行测试
 python3 scripts/e2e_test.py        # 没有 make 时直接运行
+python3 scripts/e2e_test.py --keep # 排查问题时保留容器、数据目录和 Mock 日志
 ```
 
-镜像不存在时脚本会自动构建。`--build` 会把当前 shell 的 `http_proxy`、`https_proxy`、`no_proxy` 作为 build args 传给 BuildKit，需要代理时先在当前 shell 设置好。排查问题时可以保留测试环境：
+镜像不存在时脚本会自动构建。`--build` 会把当前 shell 的 `http_proxy`、`https_proxy`、`no_proxy` 作为 build args 传给 BuildKit，需要代理时先在当前 shell 设置好。当前邮件测试使用本地 Mock SMTP 的 `tls_mode=none` 模式；真实 SMTP 的 STARTTLS、implicit TLS 和认证仍需单独验证。
 
-```bash
-python3 scripts/e2e_test.py --keep
-```
+## 部署、监控与备份
 
-该命令会保留容器、临时数据目录和 Mock 请求日志，并打印清理命令。当前邮件测试使用本地 Mock SMTP 的 `tls_mode=none` 模式；真实 SMTP 的 STARTTLS、implicit TLS 和认证仍需单独验证。
+### 指标
 
-## 指标
-
-`GET /metrics` 输出 Prometheus 文本格式，需要管理员密钥，不经过业务限流：
+`GET /metrics` 输出 Prometheus 文本格式，需要管理员密钥或管理员会话，不经过业务限流：
 
 ```bash
 curl -H "X-API-Key: $API_KEY" http://127.0.0.1:8080/metrics
@@ -332,9 +379,7 @@ curl -H "X-API-Key: $API_KEY" http://127.0.0.1:8080/metrics
 
 指标包括 `notify_hub_http_requests_total`、`notify_hub_http_request_duration_seconds`、`notify_hub_notifications_total`、`notify_hub_deliveries_total` 和 `notify_hub_deliveries_in_flight`。
 
-## 部署与版本
-
-当前固定版本：
+### 版本
 
 | 组件 | 版本 |
 | --- | --- |
@@ -347,7 +392,9 @@ curl -H "X-API-Key: $API_KEY" http://127.0.0.1:8080/metrics
 | 运行镜像 | alpine:3.25.0 |
 | 应用镜像 | ghcr.io/fei-ai-hub/notify-hub:v0.5.1 |
 
-升级时必须显式修改 `Dockerfile`、`compose.yaml` 和 `Makefile` 中的版本号，不允许使用 `latest`。Dockerfile 基础镜像版本按需单独升级。
+发布新版本前需显式修改 `Dockerfile`、`compose.yaml` 和 `Makefile` 中的版本号，不允许使用 `latest`；Dockerfile 基础镜像版本按需单独升级。部署节点只修改固定镜像 tag，然后 `docker compose pull && docker compose up -d`，禁止 `git clone`、`docker build` 或 `docker compose up --build`。
+
+升级默认保留现有数据库和数据目录内容；只有用户明确指示不保留数据时，才可重建或清空数据。
 
 ### 数据备份
 
@@ -359,24 +406,27 @@ docker compose start notify-hub
 
 SQLite 使用 WAL 模式，运行中直接复制文件可能丢失未检查点的数据，建议先停止容器。恢复时解压到同一目录，并执行 `chown -R 10001:10001 /srv/notify-hub/data`。
 
-数据库中的渠道配置使用 `NOTIFY_SECRET_KEY` 加密。备份数据库时不要把加密密钥放在同一个归档或可被数据备份访问的位置；恢复时必须使用同一把密钥，密钥丢失将无法解密已保存的渠道配置。
+数据库中的渠道配置和共享发信配置使用 `NOTIFY_SECRET_KEY` 加密。备份数据库时不要把加密密钥放在同一个归档或可被数据备份访问的位置；恢复时必须使用同一把密钥，密钥丢失将无法解密已保存的配置。
 
-## 当前限制与路线图
+## 限制与路线图
+
+### 当前限制与取舍
 
 - 发送为同步执行：请求会等待所有渠道返回，受 `NOTIFY_DISPATCH_TIMEOUT` 限制
 - 进程在投递过程中崩溃时，下次启动会把遗留的 `processing` 通知收尾为 `success` / `partial` / `failed`，未完成的投递标记为失败；不会自动重新投递
 - 通知和投递记录默认保留 30 天，由 `NOTIFY_RETENTION_DAYS` 控制；清理会同时删除对应的幂等键，超期后用同一 key 重试会被视为新请求
 - 暂无自动重试、模板、订阅和路由规则
-- 渠道配置（共享发信配置中的邮件密码、Webhook 鉴权头）使用 AES-256-GCM 加密后存储在 SQLite 中；API 响应仍会隐藏密码和鉴权头。升级时旧明文配置会自动加密迁移，旧邮件渠道会自动迁移为共享发信配置，并清理数据库/WAL 中的旧明文页。加密密钥 `NOTIFY_SECRET_KEY` 丢失后无法解密恢复，请单独保管密钥并做好备份
-- 支持 `Idempotency-Key` 请求头：相同 key 且请求内容相同时返回已有通知；内容不同返回 `409`，避免误用旧结果
+- 支持 `Idempotency-Key` 请求头：相同 key 且内容相同时返回已有通知；内容不同返回 `409`；首次投递失败后用同一 key 重试会返回首次失败结果，不会重新投递
 - 限流和鉴权失败计数都是单进程内存实现；多副本部署需要外部共享限流（当前 SQLite 设计也面向单实例）
+- 渠道配置与发信配置加密密钥丢失后无法恢复，需单独备份；加密密钥轮换需后续版本支持
 
-后续计划：
+### 后续计划
 
 1. 异步队列、失败重试和死信记录
 2. 通知模板与变量渲染
 3. 订阅偏好、路由规则和更细粒度限流
-4. 多租户与渠道密钥加密存储
+4. 多租户与权限角色（只读/分权）
+5. 加密密钥轮换与多密钥支持
 
 ## 文档
 
@@ -384,5 +434,5 @@ SQLite 使用 WAL 模式，运行中直接复制文件可能丢失未检查点�
 - [API 文档](docs/api.md)
 - [设计说明](docs/design.md)
 - [部署与运维](docs/operations.md)
-- [Web 管理台](web/README.md)
+- [Web 管理台说明](web/README.md)
 - [Release notes 模板](docs/release-notes-template.md)
