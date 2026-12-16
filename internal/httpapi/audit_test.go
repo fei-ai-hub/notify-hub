@@ -85,7 +85,30 @@ func TestChannelAuditLogOmitsSecrets(t *testing.T) {
 		t.Fatalf("create status = %d, want 201", resp.StatusCode)
 	}
 
-	sendKeyBody := `{"name":"audit-key","allowed_channels":["log"]}`
+	appBody := `{"name":"audit-app"}`
+	req, err = http.NewRequest(http.MethodPost, server.URL+"/api/v1/applications", bytes.NewReader([]byte(appBody)))
+	if err != nil {
+		t.Fatalf("build application request: %v", err)
+	}
+	req.Header.Set("X-API-Key", testAPIKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("create application: %v", err)
+	}
+	appPayload, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create application status = %d, body = %s, want 201", resp.StatusCode, appPayload)
+	}
+	var app struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(appPayload, &app); err != nil || app.ID == "" {
+		t.Fatalf("decode application response: %v body=%s", err, appPayload)
+	}
+
+	sendKeyBody := `{"application_id":"` + app.ID + `","name":"audit-key","allowed_channels":["log"]}`
 	req, err = http.NewRequest(http.MethodPost, server.URL+"/api/v1/send-keys", bytes.NewReader([]byte(sendKeyBody)))
 	if err != nil {
 		t.Fatalf("build send key request: %v", err)
@@ -161,8 +184,10 @@ func TestChannelAuditLogOmitsSecrets(t *testing.T) {
 
 	logged := logs.String()
 	if !strings.Contains(logged, "sender audit") || !strings.Contains(logged, "channel audit") ||
-		!strings.Contains(logged, "send key audit") || !strings.Contains(logged, "admin key audit") ||
-		!strings.Contains(logged, "action=create") || !strings.Contains(logged, "action=delete") {
+		!strings.Contains(logged, "application audit") || !strings.Contains(logged, "send key audit") ||
+		!strings.Contains(logged, "admin key audit") ||
+		!strings.Contains(logged, "action=create") || !strings.Contains(logged, "action=delete") ||
+		!strings.Contains(logged, "application_id="+app.ID) {
 		t.Fatalf("audit log missing: %s", logged)
 	}
 	if strings.Contains(logged, "super-secret") || strings.Contains(logged, sendKey.APIKey) || strings.Contains(logged, adminKey.APIKey) {

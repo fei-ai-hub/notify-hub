@@ -41,6 +41,7 @@ func (h *Handlers) sendNotification(c *gin.Context) {
 	}
 	if c.GetString(authScopeKey) == authScopeSend {
 		input.AllowedChannels = authAllowedChannelsFrom(c)
+		input.ApplicationID = authApplicationIDFrom(c)
 	}
 	notification, err := h.service.Send(c.Request.Context(), input)
 	if err != nil {
@@ -98,6 +99,9 @@ func (h *Handlers) listNotifications(c *gin.Context) {
 	}
 
 	filter := model.NotificationFilter{Limit: limit, Offset: offset}
+	if raw := strings.TrimSpace(c.Query("application_id")); raw != "" {
+		filter.ApplicationID = raw
+	}
 	if raw := strings.TrimSpace(c.Query("status")); raw != "" {
 		status := model.NotificationStatus(raw)
 		if !status.Valid() {

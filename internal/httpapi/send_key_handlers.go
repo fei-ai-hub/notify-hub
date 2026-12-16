@@ -12,6 +12,8 @@ import (
 
 type sendKeyView struct {
 	ID              string     `json:"id"`
+	ApplicationID   string     `json:"application_id"`
+	ApplicationName string     `json:"application_name"`
 	Name            string     `json:"name"`
 	KeyHint         string     `json:"key_hint"`
 	AllowedChannels []string   `json:"allowed_channels"`
@@ -21,6 +23,8 @@ type sendKeyView struct {
 
 type createdSendKeyView struct {
 	ID              string     `json:"id"`
+	ApplicationID   string     `json:"application_id"`
+	ApplicationName string     `json:"application_name"`
 	Name            string     `json:"name"`
 	KeyHint         string     `json:"key_hint"`
 	AllowedChannels []string   `json:"allowed_channels"`
@@ -36,6 +40,8 @@ func newSendKeyView(value *model.SendKey) sendKeyView {
 	}
 	return sendKeyView{
 		ID:              value.ID,
+		ApplicationID:   value.ApplicationID,
+		ApplicationName: value.ApplicationName,
 		Name:            value.Name,
 		KeyHint:         value.KeyHint,
 		AllowedChannels: allowed,
@@ -48,6 +54,8 @@ func newCreatedSendKeyView(value *model.SendKey, apiKey string) createdSendKeyVi
 	view := newSendKeyView(value)
 	return createdSendKeyView{
 		ID:              view.ID,
+		ApplicationID:   view.ApplicationID,
+		ApplicationName: view.ApplicationName,
 		Name:            view.Name,
 		KeyHint:         view.KeyHint,
 		AllowedChannels: view.AllowedChannels,
@@ -72,6 +80,7 @@ func (h *Handlers) listSendKeys(c *gin.Context) {
 
 func (h *Handlers) createSendKey(c *gin.Context) {
 	var req struct {
+		ApplicationID   string   `json:"application_id"`
 		Name            string   `json:"name"`
 		AllowedChannels []string `json:"allowed_channels"`
 		ExpiresAt       *string  `json:"expires_at"`
@@ -86,6 +95,7 @@ func (h *Handlers) createSendKey(c *gin.Context) {
 		return
 	}
 	created, apiKey, err := h.service.CreateSendKey(c.Request.Context(), service.SendKeyInput{
+		ApplicationID:   req.ApplicationID,
 		Name:            req.Name,
 		AllowedChannels: req.AllowedChannels,
 		ExpiresAt:       expiresAt,
@@ -94,7 +104,7 @@ func (h *Handlers) createSendKey(c *gin.Context) {
 		h.serviceError(c, err)
 		return
 	}
-	h.auditSendKey(c, "create", created.ID, created.Name)
+	h.auditSendKey(c, "create", created.ID, created.Name, created.ApplicationID)
 	c.JSON(http.StatusCreated, newCreatedSendKeyView(created, apiKey))
 }
 
@@ -104,15 +114,16 @@ func (h *Handlers) deleteSendKey(c *gin.Context) {
 		h.serviceError(c, err)
 		return
 	}
-	h.auditSendKey(c, "delete", id, "")
+	h.auditSendKey(c, "delete", id, "", "")
 	c.Status(http.StatusNoContent)
 }
 
-func (h *Handlers) auditSendKey(c *gin.Context, action, id, name string) {
+func (h *Handlers) auditSendKey(c *gin.Context, action, id, name, applicationID string) {
 	h.logger.Info("send key audit",
 		"action", action,
 		"send_key_id", id,
 		"send_key_name", name,
+		"application_id", applicationID,
 		"client_ip", c.ClientIP(),
 		"request_id", requestIDFrom(c))
 }

@@ -107,6 +107,21 @@ func newTestAPIOptions(t *testing.T, cfg config.Config, seedAdminKey bool) *test
 	return &testAPI{baseURL: server.URL, st: st, t: t}
 }
 
+func createTestApplication(t *testing.T, api *testAPI, name string) string {
+	t.Helper()
+	resp, data := api.do(http.MethodPost, "/api/v1/applications", map[string]any{"name": name})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create application %q status = %d, body = %s", name, resp.StatusCode, data)
+	}
+	id := decode[struct {
+		ID string `json:"id"`
+	}](t, data).ID
+	if id == "" {
+		t.Fatalf("created application %q missing id: %s", name, data)
+	}
+	return id
+}
+
 func (a *testAPI) do(method, path string, body any) (*http.Response, []byte) {
 	a.t.Helper()
 	return a.doWithKey(method, path, body, testAPIKey)
@@ -693,7 +708,8 @@ func TestSendOnlyAPIKeyPermissions(t *testing.T) {
 		t.Fatalf("admin create channel status = %d, body = %s", resp.StatusCode, data)
 	}
 
-	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{"name": "send-only"})
+	appID := createTestApplication(t, api, "send-only-app")
+	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{"application_id": appID, "name": "send-only"})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("admin create send key status = %d, body = %s", resp.StatusCode, data)
 	}
@@ -850,6 +866,7 @@ func TestAuthFailureRateLimit(t *testing.T) {
 
 func TestSendKeyChannelAllowlist(t *testing.T) {
 	api := newTestAPI(t)
+	appID := createTestApplication(t, api, "allowlist-app")
 
 	for _, tc := range []struct {
 		name    string
@@ -874,6 +891,7 @@ func TestSendKeyChannelAllowlist(t *testing.T) {
 	}
 
 	resp, data := api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
+		"application_id":   appID,
 		"name":             "allowlist",
 		"allowed_channels": []string{"allowed", "disabled-allowed"},
 	})
@@ -1022,6 +1040,7 @@ func TestAdminAPIKeyDisabledByDefault(t *testing.T) {
 
 func TestAdminKeyManagementAndPermissions(t *testing.T) {
 	api := newTestAPI(t)
+	appID := createTestApplication(t, api, "admin-key-app")
 
 	resp, data := api.do(http.MethodPost, "/api/v1/admin-keys", map[string]any{"name": "ops-admin"})
 	if resp.StatusCode != http.StatusCreated {
@@ -1092,7 +1111,10 @@ func TestAdminKeyManagementAndPermissions(t *testing.T) {
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("admin key create channel status = %d, body = %s", resp.StatusCode, data)
 	}
-	resp, data = api.doWithKey(http.MethodPost, "/api/v1/send-keys", map[string]any{"name": "from-admin-key"}, created.APIKey)
+	resp, data = api.doWithKey(http.MethodPost, "/api/v1/send-keys", map[string]any{
+		"application_id": appID,
+		"name":           "from-admin-key",
+	}, created.APIKey)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("admin key create send key status = %d, body = %s", resp.StatusCode, data)
 	}
@@ -1136,6 +1158,7 @@ func TestAdminKeyManagementAndPermissions(t *testing.T) {
 
 func TestKeyExpiryValidationAndEnforcement(t *testing.T) {
 	api := newTestAPI(t)
+	appID := createTestApplication(t, api, "expiry-app")
 	future := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Second)
 	past := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
 
@@ -1188,8 +1211,9 @@ func TestKeyExpiryValidationAndEnforcement(t *testing.T) {
 	}
 
 	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
-		"name":       "future-send",
-		"expires_at": future.Format(time.RFC3339),
+		"application_id": appID,
+		"name":           "future-send",
+		"expires_at":     future.Format(time.RFC3339),
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create expiring send key status = %d, body = %s", resp.StatusCode, data)
@@ -1234,10 +1258,10 @@ func TestKeyExpiryValidationAndEnforcement(t *testing.T) {
 		{"/api/v1/admin-keys", map[string]any{"name": "empty-admin", "expires_at": ""}, "RFC 3339"},
 		{"/api/v1/admin-keys", map[string]any{"name": "blank-admin", "expires_at": "   "}, "RFC 3339"},
 		{"/api/v1/admin-keys", map[string]any{"name": "past-admin", "expires_at": past.Format(time.RFC3339)}, "future"},
-		{"/api/v1/send-keys", map[string]any{"name": "bad-send", "expires_at": "not-a-time"}, "RFC 3339"},
-		{"/api/v1/send-keys", map[string]any{"name": "empty-send", "expires_at": ""}, "RFC 3339"},
-		{"/api/v1/send-keys", map[string]any{"name": "blank-send", "expires_at": "   "}, "RFC 3339"},
-		{"/api/v1/send-keys", map[string]any{"name": "past-send", "expires_at": past.Format(time.RFC3339)}, "future"},
+		{"/api/v1/send-keys", map[string]any{"application_id": appID, "name": "bad-send", "expires_at": "not-a-time"}, "RFC 3339"},
+		{"/api/v1/send-keys", map[string]any{"application_id": appID, "name": "empty-send", "expires_at": ""}, "RFC 3339"},
+		{"/api/v1/send-keys", map[string]any{"application_id": appID, "name": "blank-send", "expires_at": "   "}, "RFC 3339"},
+		{"/api/v1/send-keys", map[string]any{"application_id": appID, "name": "past-send", "expires_at": past.Format(time.RFC3339)}, "future"},
 	} {
 		resp, data = api.do(http.MethodPost, tc.path, tc.body)
 		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(data), tc.wantMsg) {
@@ -1263,7 +1287,7 @@ func TestKeyExpiryValidationAndEnforcement(t *testing.T) {
 	expiredSendSecret := "expired-send-secret"
 	sendSum := sha256.Sum256([]byte(expiredSendSecret))
 	if err := api.st.CreateSendKey(t.Context(), &model.SendKey{
-		ID: "expired-send-key", Name: "expired-send-key",
+		ID: "expired-send-key", ApplicationID: appID, Name: "expired-send-key",
 		KeyHash: hex.EncodeToString(sendSum[:]), KeyHint: "nh_send_…test",
 		AllowedChannels: []string{}, ExpiresAt: &past, CreatedAt: now,
 	}); err != nil {
@@ -1299,10 +1323,15 @@ func TestKeyExpiryValidationAndEnforcement(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || strings.Contains(string(data), `"id":"expired-send-key"`) {
 		t.Fatalf("deleted expired send key still listed: %d %s", resp.StatusCode, data)
 	}
+	resp, data = api.do(http.MethodGet, "/api/v1/applications/"+appID, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("application removed after deleting expired key: %d %s", resp.StatusCode, data)
+	}
 }
 
 func TestKeyExpiryNullAndTimezoneNormalization(t *testing.T) {
 	api := newTestAPI(t)
+	appID := createTestApplication(t, api, "timezone-app")
 
 	resp, data := api.do(http.MethodPost, "/api/v1/admin-keys", map[string]any{
 		"name":       "null-expiry-admin",
@@ -1321,8 +1350,9 @@ func TestKeyExpiryNullAndTimezoneNormalization(t *testing.T) {
 	}
 
 	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
-		"name":       "offset-expiry-send",
-		"expires_at": "2099-01-01T08:00:00+08:00",
+		"application_id": appID,
+		"name":           "offset-expiry-send",
+		"expires_at":     "2099-01-01T08:00:00+08:00",
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create send key with offset expires_at status = %d, body = %s", resp.StatusCode, data)
@@ -1350,8 +1380,256 @@ func TestKeyExpiryNullAndTimezoneNormalization(t *testing.T) {
 	}
 }
 
+func TestApplicationsAndKeyRotationAttribution(t *testing.T) {
+	api := newTestAPI(t)
+
+	resp, data := api.do(http.MethodPost, "/api/v1/channels", map[string]any{
+		"name": "local-log", "type": "log", "config": map[string]string{"level": "info"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create channel status = %d, body = %s", resp.StatusCode, data)
+	}
+	appB := createTestApplication(t, api, "B 应用")
+	appA := createTestApplication(t, api, "A 应用")
+
+	resp, data = api.do(http.MethodGet, "/api/v1/applications", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list applications status = %d, body = %s", resp.StatusCode, data)
+	}
+	apps := decode[struct {
+		Items []struct {
+			ID        string    `json:"id"`
+			Name      string    `json:"name"`
+			CreatedAt time.Time `json:"created_at"`
+			UpdatedAt time.Time `json:"updated_at"`
+		} `json:"items"`
+	}](t, data)
+	if len(apps.Items) != 2 || apps.Items[0].ID != appA || apps.Items[0].Name != "A 应用" ||
+		apps.Items[1].ID != appB || apps.Items[1].Name != "B 应用" ||
+		apps.Items[0].CreatedAt.IsZero() || apps.Items[0].UpdatedAt.IsZero() {
+		t.Fatalf("listed applications = %+v", apps.Items)
+	}
+
+	resp, data = api.do(http.MethodGet, "/api/v1/applications/"+appA, nil)
+	if resp.StatusCode != http.StatusOK || decode[struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}](t, data).Name != "A 应用" {
+		t.Fatalf("get application status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/applications/missing", nil)
+	if resp.StatusCode != http.StatusNotFound || errorCode(t, data) != "application_not_found" {
+		t.Fatalf("get missing application = %d %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodPatch, "/api/v1/applications/missing", map[string]any{"name": "x"})
+	if resp.StatusCode != http.StatusNotFound || errorCode(t, data) != "application_not_found" {
+		t.Fatalf("rename missing application = %d %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodPost, "/api/v1/applications", map[string]any{"name": "A 应用"})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("duplicate application create status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodPatch, "/api/v1/applications/"+appB, map[string]any{"name": "A 应用"})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("duplicate application rename status = %d, body = %s", resp.StatusCode, data)
+	}
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodPost, "/api/v1/applications", map[string]any{"name": " "}},
+		{http.MethodPatch, "/api/v1/applications/" + appB, map[string]any{"name": ""}},
+	} {
+		resp, data = api.do(tc.method, tc.path, tc.body)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s %s invalid name status = %d, body = %s", tc.method, tc.path, resp.StatusCode, data)
+		}
+	}
+
+	for _, body := range []map[string]any{
+		{"name": "no-app"},
+		{"name": "blank-app", "application_id": "   "},
+		{"name": "unknown-app", "application_id": "missing"},
+	} {
+		resp, data = api.do(http.MethodPost, "/api/v1/send-keys", body)
+		if resp.StatusCode != http.StatusBadRequest || errorCode(t, data) != "invalid_request" {
+			t.Fatalf("create send key body=%v status = %d, body = %s", body, resp.StatusCode, data)
+		}
+	}
+
+	createKey := func(applicationID, name string) (string, string) {
+		t.Helper()
+		resp, data := api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
+			"application_id": applicationID,
+			"name":           name,
+		})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create send key %s/%s status = %d, body = %s", applicationID, name, resp.StatusCode, data)
+		}
+		created := decode[struct {
+			ID              string `json:"id"`
+			ApplicationID   string `json:"application_id"`
+			ApplicationName string `json:"application_name"`
+			APIKey          string `json:"api_key"`
+		}](t, data)
+		if created.ID == "" || created.APIKey == "" || created.ApplicationID != applicationID {
+			t.Fatalf("created send key fields = %+v", created)
+		}
+		return created.ID, created.APIKey
+	}
+	keyA, secretA := createKey(appA, "primary")
+	keyB, _ := createKey(appB, "primary")
+	_ = keyB
+
+	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
+		"application_id": appA,
+		"name":           "primary",
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("duplicate send key name in same application status = %d, body = %s", resp.StatusCode, data)
+	}
+
+	resp, data = api.do(http.MethodGet, "/api/v1/send-keys", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list send keys status = %d, body = %s", resp.StatusCode, data)
+	}
+	keys := decode[struct {
+		Items []struct {
+			ID              string `json:"id"`
+			ApplicationID   string `json:"application_id"`
+			ApplicationName string `json:"application_name"`
+		} `json:"items"`
+	}](t, data)
+	if len(keys.Items) != 2 ||
+		keys.Items[0].ApplicationID != appA || keys.Items[0].ApplicationName != "A 应用" ||
+		keys.Items[1].ApplicationID != appB || keys.Items[1].ApplicationName != "B 应用" {
+		t.Fatalf("listed send keys = %+v", keys.Items)
+	}
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodGet, "/api/v1/applications", nil},
+		{http.MethodPost, "/api/v1/applications", map[string]any{"name": "forbidden"}},
+		{http.MethodPatch, "/api/v1/applications/" + appA, map[string]any{"name": "forbidden"}},
+	} {
+		resp, data = api.doWithKey(tc.method, tc.path, tc.body, secretA)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("send key %s %s status = %d, want 403, body = %s", tc.method, tc.path, resp.StatusCode, data)
+		}
+	}
+
+	send := func(secret, title string) model.Notification {
+		t.Helper()
+		resp, data := api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
+			"title": title, "content": "content", "channels": []string{"local-log"},
+		}, secret)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("send %q status = %d, body = %s", title, resp.StatusCode, data)
+		}
+		return decode[model.Notification](t, data)
+	}
+	first := send(secretA, "before rotation")
+	if first.ApplicationID != appA || first.ApplicationName != "A 应用" {
+		t.Fatalf("send response application = %q/%q, want %q/A 应用", first.ApplicationID, first.ApplicationName, appA)
+	}
+	resp, data = api.do(http.MethodDelete, "/api/v1/send-keys/"+keyA, nil)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete key A status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, secretA)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("deleted key A status = %d, want 401, body = %s", resp.StatusCode, data)
+	}
+	_, secretA2 := createKey(appA, "rotated")
+	second := send(secretA2, "after rotation")
+	if second.ApplicationID != appA || second.ApplicationName != "A 应用" {
+		t.Fatalf("rotated send response application = %q/%q", second.ApplicationID, second.ApplicationName)
+	}
+
+	resp, data = api.do(http.MethodPost, "/api/v1/notifications", map[string]any{
+		"title": "admin send", "content": "no app", "channels": []string{"local-log"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("admin send status = %d, body = %s", resp.StatusCode, data)
+	}
+	adminNotification := decode[model.Notification](t, data)
+	if adminNotification.ApplicationID != "" || adminNotification.ApplicationName != "" {
+		t.Fatalf("admin notification application = %q/%q, want empty", adminNotification.ApplicationID, adminNotification.ApplicationName)
+	}
+	if strings.Contains(string(data), `"application_id"`) || strings.Contains(string(data), `"application_name"`) {
+		t.Fatalf("admin notification response included application fields: %s", data)
+	}
+
+	resp, data = api.do(http.MethodGet, "/api/v1/notifications?application_id="+appA, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list notifications by app A status = %d, body = %s", resp.StatusCode, data)
+	}
+	listed := decode[struct {
+		Items []model.Notification `json:"items"`
+		Total int                  `json:"total"`
+	}](t, data)
+	if listed.Total != 2 || len(listed.Items) != 2 {
+		t.Fatalf("app A notifications total=%d items=%+v, want 2", listed.Total, listed.Items)
+	}
+	ids := map[string]bool{}
+	for _, item := range listed.Items {
+		ids[item.ID] = true
+		if item.ApplicationID != appA || item.ApplicationName != "A 应用" {
+			t.Fatalf("filtered notification application = %q/%q", item.ApplicationID, item.ApplicationName)
+		}
+	}
+	if !ids[first.ID] || !ids[second.ID] || ids[adminNotification.ID] {
+		t.Fatalf("filtered notification ids = %+v", ids)
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/notifications?application_id="+appB, nil)
+	if resp.StatusCode != http.StatusOK || decode[struct {
+		Total int `json:"total"`
+	}](t, data).Total != 0 {
+		t.Fatalf("app B notifications status = %d, body = %s", resp.StatusCode, data)
+	}
+
+	resp, data = api.do(http.MethodGet, "/api/v1/notifications/"+first.ID, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("get notification status = %d, body = %s", resp.StatusCode, data)
+	}
+	detail := decode[model.Notification](t, data)
+	if detail.ApplicationID != appA || detail.ApplicationName != "A 应用" {
+		t.Fatalf("notification detail application = %q/%q", detail.ApplicationID, detail.ApplicationName)
+	}
+
+	resp, data = api.do(http.MethodPatch, "/api/v1/applications/"+appA, map[string]any{"name": "A 应用-新"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("rename app A status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/notifications/"+first.ID, nil)
+	if resp.StatusCode != http.StatusOK || decode[model.Notification](t, data).ApplicationName != "A 应用-新" {
+		t.Fatalf("renamed notification detail status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/notifications?application_id="+appA, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list notifications after rename status = %d, body = %s", resp.StatusCode, data)
+	}
+	renamedList := decode[struct {
+		Items []model.Notification `json:"items"`
+		Total int                  `json:"total"`
+	}](t, data)
+	if renamedList.Total != 2 || len(renamedList.Items) != 2 {
+		t.Fatalf("renamed app notifications total=%d items=%+v", renamedList.Total, renamedList.Items)
+	}
+	for _, item := range renamedList.Items {
+		if item.ApplicationName != "A 应用-新" {
+			t.Fatalf("renamed app notification name = %q", item.ApplicationName)
+		}
+	}
+}
+
 func TestSendKeyManagementAndAuthentication(t *testing.T) {
 	api := newTestAPI(t)
+	appID := createTestApplication(t, api, "billing-app")
 
 	channelIDs := make(map[string]string)
 	for _, name := range []string{"allowed", "blocked", "other"} {
@@ -1367,6 +1645,7 @@ func TestSendKeyManagementAndAuthentication(t *testing.T) {
 	}
 
 	resp, data := api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
+		"application_id":   appID,
 		"name":             "billing",
 		"allowed_channels": []string{channelIDs["allowed"]},
 	})
@@ -1378,12 +1657,15 @@ func TestSendKeyManagementAndAuthentication(t *testing.T) {
 	}
 	created := decode[struct {
 		ID              string   `json:"id"`
+		ApplicationID   string   `json:"application_id"`
+		ApplicationName string   `json:"application_name"`
 		Name            string   `json:"name"`
 		KeyHint         string   `json:"key_hint"`
 		AllowedChannels []string `json:"allowed_channels"`
 		APIKey          string   `json:"api_key"`
 	}](t, data)
-	if created.ID == "" || created.Name != "billing" || created.APIKey == "" || created.KeyHint == "" {
+	if created.ID == "" || created.ApplicationID != appID || created.ApplicationName != "billing-app" ||
+		created.Name != "billing" || created.APIKey == "" || created.KeyHint == "" {
 		t.Fatal("created send key missing expected fields")
 	}
 	if created.KeyHint == created.APIKey || !strings.HasPrefix(created.APIKey, "nh_send_") {
@@ -1403,22 +1685,29 @@ func TestSendKeyManagementAndAuthentication(t *testing.T) {
 	listed := decode[struct {
 		Items []struct {
 			ID              string   `json:"id"`
+			ApplicationID   string   `json:"application_id"`
+			ApplicationName string   `json:"application_name"`
 			Name            string   `json:"name"`
 			KeyHint         string   `json:"key_hint"`
 			AllowedChannels []string `json:"allowed_channels"`
 		} `json:"items"`
 	}](t, data)
-	if len(listed.Items) != 1 || listed.Items[0].ID != created.ID || listed.Items[0].KeyHint != created.KeyHint {
+	if len(listed.Items) != 1 || listed.Items[0].ID != created.ID || listed.Items[0].KeyHint != created.KeyHint ||
+		listed.Items[0].ApplicationID != appID || listed.Items[0].ApplicationName != "billing-app" {
 		t.Fatalf("listed send keys = %+v", listed.Items)
 	}
 
-	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{"name": "billing"})
+	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{"application_id": appID, "name": "billing"})
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("duplicate send key name status = %d, want 409, body = %s", resp.StatusCode, data)
 	}
-	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{"name": " "})
+	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{"application_id": appID, "name": " "})
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("empty send key name status = %d, want 400, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{"name": "missing-app"})
+	if resp.StatusCode != http.StatusBadRequest || errorCode(t, data) != "invalid_request" {
+		t.Fatalf("send key without application_id status = %d, body = %s, want 400 invalid_request", resp.StatusCode, data)
 	}
 
 	// Managed key can query only its allowed channels and send only there.
@@ -1472,7 +1761,7 @@ func TestSendKeyManagementAndAuthentication(t *testing.T) {
 	}
 
 	// An unrestricted managed key can use every enabled channel.
-	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{"name": "all-channels"})
+	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{"application_id": appID, "name": "all-channels"})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create unrestricted send key status = %d, body = %s", resp.StatusCode, data)
 	}
@@ -1532,6 +1821,11 @@ func TestSendKeysHaveIndependentRateLimits(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("create channel: %v", err)
 	}
+	if err := api.st.CreateApplication(ctx, &model.Application{
+		ID: "app_rate", Name: "rate-app", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("create application: %v", err)
+	}
 	keys := []string{
 		"rate-limit-secret-key-one",
 		"rate-limit-secret-key-two",
@@ -1540,6 +1834,7 @@ func TestSendKeysHaveIndependentRateLimits(t *testing.T) {
 		sum := sha256.Sum256([]byte(secret))
 		if err := api.st.CreateSendKey(ctx, &model.SendKey{
 			ID:              "send-key-rate-" + string(rune('0'+i)),
+			ApplicationID:   "app_rate",
 			Name:            "rate-key-" + string(rune('0'+i)),
 			KeyHash:         hex.EncodeToString(sum[:]),
 			KeyHint:         "nh_send_…test",
