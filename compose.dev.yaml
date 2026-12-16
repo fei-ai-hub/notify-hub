@@ -2,11 +2,11 @@
 # 生产部署只使用 compose.yaml，不要在部署节点使用本文件。
 services:
   notify-hub:
-    image: notify-hub:v0.5.1
+    image: notify-hub:v0.5.2
     # make up 会传入当前用户的 UID/GID，使本地 ./data 目录可写。
     user: "${NOTIFY_DEV_UID:-10001}:${NOTIFY_DEV_GID:-10001}"
     build:
       context: .
       dockerfile: Dockerfile
       args:
-        VERSION: "v0.5.1"
+        VERSION: "v0.5.2"
