@@ -9,7 +9,7 @@
 
 ## 项目概览
 
-- 统一通知网关：HTTP API 接收通知，投递到 Webhook、SMTP 邮件或本地日志渠道，SQLite 记录通知与投递结果。
+- 统一通知网关：HTTP API 接收通知，投递到 Webhook、SMTP 邮件或本地日志渠道，SQLite 记录通知与投递结果；应用作为稳定调用方主体归属发送密钥和通知历史。
 - 入口：`cmd/notify-hub`；业务代码：`internal/`；API 文档：`docs/api.md`；设计说明：`docs/design.md`；部署运维：`docs/operations.md`。
 - 版本：`v0.6.0`。版本号由 `Makefile` / Compose build arg `VERSION` 注入。
 
@@ -42,7 +42,8 @@ make test-e2e-build # 从当前源码构建后运行 E2E
 
 ## 安全约定
 
-- API Key：管理员 API 密钥和发送密钥只能通过管理台或管理员 API（`/api/v1/admin-keys`、`/api/v1/send-keys`）创建，不从环境变量读取；管理员密钥默认关闭，仅在需要程序化管理时由管理员会话创建。
+- API Key：管理员 API 密钥和发送密钥只能通过管理台或管理员 API（`/api/v1/admin-keys`、`/api/v1/send-keys`）创建，不从环境变量读取；管理员密钥默认关闭，仅在需要程序化管理时由管理员会话创建。发送密钥必须归属已存在的应用（`/api/v1/applications`），同一应用可多密钥轮换、名称在应用内唯一，不同应用可同名；应用不提供删除；管理员密钥不归属应用。
+- 通知归属：使用发送密钥创建的通知保存 `application_id`，列表/详情返回 `application_id`/`application_name` 并支持按 `application_id` 筛选；删除或过期密钥只吊销鉴权，不删除通知、不影响应用历史；管理员密钥、Web 会话与升级前旧通知不归属应用；应用重命名即时反映当前名称。
 - 管理员密钥和发送密钥完整密钥只在创建响应中返回一次，数据库只保存 SHA-256 摘要；禁止在列表、日志、错误响应和审计日志中输出完整密钥或摘要；删除密钥后立即失效。
 - Web 管理台使用用户名密码登录（默认 `admin` / `notify-hub`，首次登录强制改密，新密码至少 12 字符），会话 Cookie 使用 HttpOnly + SameSite=Strict，非安全方法校验 `X-CSRF-Token`；API Key 继续用于 API 客户端。
 - 不在日志、错误响应、测试输出中打印密钥、邮件密码或 Webhook 鉴权头。
