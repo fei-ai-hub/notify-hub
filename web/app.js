@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const ROUTES = ['send', 'notifications', 'channels', 'send-keys', 'admin-keys'];
+  const ROUTES = ['send', 'notifications', 'channels', 'applications', 'send-keys', 'admin-keys'];
   const NOTIFICATION_STATUS_LABELS = {
     processing: '处理中',
     success: '成功',
@@ -35,7 +35,7 @@
     total: 0,
     limit: 20,
     offset: 0,
-    filters: { status: '', severity: '' },
+    filters: { status: '', severity: '', applicationId: '' },
     loading: false,
     error: '',
   });
@@ -59,6 +59,11 @@
     sendResult: null,
     channelEditor: null,
     senderEditor: null,
+    applications: [],
+    applicationsLoading: false,
+    applicationsLoaded: false,
+    applicationsError: '',
+    applicationEditor: null,
     sendKeys: [],
     sendKeysLoading: false,
     sendKeysLoaded: false,
@@ -277,6 +282,11 @@
     state.sendResult = null;
     state.channelEditor = null;
     state.senderEditor = null;
+    state.applications = [];
+    state.applicationsLoading = false;
+    state.applicationsLoaded = false;
+    state.applicationsError = '';
+    state.applicationEditor = null;
     state.sendKeys = [];
     state.sendKeysLoading = false;
     state.sendKeysLoaded = false;
@@ -321,6 +331,8 @@
       loadNotifications();
     } else if (state.route === 'channels') {
       loadChannels();
+    } else if (state.route === 'applications') {
+      loadApplications();
     } else if (state.route === 'send-keys') {
       loadSendKeys();
     } else if (state.route === 'admin-keys') {
@@ -356,12 +368,16 @@
     state.sendKeysLoading = true;
     if (routeAtStart === 'send-keys') render();
     try {
-      const [keyData, channelData, senderData] = await Promise.all([
+      const [keyData, appData, channelData, senderData] = await Promise.all([
         apiRequest('/send-keys'),
+        apiRequest('/applications'),
         apiRequest('/channels'),
         apiRequest('/senders'),
       ]);
       state.sendKeys = (keyData && keyData.items) || [];
+      state.applications = (appData && appData.items) || [];
+      state.applicationsError = '';
+      state.applicationsLoaded = true;
       state.channels = (channelData && channelData.items) || [];
       state.senders = (senderData && senderData.items) || [];
       state.channelsError = '';
@@ -375,6 +391,38 @@
     } finally {
       state.sendKeysLoading = false;
       if (state.route === routeAtStart && routeAtStart === 'send-keys') render();
+    }
+  }
+
+  async function loadApplications() {
+    if (!state.authenticated) return;
+    const routeAtStart = state.route;
+    state.applicationsLoading = true;
+    if (routeAtStart === 'applications') render();
+    try {
+      const [appData, keyData, channelData, senderData] = await Promise.all([
+        apiRequest('/applications'),
+        apiRequest('/send-keys'),
+        apiRequest('/channels'),
+        apiRequest('/senders'),
+      ]);
+      state.applications = (appData && appData.items) || [];
+      state.applicationsError = '';
+      state.applicationsLoaded = true;
+      state.sendKeys = (keyData && keyData.items) || [];
+      state.sendKeysError = '';
+      state.sendKeysLoaded = true;
+      state.channels = (channelData && channelData.items) || [];
+      state.senders = (senderData && senderData.items) || [];
+      state.channelsError = '';
+      state.channelsLoaded = true;
+    } catch (err) {
+      if (handleUnauthorized(err)) return;
+      state.applicationsError = err.message;
+      state.applicationsLoaded = true;
+    } finally {
+      state.applicationsLoading = false;
+      if (state.route === routeAtStart && routeAtStart === 'applications') render();
     }
   }
 
@@ -414,10 +462,17 @@
     params.set('offset', String(state.notifications.offset));
     if (state.notifications.filters.status) params.set('status', state.notifications.filters.status);
     if (state.notifications.filters.severity) params.set('severity', state.notifications.filters.severity);
+    if (state.notifications.filters.applicationId) params.set('application_id', state.notifications.filters.applicationId);
 
     try {
-      const data = await apiRequest('/notifications?' + params.toString());
+      const [data, appData] = await Promise.all([
+        apiRequest('/notifications?' + params.toString()),
+        apiRequest('/applications'),
+      ]);
       if (seq !== notificationsSeq) return;
+      state.applications = (appData && appData.items) || [];
+      state.applicationsError = '';
+      state.applicationsLoaded = true;
       state.notifications.items = (data && Array.isArray(data.items)) ? data.items : [];
       state.notifications.total = Number(data && data.total) || 0;
       state.notifications.limit = Number(data && data.limit) || state.notifications.limit;
@@ -442,6 +497,7 @@
     state.newSendKey = null;
     state.adminKeyEditor = null;
     state.newAdminKey = null;
+    state.applicationEditor = null;
     state.detail = { id, loading: true, data: null, error: '' };
     renderModal();
     apiRequest('/notifications/' + encodeURIComponent(id))
@@ -465,6 +521,7 @@
     state.newSendKey = null;
     state.adminKeyEditor = null;
     state.newAdminKey = null;
+    state.applicationEditor = null;
     state.channelEditor = {
       mode: channel ? 'edit' : 'create',
       type: channel ? channel.type : 'webhook',
@@ -485,6 +542,7 @@
     state.newSendKey = null;
     state.adminKeyEditor = null;
     state.newAdminKey = null;
+    state.applicationEditor = null;
     state.senderEditor = {
       mode: sender ? 'edit' : 'create',
       sender: sender || null,
@@ -497,14 +555,15 @@
     });
   }
 
-  function openSendKeyEditor() {
+  function openSendKeyEditor(applicationId) {
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.channelEditor = null;
     state.senderEditor = null;
     state.newSendKey = null;
     state.adminKeyEditor = null;
     state.newAdminKey = null;
-    state.sendKeyEditor = { error: '' };
+    state.applicationEditor = null;
+    state.sendKeyEditor = { applicationId: applicationId || '', error: '' };
     renderModal();
     window.requestAnimationFrame(() => {
       const name = byId('send-key-name');
@@ -519,6 +578,7 @@
     state.sendKeyEditor = null;
     state.adminKeyEditor = null;
     state.newAdminKey = null;
+    state.applicationEditor = null;
     state.newSendKey = created;
     renderModal();
   }
@@ -530,6 +590,7 @@
     state.sendKeyEditor = null;
     state.newSendKey = null;
     state.newAdminKey = null;
+    state.applicationEditor = null;
     state.adminKeyEditor = { error: '' };
     renderModal();
     window.requestAnimationFrame(() => {
@@ -545,8 +606,29 @@
     state.sendKeyEditor = null;
     state.newSendKey = null;
     state.adminKeyEditor = null;
+    state.applicationEditor = null;
     state.newAdminKey = created;
     renderModal();
+  }
+
+  function openApplicationEditor(application) {
+    state.detail = { id: null, loading: false, data: null, error: '' };
+    state.channelEditor = null;
+    state.senderEditor = null;
+    state.sendKeyEditor = null;
+    state.newSendKey = null;
+    state.adminKeyEditor = null;
+    state.newAdminKey = null;
+    state.applicationEditor = {
+      mode: application ? 'edit' : 'create',
+      application: application || null,
+      error: '',
+    };
+    renderModal();
+    window.requestAnimationFrame(() => {
+      const name = byId('application-name');
+      if (name) name.focus();
+    });
   }
 
   function closeModal() {
@@ -557,6 +639,7 @@
     state.newSendKey = null;
     state.adminKeyEditor = null;
     state.newAdminKey = null;
+    state.applicationEditor = null;
     renderModal();
   }
 
@@ -732,6 +815,7 @@
       send: { title: '发送通知', subtitle: '通过已配置的渠道快速投递一条通知' },
       notifications: { title: '通知记录', subtitle: '查看投递结果与历史记录' },
       channels: { title: '渠道管理', subtitle: '配置 Webhook、SMTP 邮件和日志渠道' },
+      applications: { title: '应用', subtitle: '管理业务调用方及归属的发送密钥' },
       'send-keys': { title: '发送密钥', subtitle: '管理外部程序调用发送接口使用的 API Key' },
       'admin-keys': { title: '管理员密钥', subtitle: '默认关闭；仅在需要程序化管理时创建管理员 API Key' },
     };
@@ -740,6 +824,7 @@
       { id: 'send', label: '发送通知', glyph: '↗' },
       { id: 'notifications', label: '通知记录', glyph: '☰' },
       { id: 'channels', label: '渠道管理', glyph: '⚙' },
+      { id: 'applications', label: '应用', glyph: '▣' },
       { id: 'send-keys', label: '发送密钥', glyph: '⚿' },
       { id: 'admin-keys', label: '管理员密钥', glyph: '★' },
     ];
@@ -790,6 +875,7 @@
   function renderPage() {
     if (state.route === 'notifications') return renderNotificationsPage();
     if (state.route === 'channels') return renderChannelsPage();
+    if (state.route === 'applications') return renderApplicationsPage();
     if (state.route === 'send-keys') return renderSendKeysPage();
     if (state.route === 'admin-keys') return renderAdminKeysPage();
     return renderSendPage();
@@ -913,6 +999,7 @@
         </div>
         <div class="meta-row">
           <span class="meta-item"><span class="meta-label">ID</span><code>${esc(notification.id)}</code></span>
+          ${notification.application_name ? `<span class="meta-item"><span class="meta-label">应用</span>${esc(notification.application_name)}</span>` : ''}
           <span class="meta-item"><span class="meta-label">级别</span>${severityBadge(notification.severity)}</span>
           <span class="meta-item"><span class="meta-label">创建时间</span>${esc(formatTime(notification.created_at))}</span>
         </div>
@@ -947,6 +1034,7 @@
             <div class="cell-title">${esc(item.title)}</div>
             <div class="cell-sub">${esc(truncate(item.content, 72))}</div>
           </td>
+          <td>${item.application_name ? esc(item.application_name) : '—'}</td>
           <td>${severityBadge(item.severity)}</td>
           <td>${statusBadge(item.status)}</td>
           <td class="nowrap">${esc(formatTime(item.created_at))}</td>
@@ -962,6 +1050,7 @@
             <thead>
               <tr>
                 <th>标题</th>
+                <th>应用</th>
                 <th>级别</th>
                 <th>状态</th>
                 <th>创建时间</th>
@@ -996,6 +1085,13 @@
                 ${option('info', '信息', n.filters.severity)}
                 ${option('warning', '警告', n.filters.severity)}
                 ${option('critical', '严重', n.filters.severity)}
+              </select>
+            </div>
+            <div class="field">
+              <label for="filter-application">应用</label>
+              <select id="filter-application">
+                ${option('', '全部应用', n.filters.applicationId)}
+                ${(state.applications || []).map((app) => option(app.id, app.name, n.filters.applicationId)).join('')}
               </select>
             </div>
             <div class="field">
@@ -1195,13 +1291,17 @@
     } else if (state.sendKeysError && !keys.length) {
       body = renderError(state.sendKeysError, 'refresh-send-keys');
     } else if (!keys.length) {
-      body = renderEmpty('还没有发送密钥', '创建发送密钥后，可将其提供给外部程序调用通知发送接口；完整密钥只在创建时显示一次。');
+      body = renderEmpty('还没有发送密钥', '发送密钥归属应用，可提供给外部程序调用通知发送接口；完整密钥只在创建时显示一次。');
     } else {
       const rows = keys.map((key) => `
         <tr>
           <td>
             <div class="cell-title">${esc(key.name)}</div>
             <div class="cell-sub mono">${esc(truncate(key.id, 18))}</div>
+          </td>
+          <td>
+            <div class="cell-title">${esc(key.application_name || '—')}</div>
+            <div class="cell-sub mono">${esc(truncate(key.application_id || '', 18))}</div>
           </td>
           <td><code class="key-hint">${esc(key.key_hint || '—')}</code></td>
           <td><div class="config-summary">${esc(summarizeAllowedChannels(key.allowed_channels))}</div></td>
@@ -1219,6 +1319,7 @@
             <thead>
               <tr>
                 <th>名称</th>
+                <th>所属应用</th>
                 <th>密钥提示</th>
                 <th>允许渠道</th>
                 <th>有效期</th>
@@ -1237,11 +1338,77 @@
         <div class="toolbar">
           <div>
             <h2>发送密钥</h2>
-            <p class="muted small">共 ${keys.length} 个发送密钥；完整密钥仅在创建时显示一次，服务端只保存 SHA-256 摘要。</p>
+            <p class="muted small">共 ${keys.length} 个发送密钥；每个密钥归属一个应用，完整密钥仅在创建时显示一次，服务端只保存 SHA-256 摘要。</p>
           </div>
           <div class="toolbar-actions">
             <button class="btn btn-ghost" type="button" data-action="refresh-send-keys" ${state.sendKeysLoading ? 'disabled' : ''}>刷新</button>
             <button class="btn btn-primary" type="button" data-action="new-send-key" ${state.sendKeysLoading ? 'disabled' : ''}>新建发送密钥</button>
+          </div>
+        </div>
+        ${(state.applications || []).length ? '' : '<div class="notice">还没有应用，请先到「应用」页面创建应用后再新建发送密钥。</div>'}
+        <div class="card table-card">${body}</div>
+      </div>
+    `;
+  }
+
+  function renderApplicationsPage() {
+    const applications = state.applications || [];
+    let body = '';
+    if (state.applicationsLoading && !applications.length) {
+      body = renderLoading('正在加载应用…');
+    } else if (state.applicationsError && !applications.length) {
+      body = renderError(state.applicationsError, 'refresh-applications');
+    } else if (!applications.length) {
+      body = renderEmpty('还没有应用', '创建应用后，可在应用下创建和轮换多个发送密钥，历史通知会归属于应用。');
+    } else {
+      const rows = applications.map((app) => {
+        const keyCount = (state.sendKeys || []).filter((key) => key.application_id === app.id).length;
+        return `
+        <tr>
+          <td>
+            <div class="cell-title">${esc(app.name)}</div>
+            <div class="cell-sub mono">${esc(truncate(app.id, 18))}</div>
+          </td>
+          <td><span class="mono">${esc(app.id)}</span></td>
+          <td>${keyCount}</td>
+          <td class="nowrap">${esc(formatTime(app.created_at))}</td>
+          <td class="nowrap">${esc(formatTime(app.updated_at))}</td>
+          <td class="cell-actions">
+            <button class="btn btn-sm btn-ghost" type="button" data-action="new-application-key" data-id="${esc(app.id)}" ${state.applicationsLoading ? 'disabled' : ''}>新建密钥</button>
+            <button class="btn btn-sm btn-ghost" type="button" data-action="rename-application" data-id="${esc(app.id)}" ${state.applicationsLoading ? 'disabled' : ''}>重命名</button>
+          </td>
+        </tr>
+      `;
+      }).join('');
+      body = `
+        ${state.applicationsError ? `<div class="inline-error table-error"><span>${esc(state.applicationsError)}</span></div>` : ''}
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>名称</th>
+                <th>ID</th>
+                <th>密钥数</th>
+                <th>创建时间</th>
+                <th>更新时间</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+      `;
+    }
+    return `
+      <div class="page-stack">
+        <div class="toolbar">
+          <div>
+            <h2>应用</h2>
+            <p class="muted small">共 ${applications.length} 个应用；发送密钥归属应用，轮换密钥后可继续按应用查询历史通知。</p>
+          </div>
+          <div class="toolbar-actions">
+            <button class="btn btn-ghost" type="button" data-action="refresh-applications" ${state.applicationsLoading ? 'disabled' : ''}>刷新</button>
+            <button class="btn btn-primary" type="button" data-action="new-application">新建应用</button>
           </div>
         </div>
         <div class="card table-card">${body}</div>
@@ -1343,6 +1510,8 @@
     if (state.authenticated && !state.mustChangePassword) {
       if (state.detail.id !== null) {
         html = renderDetailModal();
+      } else if (state.applicationEditor) {
+        html = renderApplicationEditorModal();
       } else if (state.channelEditor) {
         html = renderChannelEditorModal();
       } else if (state.senderEditor) {
@@ -1416,6 +1585,7 @@
           <h3>${esc(notification.title)}</h3>
           <div class="meta-row">
             <span class="meta-item"><span class="meta-label">ID</span><code>${esc(notification.id)}</code></span>
+            ${notification.application_id || notification.application_name ? `<span class="meta-item"><span class="meta-label">应用</span>${esc(notification.application_name || notification.application_id)}${notification.application_id && notification.application_name ? ` <code>${esc(notification.application_id)}</code>` : ''}</span>` : ''}
             <span class="meta-item"><span class="meta-label">创建</span>${esc(formatTime(notification.created_at))}</span>
             ${notification.finished_at ? `<span class="meta-item"><span class="meta-label">完成</span>${esc(formatTime(notification.finished_at))}</span>` : ''}
           </div>
@@ -1544,8 +1714,39 @@
     `;
   }
 
+  function renderApplicationEditorModal() {
+    const editor = state.applicationEditor;
+    const isEdit = editor.mode === 'edit';
+    const application = editor.application || {};
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="application-modal-title">
+          <div class="modal-header">
+            <h2 id="application-modal-title">${isEdit ? '重命名应用' : '新建应用'}</h2>
+            <button class="icon-btn" type="button" data-action="close-modal" aria-label="关闭">×</button>
+          </div>
+          <form data-form="application" class="modal-body form-stack" novalidate>
+            <div class="field">
+              <label for="application-name">名称</label>
+              <input id="application-name" type="text" maxlength="100" value="${esc(application.name || '')}" placeholder="例如：支付系统" required>
+              <p class="hint">应用是稳定的调用方标识；同一应用下可创建多个发送密钥用于轮换，应用创建后不可删除。</p>
+            </div>
+            <div class="form-error" id="application-error" ${editor.error ? '' : 'hidden'}>${esc(editor.error)}</div>
+            <div class="form-actions">
+              <button class="btn btn-ghost" type="button" data-action="close-modal">取消</button>
+              <button class="btn btn-primary" type="submit">${isEdit ? '保存修改' : '创建应用'}</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+  }
+
   function renderSendKeyEditorModal() {
     const editor = state.sendKeyEditor;
+    const applications = state.applications || [];
+    const selectedApplication = editor.applicationId || '';
+    const applicationOptions = applications.map((app) => option(app.id, app.name, selectedApplication)).join('');
     const channels = state.channels || [];
     const channelOptions = channels.length
       ? channels.map((channel) => `
@@ -1567,9 +1768,19 @@
           </div>
           <form data-form="send-key" class="modal-body form-stack" novalidate>
             <div class="field">
+              <label for="send-key-application">所属应用</label>
+              ${applications.length
+                ? `<select id="send-key-application" required>
+                    <option value="">请选择应用</option>
+                    ${applicationOptions}
+                  </select>
+                  <p class="hint">发送密钥必须归属一个应用；同一应用内名称唯一，可用于多密钥轮换。</p>`
+                : '<div class="empty-inline">还没有应用，请先到「应用」页面创建应用。</div>'}
+            </div>
+            <div class="field">
               <label for="send-key-name">名称</label>
-              <input id="send-key-name" type="text" maxlength="100" placeholder="例如：支付系统" required>
-              <p class="hint">用于识别调用方；名称唯一，不能重复。</p>
+              <input id="send-key-name" type="text" maxlength="100" placeholder="例如：primary" required>
+              <p class="hint">同一应用内名称唯一，不能重复。</p>
             </div>
             <div class="field">
               <label for="send-key-expires">过期时间（可选）</label>
@@ -1584,7 +1795,7 @@
             <div class="form-error" id="send-key-error" ${editor.error ? '' : 'hidden'}>${esc(editor.error)}</div>
             <div class="form-actions">
               <button class="btn btn-ghost" type="button" data-action="close-modal">取消</button>
-              <button class="btn btn-primary" type="submit">创建发送密钥</button>
+              <button class="btn btn-primary" type="submit" ${applications.length ? '' : 'disabled'}>创建发送密钥</button>
             </div>
           </form>
         </div>
@@ -1606,6 +1817,10 @@
             <div class="field">
               <label>名称</label>
               <div class="cell-title">${esc(created.name)}</div>
+            </div>
+            <div class="field">
+              <label>所属应用</label>
+              <div class="cell-title">${esc(created.application_name || '—')}</div>
             </div>
             <div class="field">
               <label>发送密钥</label>
@@ -1930,9 +2145,47 @@
     }
   }
 
+  async function handleApplicationSubmit(form) {
+    const editor = state.applicationEditor;
+    if (!editor) return;
+    const name = valueOf('application-name').trim();
+    if (!name) {
+      showFormError('application-error', '请输入应用名称');
+      return;
+    }
+    const button = form.querySelector('button[type="submit"]');
+    setButtonLoading(button, true, editor.mode === 'edit' ? '保存中…' : '创建中…');
+    showFormError('application-error', '');
+    try {
+      if (editor.mode === 'edit') {
+        await apiRequest('/applications/' + encodeURIComponent(editor.application.id), {
+          method: 'PATCH',
+          body: { name },
+        });
+      } else {
+        await apiRequest('/applications', { method: 'POST', body: { name } });
+      }
+      const wasEdit = editor.mode === 'edit';
+      state.applicationEditor = null;
+      renderModal();
+      showToast(wasEdit ? '应用已重命名' : '应用已创建', 'success');
+      await loadApplications();
+    } catch (err) {
+      setButtonLoading(button, false);
+      if (handleUnauthorized(err)) return;
+      showFormError('application-error', err.message);
+      showToast(err.message, 'error');
+    }
+  }
+
   async function handleSendKeySubmit(form) {
     const editor = state.sendKeyEditor;
     if (!editor) return;
+    const applicationId = valueOf('send-key-application').trim();
+    if (!applicationId) {
+      showFormError('send-key-error', '请选择应用');
+      return;
+    }
     const name = valueOf('send-key-name').trim();
     if (!name) {
       showFormError('send-key-error', '请输入发送密钥名称');
@@ -1945,7 +2198,7 @@
       showFormError('send-key-error', expiry.error);
       return;
     }
-    const body = { name, allowed_channels: allowedChannels };
+    const body = { application_id: applicationId, name, allowed_channels: allowedChannels };
     if (expiry.value) body.expires_at = expiry.value;
     const button = form.querySelector('button[type="submit"]');
     setButtonLoading(button, true, '创建中…');
@@ -2208,6 +2461,7 @@
     state.notifications.filters = {
       status: valueOf('filter-status'),
       severity: valueOf('filter-severity'),
+      applicationId: valueOf('filter-application'),
     };
     state.notifications.limit = Number(valueOf('filter-limit')) || 20;
     state.notifications.offset = 0;
@@ -2317,7 +2571,7 @@
         }
         break;
       case 'reset-filters':
-        state.notifications.filters = { status: '', severity: '' };
+        state.notifications.filters = { status: '', severity: '', applicationId: '' };
         state.notifications.limit = 20;
         state.notifications.offset = 0;
         loadNotifications();
@@ -2360,6 +2614,20 @@
       }
       case 'delete-sender':
         deleteSender(element);
+        break;
+      case 'refresh-applications':
+        loadApplications();
+        break;
+      case 'new-application':
+        openApplicationEditor(null);
+        break;
+      case 'rename-application': {
+        const application = (state.applications || []).find((item) => item.id === element.dataset.id);
+        if (application) openApplicationEditor(application);
+        break;
+      }
+      case 'new-application-key':
+        openSendKeyEditor(element.dataset.id);
         break;
       case 'refresh-send-keys':
         loadSendKeys();
@@ -2418,6 +2686,7 @@
     else if (formType === 'notifications-filter') handleFilterSubmit(form);
     else if (formType === 'channel') handleChannelSubmit(form);
     else if (formType === 'sender') handleSenderSubmit(form);
+    else if (formType === 'application') handleApplicationSubmit(form);
     else if (formType === 'send-key') handleSendKeySubmit(form);
     else if (formType === 'admin-key') handleAdminKeySubmit(form);
   });
@@ -2431,7 +2700,7 @@
   });
 
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && (state.detail.id !== null || state.channelEditor || state.senderEditor || state.sendKeyEditor || state.newSendKey || state.adminKeyEditor || state.newAdminKey)) {
+    if (event.key === 'Escape' && (state.detail.id !== null || state.channelEditor || state.senderEditor || state.sendKeyEditor || state.newSendKey || state.adminKeyEditor || state.newAdminKey || state.applicationEditor)) {
       closeModal();
     }
   });
