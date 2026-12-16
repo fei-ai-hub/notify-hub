@@ -36,7 +36,7 @@ curl http://127.0.0.1:8080/readyz
 镜像 tag 写在 `compose.yaml` 中，例如：
 
 ```yaml
-image: ghcr.io/fei-ai-hub/notify-hub:v0.4.0
+image: ghcr.io/fei-ai-hub/notify-hub:v0.5.0
 ```
 
 不要使用 `latest`，也不要省略 tag。
@@ -110,7 +110,7 @@ NOTIFY_ADMIN_USERNAME=admin
 # 1. 备份数据目录
 sudo tar -C /srv/notify-hub -czf /srv/notify-hub/backup-$(date +%Y%m%d-%H%M%S).tar.gz data
 
-# 2. 修改 compose.yaml 中的固定 tag，例如 v0.4.0 -> v0.5.0
+# 2. 修改 compose.yaml 中的固定 tag，例如 v0.5.0 -> v0.6.0
 # 3. 拉取并滚动重建
 docker compose pull
 docker compose up -d
@@ -175,15 +175,15 @@ curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
 1. 在 `main` 上通过 CI（格式、vet、race、govulncheck、E2E）。
 2. 打 annotated tag：
    ```bash
-   git tag -a v0.4.0 -m "notify-hub v0.4.0"
-   git push origin v0.4.0
+   git tag -a v0.5.0 -m "notify-hub v0.5.0"
+   git push origin v0.5.0
    ```
 3. 按 [`release-notes-template.md`](release-notes-template.md) 编写 Release notes：分类小节、上一个 Release 到当前 tag 的 commit 列表、完整对比链接和镜像地址。
 4. 创建并发布 GitHub Release（非 draft、非 prerelease）。
-5. 组织 reusable workflow 发布 `ghcr.io/fei-ai-hub/notify-hub:v0.4.0` 和 `latest`，并校验包可见性。
+5. 组织 reusable workflow 发布 `ghcr.io/fei-ai-hub/notify-hub:v0.5.0` 和 `latest`，并校验包可见性。
 6. 在未登录 GHCR 的环境验证匿名拉取：
    ```bash
-   DOCKER_CONFIG=$(mktemp -d) docker pull ghcr.io/fei-ai-hub/notify-hub:v0.4.0
+   DOCKER_CONFIG=$(mktemp -d) docker pull ghcr.io/fei-ai-hub/notify-hub:v0.5.0
    ```
 7. 生产只部署固定版本 tag，不部署 `latest`。
 
