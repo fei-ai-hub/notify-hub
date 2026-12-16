@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,6 +78,104 @@ func TestMigrationConvertsEncryptedLegacyEmailChannelsAndDeduplicatesSender(t *t
 		if target.SenderID != senders[0].ID || len(target.To) != 1 {
 			t.Fatalf("channel %s target = %+v, sender=%s", id, target, senders[0].ID)
 		}
+	}
+}
+
+func TestMigration010PreservesLegacyKeysWithoutExpiry(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "legacy-keys.db")
+
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open legacy database: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE schema_migrations (
+			version    TEXT PRIMARY KEY,
+			applied_at TEXT NOT NULL
+		)`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	entries, err := fs.ReadDir(migrationFS, "migrations")
+	if err != nil {
+		t.Fatalf("read migrations: %v", err)
+	}
+	for _, entry := range entries {
+		version := entry.Name()
+		if version >= "010_key_expiry.sql" {
+			continue
+		}
+		script, err := migrationFS.ReadFile("migrations/" + version)
+		if err != nil {
+			t.Fatalf("read migration %s: %v", version, err)
+		}
+		if _, err := db.ExecContext(ctx, string(script)); err != nil {
+			t.Fatalf("apply migration %s: %v", version, err)
+		}
+		if _, err := db.ExecContext(ctx,
+			`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
+			version, "2026-12-16T00:00:00.000000000Z"); err != nil {
+			t.Fatalf("record migration %s: %v", version, err)
+		}
+	}
+	createdAt := "2026-12-16T10:00:00.123456789Z"
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO send_keys (id, name, key_hash, key_hint, allowed_channels, created_at)
+		VALUES ('snd_legacy', 'legacy-send', 'legacy-send-hash', 'nh_send_…1234', '["ch_a"]', ?)`,
+		createdAt); err != nil {
+		t.Fatalf("insert legacy send key: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO admin_keys (id, name, key_hash, key_hint, created_at)
+		VALUES ('adm_legacy', 'legacy-admin', 'legacy-admin-hash', 'nh_admin_…5678', ?)`,
+		createdAt); err != nil {
+		t.Fatalf("insert legacy admin key: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close legacy database: %v", err)
+	}
+
+	st, err := Open(ctx, path, testStoreKey)
+	if err != nil {
+		t.Fatalf("upgrade database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+
+	sendKey, err := st.GetSendKeyByHash(ctx, "legacy-send-hash")
+	if err != nil {
+		t.Fatalf("GetSendKeyByHash(legacy) error = %v", err)
+	}
+	if sendKey.ID != "snd_legacy" || sendKey.Name != "legacy-send" || sendKey.KeyHint != "nh_send_…1234" ||
+		len(sendKey.AllowedChannels) != 1 || sendKey.AllowedChannels[0] != "ch_a" || sendKey.ExpiresAt != nil {
+		t.Fatalf("legacy send key after migration = %+v", sendKey)
+	}
+	adminKey, err := st.GetAdminKeyByHash(ctx, "legacy-admin-hash")
+	if err != nil {
+		t.Fatalf("GetAdminKeyByHash(legacy) error = %v", err)
+	}
+	if adminKey.ID != "adm_legacy" || adminKey.Name != "legacy-admin" || adminKey.KeyHint != "nh_admin_…5678" || adminKey.ExpiresAt != nil {
+		t.Fatalf("legacy admin key after migration = %+v", adminKey)
+	}
+
+	// The upgrade must record migration 010 so reopening does not retry ALTER TABLE.
+	if err := st.Close(); err != nil {
+		t.Fatalf("close upgraded store: %v", err)
+	}
+	reopened, err := Open(ctx, path, testStoreKey)
+	if err != nil {
+		t.Fatalf("reopen upgraded database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("close reopened store: %v", err)
+		}
+	})
+	if _, err := reopened.GetSendKeyByHash(ctx, "legacy-send-hash"); err != nil {
+		t.Fatalf("legacy send key after reopen = %v", err)
 	}
 }
 

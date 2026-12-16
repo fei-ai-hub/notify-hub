@@ -1231,8 +1231,12 @@ func TestKeyExpiryValidationAndEnforcement(t *testing.T) {
 		wantMsg string
 	}{
 		{"/api/v1/admin-keys", map[string]any{"name": "bad-admin", "expires_at": "not-a-time"}, "RFC 3339"},
+		{"/api/v1/admin-keys", map[string]any{"name": "empty-admin", "expires_at": ""}, "RFC 3339"},
+		{"/api/v1/admin-keys", map[string]any{"name": "blank-admin", "expires_at": "   "}, "RFC 3339"},
 		{"/api/v1/admin-keys", map[string]any{"name": "past-admin", "expires_at": past.Format(time.RFC3339)}, "future"},
 		{"/api/v1/send-keys", map[string]any{"name": "bad-send", "expires_at": "not-a-time"}, "RFC 3339"},
+		{"/api/v1/send-keys", map[string]any{"name": "empty-send", "expires_at": ""}, "RFC 3339"},
+		{"/api/v1/send-keys", map[string]any{"name": "blank-send", "expires_at": "   "}, "RFC 3339"},
 		{"/api/v1/send-keys", map[string]any{"name": "past-send", "expires_at": past.Format(time.RFC3339)}, "future"},
 	} {
 		resp, data = api.do(http.MethodPost, tc.path, tc.body)
@@ -1268,6 +1272,81 @@ func TestKeyExpiryValidationAndEnforcement(t *testing.T) {
 	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, expiredSendSecret)
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expired send key status = %d, want 401, body = %s", resp.StatusCode, data)
+	}
+
+	// Expired keys stay visible in the lists and can still be deleted.
+	resp, data = api.do(http.MethodGet, "/api/v1/admin-keys", nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(data), `"id":"expired-admin-key"`) {
+		t.Fatalf("expired admin key missing from list: %d %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/send-keys", nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(data), `"id":"expired-send-key"`) {
+		t.Fatalf("expired send key missing from list: %d %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodDelete, "/api/v1/admin-keys/expired-admin-key", nil)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete expired admin key status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodDelete, "/api/v1/send-keys/expired-send-key", nil)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete expired send key status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/admin-keys", nil)
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(data), `"id":"expired-admin-key"`) {
+		t.Fatalf("deleted expired admin key still listed: %d %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/send-keys", nil)
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(data), `"id":"expired-send-key"`) {
+		t.Fatalf("deleted expired send key still listed: %d %s", resp.StatusCode, data)
+	}
+}
+
+func TestKeyExpiryNullAndTimezoneNormalization(t *testing.T) {
+	api := newTestAPI(t)
+
+	resp, data := api.do(http.MethodPost, "/api/v1/admin-keys", map[string]any{
+		"name":       "null-expiry-admin",
+		"expires_at": nil,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create admin key with null expires_at status = %d, body = %s", resp.StatusCode, data)
+	}
+	if !strings.Contains(string(data), `"expires_at":null`) {
+		t.Fatalf("null expires_at response must include explicit null: %s", data)
+	}
+	if got := decode[struct {
+		ExpiresAt *time.Time `json:"expires_at"`
+	}](t, data).ExpiresAt; got != nil {
+		t.Fatalf("null expires_at decoded as %v, want nil", got)
+	}
+
+	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
+		"name":       "offset-expiry-send",
+		"expires_at": "2099-01-01T08:00:00+08:00",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create send key with offset expires_at status = %d, body = %s", resp.StatusCode, data)
+	}
+	wantUTC := time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)
+	created := decode[struct {
+		ID        string     `json:"id"`
+		APIKey    string     `json:"api_key"`
+		ExpiresAt *time.Time `json:"expires_at"`
+	}](t, data)
+	if created.ExpiresAt == nil || !created.ExpiresAt.Equal(wantUTC) {
+		t.Fatalf("offset expires_at = %v, want %v", created.ExpiresAt, wantUTC)
+	}
+	if !strings.Contains(string(data), `"expires_at":"2099-01-01T00:00:00Z"`) {
+		t.Fatalf("offset expires_at response is not UTC: %s", data)
+	}
+
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, created.APIKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unexpired key with offset expiry rejected: %d %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/send-keys", nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(data), `"expires_at":"2099-01-01T00:00:00Z"`) {
+		t.Fatalf("send key list missing normalized expires_at: %d %s", resp.StatusCode, data)
 	}
 }
 

@@ -856,12 +856,66 @@ class Suite:
             "DELETE", f"/api/v1/send-keys/{managed_id}"
         )
         self.check("托管发送密钥不能删除密钥返回 403", status == 403, str(status))
-        status, _, _ = self.client.request(
+        status, _, body = self.client.request(
             "DELETE", f"/api/v1/send-keys/{managed_id}"
         )
         self.check("管理员删除托管发送密钥返回 204", status == 204, str(status))
         status, _, _ = managed_client.request("GET", "/api/v1/send/channels")
         self.check("删除后托管发送密钥立即失效返回 401", status == 401, str(status))
+
+        # 3.7 API key expiration validation and response normalization.
+        for label, payload in (
+            (
+                "非法过期时间格式",
+                {"name": f"expiry-bad-{self.suffix}", "expires_at": "not-a-time"},
+            ),
+            (
+                "过去过期时间",
+                {"name": f"expiry-past-{self.suffix}", "expires_at": "2020-01-01T00:00:00Z"},
+            ),
+        ):
+            status, _, body = self.client.request("POST", "/api/v1/send-keys", payload)
+            self.check(
+                f"发送密钥{label}返回 400",
+                status == 400,
+                f"{status} {body}",
+            )
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/send-keys",
+            {
+                "name": f"expiry-future-{self.suffix}",
+                "expires_at": "2099-01-01T08:00:00+08:00",
+            },
+        )
+        expiry_key_id = body.get("id") if isinstance(body, dict) else None
+        expiry_key = body.get("api_key") if isinstance(body, dict) else None
+        self.check(
+            "发送密钥过期时间归一化为 UTC 返回 201",
+            status == 201
+            and isinstance(expiry_key, str)
+            and body.get("expires_at") == "2099-01-01T00:00:00Z",
+            f"{status} {body}",
+        )
+        expiry_client = APIClient(self.client.base_url, expiry_key)
+        status, _, body = expiry_client.request("GET", "/api/v1/send/channels")
+        self.check("未过期发送密钥可访问发送渠道", status == 200, f"{status} {body}")
+        status, _, body = self.client.request("GET", "/api/v1/send-keys")
+        expiry_items = body.get("items", []) if isinstance(body, dict) else []
+        self.check(
+            "发送密钥列表包含归一化过期时间",
+            status == 200
+            and any(
+                item.get("id") == expiry_key_id
+                and item.get("expires_at") == "2099-01-01T00:00:00Z"
+                for item in expiry_items
+            ),
+            f"{status} {body}",
+        )
+        status, _, _ = self.client.request(
+            "DELETE", f"/api/v1/send-keys/{expiry_key_id}"
+        )
+        self.check("删除带过期时间发送密钥返回 204", status == 204, str(status))
 
         # 4. Verify the webhook actually received the expected requests.
         webhook_records = [
