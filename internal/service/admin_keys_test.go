@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"notify-hub/internal/model"
 	"notify-hub/internal/service"
 	"notify-hub/internal/store"
 )
@@ -17,7 +18,7 @@ func TestAdminKeyLifecycleAndHashing(t *testing.T) {
 	svc, _ := newTestService(t, 2*time.Second)
 	ctx := t.Context()
 
-	created, secret, err := svc.CreateAdminKey(ctx, " ops-admin ")
+	created, secret, err := svc.CreateAdminKey(ctx, service.AdminKeyInput{Name: " ops-admin "})
 	if err != nil {
 		t.Fatalf("CreateAdminKey() error = %v", err)
 	}
@@ -58,10 +59,10 @@ func TestAdminKeyLifecycleAndHashing(t *testing.T) {
 		t.Fatalf("FindAdminKeyByHash() = %+v", found)
 	}
 
-	if _, _, err := svc.CreateAdminKey(ctx, "ops-admin"); !errors.Is(err, store.ErrConflict) {
+	if _, _, err := svc.CreateAdminKey(ctx, service.AdminKeyInput{Name: "ops-admin"}); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("duplicate admin key name error = %v, want store.ErrConflict", err)
 	}
-	if _, _, err := svc.CreateAdminKey(ctx, " "); !errors.Is(err, service.ErrInvalidInput) {
+	if _, _, err := svc.CreateAdminKey(ctx, service.AdminKeyInput{Name: " "}); !errors.Is(err, service.ErrInvalidInput) {
 		t.Fatalf("empty admin key name error = %v, want ErrInvalidInput", err)
 	}
 
@@ -73,5 +74,45 @@ func TestAdminKeyLifecycleAndHashing(t *testing.T) {
 	}
 	if err := svc.DeleteAdminKey(ctx, created.ID); !errors.Is(err, service.ErrAdminKeyNotFound) {
 		t.Fatalf("DeleteAdminKey(deleted) error = %v, want ErrAdminKeyNotFound", err)
+	}
+}
+
+func TestAdminKeyExpiration(t *testing.T) {
+	svc, st := newTestService(t, 2*time.Second)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	future := now.Add(time.Hour).Truncate(time.Microsecond)
+
+	created, _, err := svc.CreateAdminKey(ctx, service.AdminKeyInput{Name: "expiring", ExpiresAt: &future})
+	if err != nil {
+		t.Fatalf("CreateAdminKey(expiring) error = %v", err)
+	}
+	if created.ExpiresAt == nil || !created.ExpiresAt.Equal(future) {
+		t.Fatalf("ExpiresAt = %v, want %v", created.ExpiresAt, future)
+	}
+	items, err := svc.ListAdminKeys(ctx)
+	if err != nil || len(items) != 1 || items[0].ExpiresAt == nil || !items[0].ExpiresAt.Equal(future) {
+		t.Fatalf("ListAdminKeys() = %+v, err = %v", items, err)
+	}
+
+	past := now.Add(-time.Minute)
+	if _, _, err := svc.CreateAdminKey(ctx, service.AdminKeyInput{Name: "expired", ExpiresAt: &past}); !errors.Is(err, service.ErrInvalidInput) {
+		t.Fatalf("CreateAdminKey(past expiry) error = %v, want ErrInvalidInput", err)
+	}
+
+	secret := "expired-admin-secret"
+	sum := sha256.Sum256([]byte(secret))
+	if err := st.CreateAdminKey(ctx, &model.AdminKey{
+		ID:        "adm_expired",
+		Name:      "expired-seeded",
+		KeyHash:   hex.EncodeToString(sum[:]),
+		KeyHint:   "nh_admin_…test",
+		ExpiresAt: &past,
+		CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed expired admin key: %v", err)
+	}
+	if _, err := svc.FindAdminKeyByHash(ctx, hex.EncodeToString(sum[:])); !errors.Is(err, service.ErrAdminKeyNotFound) {
+		t.Fatalf("FindAdminKeyByHash(expired) error = %v, want ErrAdminKeyNotFound", err)
 	}
 }

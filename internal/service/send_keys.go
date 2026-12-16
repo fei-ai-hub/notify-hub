@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"notify-hub/internal/model"
@@ -27,6 +28,7 @@ const (
 type SendKeyInput struct {
 	Name            string
 	AllowedChannels []string
+	ExpiresAt       *time.Time
 }
 
 // ListSendKeys returns all managed send API keys without their secrets.
@@ -48,18 +50,23 @@ func (s *Service) CreateSendKey(ctx context.Context, in SendKeyInput) (*model.Se
 	if err != nil {
 		return nil, "", err
 	}
+	now := s.now().UTC()
+	expiresAt, err := normalizeKeyExpiry(in.ExpiresAt, now)
+	if err != nil {
+		return nil, "", err
+	}
 	plaintext, err := generateAPIKey(sendKeyPrefix)
 	if err != nil {
 		return nil, "", fmt.Errorf("generate send key: %w", err)
 	}
 	sum := sha256.Sum256([]byte(plaintext))
-	now := s.now().UTC()
 	key := &model.SendKey{
 		ID:              newID(),
 		Name:            name,
 		KeyHash:         hex.EncodeToString(sum[:]),
 		KeyHint:         sendKeyPrefix + "…" + plaintext[len(plaintext)-4:],
 		AllowedChannels: allowedChannels,
+		ExpiresAt:       expiresAt,
 		CreatedAt:       now,
 	}
 	if err := s.store.CreateSendKey(ctx, key); err != nil {
@@ -88,6 +95,9 @@ func (s *Service) FindSendKeyByHash(ctx context.Context, hash string) (*model.Se
 	}
 	if err != nil {
 		return nil, fmt.Errorf("find send key: %w", err)
+	}
+	if keyExpired(key.ExpiresAt, s.now()) {
+		return nil, ErrSendKeyNotFound
 	}
 	return key, nil
 }

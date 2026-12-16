@@ -790,6 +790,13 @@ func nullableString(value string) any {
 	return value
 }
 
+func nullableTimestamp(value *time.Time) any {
+	if value == nil {
+		return nil
+	}
+	return formatTimestamp(*value)
+}
+
 func boolToInt(v bool) int {
 	if v {
 		return 1

@@ -13,12 +13,14 @@ func TestAdminKeyStoreLifecycle(t *testing.T) {
 	st := newTestStore(t)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Microsecond)
+	expiresAt := now.Add(24 * time.Hour)
 
 	key := &model.AdminKey{
 		ID:        "admin-key-1",
 		Name:      "ops-admin",
 		KeyHash:   "admin-hash-1",
 		KeyHint:   "nh_admin_…abcd",
+		ExpiresAt: &expiresAt,
 		CreatedAt: now,
 	}
 	if err := st.CreateAdminKey(ctx, key); err != nil {
@@ -41,7 +43,7 @@ func TestAdminKeyStoreLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetAdminKeyByHash() error = %v", err)
 	}
-	if found.ID != key.ID || found.Name != "ops-admin" {
+	if found.ID != key.ID || found.Name != "ops-admin" || found.ExpiresAt == nil || !found.ExpiresAt.Equal(expiresAt) {
 		t.Fatalf("GetAdminKeyByHash() = %+v", found)
 	}
 	if _, err := st.GetAdminKeyByHash(ctx, "missing"); !errors.Is(err, ErrNotFound) {

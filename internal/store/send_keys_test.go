@@ -13,6 +13,7 @@ func TestSendKeyStoreLifecycle(t *testing.T) {
 	st := newTestStore(t)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Microsecond)
+	expiresAt := now.Add(24 * time.Hour)
 
 	key := &model.SendKey{
 		ID:              "send-key-1",
@@ -20,6 +21,7 @@ func TestSendKeyStoreLifecycle(t *testing.T) {
 		KeyHash:         "hash-1",
 		KeyHint:         "nh_send_…abcd",
 		AllowedChannels: []string{"log", "mail"},
+		ExpiresAt:       &expiresAt,
 		CreatedAt:       now,
 	}
 	if err := st.CreateSendKey(ctx, key); err != nil {
@@ -42,7 +44,7 @@ func TestSendKeyStoreLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetSendKeyByHash() error = %v", err)
 	}
-	if found.ID != key.ID || found.Name != "billing" || len(found.AllowedChannels) != 2 {
+	if found.ID != key.ID || found.Name != "billing" || len(found.AllowedChannels) != 2 || found.ExpiresAt == nil || !found.ExpiresAt.Equal(expiresAt) {
 		t.Fatalf("GetSendKeyByHash() = %+v", found)
 	}
 	if _, err := st.GetSendKeyByHash(ctx, "missing"); !errors.Is(err, ErrNotFound) {

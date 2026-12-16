@@ -13,12 +13,13 @@ import (
 // hint are stored; the plaintext key is returned by the service layer once.
 func (s *SQLiteStore) CreateAdminKey(ctx context.Context, key *model.AdminKey) error {
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO admin_keys (id, name, key_hash, key_hint, created_at)
-		VALUES (?, ?, ?, ?, ?)`,
+		INSERT INTO admin_keys (id, name, key_hash, key_hint, expires_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)`,
 		key.ID,
 		key.Name,
 		key.KeyHash,
 		key.KeyHint,
+		nullableTimestamp(key.ExpiresAt),
 		formatTimestamp(key.CreatedAt),
 	)
 	return mapConstraintError(err)
@@ -27,7 +28,7 @@ func (s *SQLiteStore) CreateAdminKey(ctx context.Context, key *model.AdminKey) e
 // GetAdminKeyByHash fetches a managed administrator key by its SHA-256 hash.
 func (s *SQLiteStore) GetAdminKeyByHash(ctx context.Context, hash string) (*model.AdminKey, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, key_hash, key_hint, created_at
+		SELECT id, name, key_hash, key_hint, expires_at, created_at
 		FROM admin_keys WHERE key_hash = ?`, hash)
 	key, err := scanAdminKey(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -42,7 +43,7 @@ func (s *SQLiteStore) GetAdminKeyByHash(ctx context.Context, hash string) (*mode
 // ListAdminKeys returns all managed administrator keys ordered by name.
 func (s *SQLiteStore) ListAdminKeys(ctx context.Context) ([]model.AdminKey, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, key_hash, key_hint, created_at
+		SELECT id, name, key_hash, key_hint, expires_at, created_at
 		FROM admin_keys ORDER BY name`)
 	if err != nil {
 		return nil, fmt.Errorf("list admin keys: %w", err)
@@ -82,6 +83,7 @@ func (s *SQLiteStore) DeleteAdminKey(ctx context.Context, id string) error {
 func scanAdminKey(scanner interface{ Scan(dest ...any) error }) (*model.AdminKey, error) {
 	var (
 		key       model.AdminKey
+		expiresAt sql.NullString
 		createdAt string
 	)
 	if err := scanner.Scan(
@@ -89,10 +91,12 @@ func scanAdminKey(scanner interface{ Scan(dest ...any) error }) (*model.AdminKey
 		&key.Name,
 		&key.KeyHash,
 		&key.KeyHint,
+		&expiresAt,
 		&createdAt,
 	); err != nil {
 		return nil, err
 	}
+	key.ExpiresAt = parseOptionalTimestamp(expiresAt)
 	key.CreatedAt = parseTimestamp(createdAt)
 	return &key, nil
 }

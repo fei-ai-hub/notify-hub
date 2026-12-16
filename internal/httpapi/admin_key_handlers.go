@@ -7,21 +7,24 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"notify-hub/internal/model"
+	"notify-hub/internal/service"
 )
 
 type adminKeyView struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	KeyHint   string    `json:"key_hint"`
-	CreatedAt time.Time `json:"created_at"`
+	ID        string     `json:"id"`
+	Name      string     `json:"name"`
+	KeyHint   string     `json:"key_hint"`
+	ExpiresAt *time.Time `json:"expires_at"`
+	CreatedAt time.Time  `json:"created_at"`
 }
 
 type createdAdminKeyView struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	KeyHint   string    `json:"key_hint"`
-	CreatedAt time.Time `json:"created_at"`
-	APIKey    string    `json:"api_key"`
+	ID        string     `json:"id"`
+	Name      string     `json:"name"`
+	KeyHint   string     `json:"key_hint"`
+	ExpiresAt *time.Time `json:"expires_at"`
+	CreatedAt time.Time  `json:"created_at"`
+	APIKey    string     `json:"api_key"`
 }
 
 func newAdminKeyView(value *model.AdminKey) adminKeyView {
@@ -29,6 +32,7 @@ func newAdminKeyView(value *model.AdminKey) adminKeyView {
 		ID:        value.ID,
 		Name:      value.Name,
 		KeyHint:   value.KeyHint,
+		ExpiresAt: value.ExpiresAt,
 		CreatedAt: value.CreatedAt,
 	}
 }
@@ -39,6 +43,7 @@ func newCreatedAdminKeyView(value *model.AdminKey, apiKey string) createdAdminKe
 		ID:        view.ID,
 		Name:      view.Name,
 		KeyHint:   view.KeyHint,
+		ExpiresAt: view.ExpiresAt,
 		CreatedAt: view.CreatedAt,
 		APIKey:    apiKey,
 	}
@@ -59,13 +64,22 @@ func (h *Handlers) listAdminKeys(c *gin.Context) {
 
 func (h *Handlers) createAdminKey(c *gin.Context) {
 	var req struct {
-		Name string `json:"name"`
+		Name      string  `json:"name"`
+		ExpiresAt *string `json:"expires_at"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeBindError(c, err)
 		return
 	}
-	created, apiKey, err := h.service.CreateAdminKey(c.Request.Context(), req.Name)
+	expiresAt, err := parseOptionalExpiresAt(req.ExpiresAt)
+	if err != nil {
+		badRequest(c, err.Error())
+		return
+	}
+	created, apiKey, err := h.service.CreateAdminKey(c.Request.Context(), service.AdminKeyInput{
+		Name:      req.Name,
+		ExpiresAt: expiresAt,
+	})
 	if err != nil {
 		h.serviceError(c, err)
 		return

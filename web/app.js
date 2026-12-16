@@ -620,6 +620,23 @@
     return allowed.map((item) => allowedChannelLabel(item)).join(', ');
   }
 
+  function expiryBadge(expiresAt) {
+    if (!expiresAt) return '<span class="badge badge-muted">永不过期</span>';
+    const timestamp = new Date(expiresAt).getTime();
+    if (Number.isNaN(timestamp)) return `<span class="nowrap">${esc(formatTime(expiresAt))}</span>`;
+    const expired = timestamp <= Date.now();
+    return `<span class="badge ${expired ? 'badge-expired' : 'badge-success'}">${expired ? '已过期' : '有效'}</span> <span class="nowrap">${esc(formatTime(expiresAt))}</span>`;
+  }
+
+  function readOptionalExpiry(id) {
+    const raw = valueOf(id).trim();
+    if (!raw) return { value: null };
+    const date = new Date(raw);
+    if (Number.isNaN(date.getTime())) return { error: '过期时间格式无效' };
+    if (date.getTime() <= Date.now()) return { error: '过期时间必须晚于当前时间' };
+    return { value: date.toISOString() };
+  }
+
   // ---------------------------------------------------------------------------
   // Rendering: shell and pages
   // ---------------------------------------------------------------------------
@@ -1188,6 +1205,7 @@
           </td>
           <td><code class="key-hint">${esc(key.key_hint || '—')}</code></td>
           <td><div class="config-summary">${esc(summarizeAllowedChannels(key.allowed_channels))}</div></td>
+          <td class="nowrap">${expiryBadge(key.expires_at)}</td>
           <td class="nowrap">${esc(formatTime(key.created_at))}</td>
           <td class="cell-actions">
             <button class="btn btn-sm btn-danger-ghost" type="button" data-action="delete-send-key" data-id="${esc(key.id)}" ${state.sendKeysLoading ? 'disabled' : ''}>删除</button>
@@ -1203,6 +1221,7 @@
                 <th>名称</th>
                 <th>密钥提示</th>
                 <th>允许渠道</th>
+                <th>有效期</th>
                 <th>创建时间</th>
                 <th></th>
               </tr>
@@ -1247,6 +1266,7 @@
             <div class="cell-sub mono">${esc(truncate(key.id, 18))}</div>
           </td>
           <td><code class="key-hint">${esc(key.key_hint || '—')}</code></td>
+          <td class="nowrap">${expiryBadge(key.expires_at)}</td>
           <td class="nowrap">${esc(formatTime(key.created_at))}</td>
           <td class="cell-actions">
             <button class="btn btn-sm btn-danger-ghost" type="button" data-action="delete-admin-key" data-id="${esc(key.id)}" ${state.adminKeysLoading ? 'disabled' : ''}>删除</button>
@@ -1261,6 +1281,7 @@
               <tr>
                 <th>名称</th>
                 <th>密钥提示</th>
+                <th>有效期</th>
                 <th>创建时间</th>
                 <th></th>
               </tr>
@@ -1551,6 +1572,11 @@
               <p class="hint">用于识别调用方；名称唯一，不能重复。</p>
             </div>
             <div class="field">
+              <label for="send-key-expires">过期时间（可选）</label>
+              <input id="send-key-expires" type="datetime-local">
+              <p class="hint">留空表示永不过期；按浏览器本地时区选择，保存为 UTC 时间。到期后该密钥请求返回 401，密钥记录仍保留供管理员查看或删除。</p>
+            </div>
+            <div class="field">
               <label>允许的渠道（可选）</label>
               <div class="channel-picker scrollable">${channelOptions}</div>
               <p class="hint">不勾选表示允许所有启用渠道；勾选后该密钥只能投递到选中的渠道，并且只能用其查询可用渠道。</p>
@@ -1584,7 +1610,7 @@
             <div class="field">
               <label>发送密钥</label>
               <pre class="code-block key-secret">${esc(created.api_key)}</pre>
-              <p class="hint">允许的渠道：${esc(summarizeAllowedChannels(created.allowed_channels))}</p>
+              <p class="hint">允许的渠道：${esc(summarizeAllowedChannels(created.allowed_channels))} · 有效期：${created.expires_at ? esc(formatTime(created.expires_at)) : '永不过期'}</p>
             </div>
             <div class="form-actions">
               <button class="btn btn-ghost" type="button" data-action="close-modal">我已保存，关闭</button>
@@ -1611,6 +1637,11 @@
               <label for="admin-key-name">名称</label>
               <input id="admin-key-name" type="text" maxlength="100" placeholder="例如：部署脚本" required>
               <p class="hint">用于识别调用方；名称唯一，不能重复。</p>
+            </div>
+            <div class="field">
+              <label for="admin-key-expires">过期时间（可选）</label>
+              <input id="admin-key-expires" type="datetime-local">
+              <p class="hint">留空表示永不过期；按浏览器本地时区选择，保存为 UTC 时间。到期后该密钥请求返回 401，密钥记录仍保留供管理员查看或删除。</p>
             </div>
             <div class="form-error" id="admin-key-error" ${editor.error ? '' : 'hidden'}>${esc(editor.error)}</div>
             <div class="form-actions">
@@ -1641,6 +1672,7 @@
             <div class="field">
               <label>管理员密钥</label>
               <pre class="code-block key-secret">${esc(created.api_key)}</pre>
+              <p class="hint">有效期：${created.expires_at ? esc(formatTime(created.expires_at)) : '永不过期'}</p>
             </div>
             <div class="form-actions">
               <button class="btn btn-ghost" type="button" data-action="close-modal">我已保存，关闭</button>
@@ -1908,13 +1940,20 @@
     }
     const allowedChannels = Array.from(form.querySelectorAll('input[name="send-key-channel"]:checked'))
       .map((input) => input.value);
+    const expiry = readOptionalExpiry('send-key-expires');
+    if (expiry.error) {
+      showFormError('send-key-error', expiry.error);
+      return;
+    }
+    const body = { name, allowed_channels: allowedChannels };
+    if (expiry.value) body.expires_at = expiry.value;
     const button = form.querySelector('button[type="submit"]');
     setButtonLoading(button, true, '创建中…');
     showFormError('send-key-error', '');
     try {
       const created = await apiRequest('/send-keys', {
         method: 'POST',
-        body: { name, allowed_channels: allowedChannels },
+        body,
       });
       openNewSendKey(created);
       showToast('发送密钥已创建，请立即复制保存', 'success');
@@ -1953,13 +1992,20 @@
       showFormError('admin-key-error', '请输入管理员密钥名称');
       return;
     }
+    const expiry = readOptionalExpiry('admin-key-expires');
+    if (expiry.error) {
+      showFormError('admin-key-error', expiry.error);
+      return;
+    }
+    const body = { name };
+    if (expiry.value) body.expires_at = expiry.value;
     const button = form.querySelector('button[type="submit"]');
     setButtonLoading(button, true, '创建中…');
     showFormError('admin-key-error', '');
     try {
       const created = await apiRequest('/admin-keys', {
         method: 'POST',
-        body: { name },
+        body,
       });
       openNewAdminKey(created);
       showToast('管理员密钥已创建，请立即复制保存', 'success');

@@ -50,7 +50,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 
 `must_change_password=true` 的会话只能访问 `GET /session`、`POST /session/password` 和 `DELETE /session`，访问其他接口返回 `403 password_change_required`。如果同时提供 `X-API-Key` / `Authorization` 和会话 Cookie，API Key 必须有效，不会回退到 Cookie 会话。
 
-未提供有效凭据或密钥错误返回 `401`；会话校验失败、CSRF 校验失败返回 `403`。
+未提供有效凭据、密钥错误、密钥已删除或密钥已过期返回 `401`；会话校验失败、CSRF 校验失败返回 `403`。
 
 ## 通用约定
 
@@ -197,13 +197,16 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
   "id": "0199c0c0-...",
   "name": "部署脚本",
   "key_hint": "nh_admin_…a1b2",
+  "expires_at": "2027-01-01T00:00:00Z",
   "created_at": "2026-12-16T08:00:00Z"
 }
 ```
 
 - `name` 必填且唯一，最长 100 个字符
+- `expires_at` 可选：RFC 3339 时间且必须晚于创建时的当前时间；省略或 `null` 表示永不过期，响应中为 `null` 或时间字符串
 - 完整管理员密钥格式为 `nh_admin_<随机值>`，只在创建响应中返回一次；数据库只保存 SHA-256 摘要和非敏感提示 `key_hint`
-- 管理员密钥拥有完整管理权限；删除后使用该密钥的后续请求立即返回 `401`
+- 管理员密钥拥有完整管理权限；到期或删除后使用该密钥的后续请求立即返回 `401`
+- 过期密钥不会自动从列表删除，仍可查看和删除；删除过期密钥不影响已有通知记录
 
 ### `GET /admin-keys`
 
@@ -216,7 +219,10 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 ### `POST /admin-keys`
 
 ```json
-{"name": "部署脚本"}
+{
+  "name": "部署脚本",
+  "expires_at": "2027-01-01T00:00:00Z"
+}
 ```
 
 成功返回 `201 Created`：
@@ -226,12 +232,13 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
   "id": "0199c0c0-...",
   "name": "部署脚本",
   "key_hint": "nh_admin_…a1b2",
+  "expires_at": "2027-01-01T00:00:00Z",
   "created_at": "2026-12-16T08:00:00Z",
   "api_key": "nh_admin_<完整密钥，仅此一次返回>"
 }
 ```
 
-- 名称重复返回 `409`；请求体校验失败返回 `400`
+- 名称重复返回 `409`；`expires_at` 格式非 RFC 3339 或不在未来返回 `400`；其他请求体校验失败返回 `400`
 - 审计日志记录创建事件、密钥 ID 和名称，不记录完整密钥或摘要
 
 ### `DELETE /admin-keys/{id}`
@@ -250,14 +257,17 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
   "name": "支付系统",
   "key_hint": "nh_send_…a1b2",
   "allowed_channels": ["0199c0a1-..."],
+  "expires_at": "2027-01-01T00:00:00Z",
   "created_at": "2026-12-16T08:00:00Z"
 }
 ```
 
 - `name` 必填且唯一，最长 100 个字符
 - `allowed_channels` 可省略或为空数组，表示允许所有已启用渠道；非空时按渠道 ID 或名称匹配，自动去重并忽略首尾空白；最多 100 项，不能包含空字符串或超过 200 字节的值
+- `expires_at` 可选：RFC 3339 时间且必须晚于创建时的当前时间；省略或 `null` 表示永不过期，响应中为 `null` 或时间字符串
 - 完整发送密钥格式为 `nh_send_<随机值>`，只在创建响应中返回一次；数据库只保存 SHA-256 摘要和非敏感提示 `key_hint`
-- 删除发送密钥后，使用该密钥的后续请求立即返回 `401`；已创建的通知和投递记录不受影响
+- 到期或删除发送密钥后，使用该密钥的后续请求立即返回 `401`；已创建的通知和投递记录不受影响
+- 过期发送密钥不会自动从列表删除，仍可查看和删除；重新创建的新密钥与旧密钥历史通知不自动关联
 
 ### `GET /send-keys`
 
@@ -272,7 +282,8 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 ```json
 {
   "name": "支付系统",
-  "allowed_channels": ["0199c0a1-...", "ops-webhook"]
+  "allowed_channels": ["0199c0a1-...", "ops-webhook"],
+  "expires_at": "2027-01-01T00:00:00Z"
 }
 ```
 
@@ -284,12 +295,13 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
   "name": "支付系统",
   "key_hint": "nh_send_…a1b2",
   "allowed_channels": ["0199c0a1-...", "ops-webhook"],
+  "expires_at": "2027-01-01T00:00:00Z",
   "created_at": "2026-12-16T08:00:00Z",
   "api_key": "nh_send_<完整密钥，仅此一次返回>"
 }
 ```
 
-- 名称重复返回 `409`；请求体校验失败返回 `400`
+- 名称重复返回 `409`；`expires_at` 格式非 RFC 3339 或不在未来返回 `400`；其他请求体校验失败返回 `400`
 - 审计日志记录创建事件、密钥 ID 和名称，不记录完整密钥或摘要
 
 ### `DELETE /send-keys/{id}`

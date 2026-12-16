@@ -22,13 +22,14 @@ func (s *SQLiteStore) CreateSendKey(ctx context.Context, key *model.SendKey) err
 		return fmt.Errorf("encode send key allowed channels: %w", err)
 	}
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO send_keys (id, name, key_hash, key_hint, allowed_channels, created_at)
-		VALUES (?, ?, ?, ?, ?, ?)`,
+		INSERT INTO send_keys (id, name, key_hash, key_hint, allowed_channels, expires_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		key.ID,
 		key.Name,
 		key.KeyHash,
 		key.KeyHint,
 		string(allowedJSON),
+		nullableTimestamp(key.ExpiresAt),
 		formatTimestamp(key.CreatedAt),
 	)
 	return mapConstraintError(err)
@@ -37,7 +38,7 @@ func (s *SQLiteStore) CreateSendKey(ctx context.Context, key *model.SendKey) err
 // GetSendKeyByHash fetches a managed send key by its SHA-256 hash.
 func (s *SQLiteStore) GetSendKeyByHash(ctx context.Context, hash string) (*model.SendKey, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, key_hash, key_hint, allowed_channels, created_at
+		SELECT id, name, key_hash, key_hint, allowed_channels, expires_at, created_at
 		FROM send_keys WHERE key_hash = ?`, hash)
 	key, err := scanSendKey(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -52,7 +53,7 @@ func (s *SQLiteStore) GetSendKeyByHash(ctx context.Context, hash string) (*model
 // ListSendKeys returns all managed send keys ordered by name.
 func (s *SQLiteStore) ListSendKeys(ctx context.Context) ([]model.SendKey, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, key_hash, key_hint, allowed_channels, created_at
+		SELECT id, name, key_hash, key_hint, allowed_channels, expires_at, created_at
 		FROM send_keys ORDER BY name`)
 	if err != nil {
 		return nil, fmt.Errorf("list send keys: %w", err)
@@ -93,6 +94,7 @@ func scanSendKey(scanner interface{ Scan(dest ...any) error }) (*model.SendKey, 
 	var (
 		key           model.SendKey
 		allowedString string
+		expiresAt     sql.NullString
 		createdAt     string
 	)
 	if err := scanner.Scan(
@@ -101,6 +103,7 @@ func scanSendKey(scanner interface{ Scan(dest ...any) error }) (*model.SendKey, 
 		&key.KeyHash,
 		&key.KeyHint,
 		&allowedString,
+		&expiresAt,
 		&createdAt,
 	); err != nil {
 		return nil, err
@@ -111,6 +114,7 @@ func scanSendKey(scanner interface{ Scan(dest ...any) error }) (*model.SendKey, 
 	if key.AllowedChannels == nil {
 		key.AllowedChannels = []string{}
 	}
+	key.ExpiresAt = parseOptionalTimestamp(expiresAt)
 	key.CreatedAt = parseTimestamp(createdAt)
 	return &key, nil
 }

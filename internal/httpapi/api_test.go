@@ -1134,6 +1134,143 @@ func TestAdminKeyManagementAndPermissions(t *testing.T) {
 	}
 }
 
+func TestKeyExpiryValidationAndEnforcement(t *testing.T) {
+	api := newTestAPI(t)
+	future := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Second)
+	past := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+
+	resp, data := api.do(http.MethodPost, "/api/v1/admin-keys", map[string]any{
+		"name":       "future-admin",
+		"expires_at": future.Format(time.RFC3339),
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create expiring admin key status = %d, body = %s", resp.StatusCode, data)
+	}
+	createdAdmin := decode[struct {
+		ID        string     `json:"id"`
+		APIKey    string     `json:"api_key"`
+		ExpiresAt *time.Time `json:"expires_at"`
+	}](t, data)
+	if createdAdmin.ID == "" || createdAdmin.APIKey == "" || createdAdmin.ExpiresAt == nil || !createdAdmin.ExpiresAt.Equal(future) {
+		t.Fatalf("created expiring admin key fields invalid: id=%t key=%t expires=%v", createdAdmin.ID != "", createdAdmin.APIKey != "", createdAdmin.ExpiresAt)
+	}
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/channels", nil, createdAdmin.APIKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("valid unexpired admin key status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/admin-keys", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list admin keys status = %d, body = %s", resp.StatusCode, data)
+	}
+	foundExpiry := false
+	for _, item := range decode[struct {
+		Items []struct {
+			ID        string     `json:"id"`
+			ExpiresAt *time.Time `json:"expires_at"`
+		} `json:"items"`
+	}](t, data).Items {
+		if item.ID == createdAdmin.ID && item.ExpiresAt != nil && item.ExpiresAt.Equal(future) {
+			foundExpiry = true
+		}
+	}
+	if !foundExpiry {
+		t.Fatalf("admin key list missing expires_at for %s: %s", createdAdmin.ID, data)
+	}
+
+	resp, data = api.do(http.MethodPost, "/api/v1/admin-keys", map[string]any{"name": "no-expiry-admin"})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create non-expiring admin key status = %d, body = %s", resp.StatusCode, data)
+	}
+	if got := decode[struct {
+		ExpiresAt *time.Time `json:"expires_at"`
+	}](t, data).ExpiresAt; got != nil {
+		t.Fatalf("non-expiring admin key ExpiresAt = %v, want nil", got)
+	}
+
+	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
+		"name":       "future-send",
+		"expires_at": future.Format(time.RFC3339),
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create expiring send key status = %d, body = %s", resp.StatusCode, data)
+	}
+	createdSend := decode[struct {
+		ID        string     `json:"id"`
+		APIKey    string     `json:"api_key"`
+		ExpiresAt *time.Time `json:"expires_at"`
+	}](t, data)
+	if createdSend.ID == "" || createdSend.APIKey == "" || createdSend.ExpiresAt == nil || !createdSend.ExpiresAt.Equal(future) {
+		t.Fatal("created expiring send key fields invalid")
+	}
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, createdSend.APIKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("valid unexpired send key status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/send-keys", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list send keys status = %d, body = %s", resp.StatusCode, data)
+	}
+	foundSendExpiry := false
+	for _, item := range decode[struct {
+		Items []struct {
+			ID        string     `json:"id"`
+			ExpiresAt *time.Time `json:"expires_at"`
+		} `json:"items"`
+	}](t, data).Items {
+		if item.ID == createdSend.ID && item.ExpiresAt != nil && item.ExpiresAt.Equal(future) {
+			foundSendExpiry = true
+		}
+	}
+	if !foundSendExpiry {
+		t.Fatalf("send key list missing expires_at for %s: %s", createdSend.ID, data)
+	}
+
+	for _, tc := range []struct {
+		path    string
+		body    map[string]any
+		wantMsg string
+	}{
+		{"/api/v1/admin-keys", map[string]any{"name": "bad-admin", "expires_at": "not-a-time"}, "RFC 3339"},
+		{"/api/v1/admin-keys", map[string]any{"name": "past-admin", "expires_at": past.Format(time.RFC3339)}, "future"},
+		{"/api/v1/send-keys", map[string]any{"name": "bad-send", "expires_at": "not-a-time"}, "RFC 3339"},
+		{"/api/v1/send-keys", map[string]any{"name": "past-send", "expires_at": past.Format(time.RFC3339)}, "future"},
+	} {
+		resp, data = api.do(http.MethodPost, tc.path, tc.body)
+		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(data), tc.wantMsg) {
+			t.Fatalf("POST %s body=%v status = %d, body = %s; want 400 containing %q", tc.path, tc.body, resp.StatusCode, data, tc.wantMsg)
+		}
+	}
+
+	now := time.Now().UTC()
+	expiredAdminSecret := "expired-admin-secret"
+	adminSum := sha256.Sum256([]byte(expiredAdminSecret))
+	if err := api.st.CreateAdminKey(t.Context(), &model.AdminKey{
+		ID: "expired-admin-key", Name: "expired-admin-key",
+		KeyHash: hex.EncodeToString(adminSum[:]), KeyHint: "nh_admin_…test",
+		ExpiresAt: &past, CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed expired admin key: %v", err)
+	}
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/channels", nil, expiredAdminSecret)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expired admin key status = %d, want 401, body = %s", resp.StatusCode, data)
+	}
+
+	expiredSendSecret := "expired-send-secret"
+	sendSum := sha256.Sum256([]byte(expiredSendSecret))
+	if err := api.st.CreateSendKey(t.Context(), &model.SendKey{
+		ID: "expired-send-key", Name: "expired-send-key",
+		KeyHash: hex.EncodeToString(sendSum[:]), KeyHint: "nh_send_…test",
+		AllowedChannels: []string{}, ExpiresAt: &past, CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed expired send key: %v", err)
+	}
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, expiredSendSecret)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expired send key status = %d, want 401, body = %s", resp.StatusCode, data)
+	}
+}
+
 func TestSendKeyManagementAndAuthentication(t *testing.T) {
 	api := newTestAPI(t)
 

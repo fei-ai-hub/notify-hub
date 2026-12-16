@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"notify-hub/internal/model"
 	"notify-hub/internal/service"
 	"notify-hub/internal/store"
 )
@@ -85,5 +86,49 @@ func TestSendKeyLifecycleAndHashing(t *testing.T) {
 	}
 	if err := svc.DeleteSendKey(ctx, created.ID); !errors.Is(err, service.ErrSendKeyNotFound) {
 		t.Fatalf("DeleteSendKey(deleted) error = %v, want ErrSendKeyNotFound", err)
+	}
+}
+
+func TestSendKeyExpiration(t *testing.T) {
+	svc, st := newTestService(t, 2*time.Second)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	future := now.Add(time.Hour).Truncate(time.Microsecond)
+
+	created, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{
+		Name:      "expiring",
+		ExpiresAt: &future,
+	})
+	if err != nil {
+		t.Fatalf("CreateSendKey(expiring) error = %v", err)
+	}
+	if created.ExpiresAt == nil || !created.ExpiresAt.Equal(future) {
+		t.Fatalf("ExpiresAt = %v, want %v", created.ExpiresAt, future)
+	}
+	items, err := svc.ListSendKeys(ctx)
+	if err != nil || len(items) != 1 || items[0].ExpiresAt == nil || !items[0].ExpiresAt.Equal(future) {
+		t.Fatalf("ListSendKeys() = %+v, err = %v", items, err)
+	}
+
+	past := now.Add(-time.Minute)
+	if _, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{Name: "expired", ExpiresAt: &past}); !errors.Is(err, service.ErrInvalidInput) {
+		t.Fatalf("CreateSendKey(past expiry) error = %v, want ErrInvalidInput", err)
+	}
+
+	secret := "expired-send-secret"
+	sum := sha256.Sum256([]byte(secret))
+	if err := st.CreateSendKey(ctx, &model.SendKey{
+		ID:              "snd_expired",
+		Name:            "expired-seeded",
+		KeyHash:         hex.EncodeToString(sum[:]),
+		KeyHint:         "nh_send_…test",
+		AllowedChannels: []string{},
+		ExpiresAt:       &past,
+		CreatedAt:       now,
+	}); err != nil {
+		t.Fatalf("seed expired send key: %v", err)
+	}
+	if _, err := svc.FindSendKeyByHash(ctx, hex.EncodeToString(sum[:])); !errors.Is(err, service.ErrSendKeyNotFound) {
+		t.Fatalf("FindSendKeyByHash(expired) error = %v, want ErrSendKeyNotFound", err)
 	}
 }

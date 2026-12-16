@@ -809,6 +809,11 @@ textarea:disabled {
   color: var(--success);
 }
 
+.badge-expired {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
 .badge-status.status-processing {
   background: #dbeafe;
   color: #1d4ed8;

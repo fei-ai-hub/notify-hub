@@ -126,22 +126,24 @@ type Sender struct {
 // notifications and query its available channels. Only the SHA-256 hash of the
 // secret is persisted; KeyHint is a non-sensitive display fragment.
 type SendKey struct {
-	ID              string    `json:"id"`
-	Name            string    `json:"name"`
-	KeyHash         string    `json:"-"`
-	KeyHint         string    `json:"key_hint"`
-	AllowedChannels []string  `json:"allowed_channels"`
-	CreatedAt       time.Time `json:"created_at"`
+	ID              string     `json:"id"`
+	Name            string     `json:"name"`
+	KeyHash         string     `json:"-"`
+	KeyHint         string     `json:"key_hint"`
+	AllowedChannels []string   `json:"allowed_channels"`
+	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
 }
 
 // AdminKey is an API key managed through the admin UI/API that grants full
 // administrator API access. Only the SHA-256 hash of the secret is persisted.
 type AdminKey struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	KeyHash   string    `json:"-"`
-	KeyHint   string    `json:"key_hint"`
-	CreatedAt time.Time `json:"created_at"`
+	ID        string     `json:"id"`
+	Name      string     `json:"name"`
+	KeyHash   string     `json:"-"`
+	KeyHint   string     `json:"key_hint"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
 }
 
 // User is the persisted Web UI administrator credential. The password hash is

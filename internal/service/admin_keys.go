@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"notify-hub/internal/model"
@@ -18,6 +19,12 @@ const (
 	maxAdminKeyNameRunes = 100
 )
 
+// AdminKeyInput describes a new managed administrator API key.
+type AdminKeyInput struct {
+	Name      string
+	ExpiresAt *time.Time
+}
+
 // ListAdminKeys returns all managed administrator API keys without secrets.
 func (s *Service) ListAdminKeys(ctx context.Context) ([]model.AdminKey, error) {
 	return s.store.ListAdminKeys(ctx)
@@ -25,25 +32,30 @@ func (s *Service) ListAdminKeys(ctx context.Context) ([]model.AdminKey, error) {
 
 // CreateAdminKey generates a new administrator API key. The plaintext key is
 // returned once and only its SHA-256 hash is persisted.
-func (s *Service) CreateAdminKey(ctx context.Context, rawName string) (*model.AdminKey, string, error) {
-	name := strings.TrimSpace(rawName)
+func (s *Service) CreateAdminKey(ctx context.Context, in AdminKeyInput) (*model.AdminKey, string, error) {
+	name := strings.TrimSpace(in.Name)
 	if name == "" {
 		return nil, "", fmt.Errorf("%w: admin key name is required", ErrInvalidInput)
 	}
 	if utf8.RuneCountInString(name) > maxAdminKeyNameRunes {
 		return nil, "", fmt.Errorf("%w: admin key name must be at most %d characters", ErrInvalidInput, maxAdminKeyNameRunes)
 	}
+	now := s.now().UTC()
+	expiresAt, err := normalizeKeyExpiry(in.ExpiresAt, now)
+	if err != nil {
+		return nil, "", err
+	}
 	plaintext, err := generateAPIKey(adminKeyPrefix)
 	if err != nil {
 		return nil, "", fmt.Errorf("generate admin key: %w", err)
 	}
 	sum := sha256.Sum256([]byte(plaintext))
-	now := s.now().UTC()
 	key := &model.AdminKey{
 		ID:        newID(),
 		Name:      name,
 		KeyHash:   hex.EncodeToString(sum[:]),
 		KeyHint:   adminKeyPrefix + "…" + plaintext[len(plaintext)-4:],
+		ExpiresAt: expiresAt,
 		CreatedAt: now,
 	}
 	if err := s.store.CreateAdminKey(ctx, key); err != nil {
@@ -72,6 +84,9 @@ func (s *Service) FindAdminKeyByHash(ctx context.Context, hash string) (*model.A
 	}
 	if err != nil {
 		return nil, fmt.Errorf("find admin key: %w", err)
+	}
+	if keyExpired(key.ExpiresAt, s.now()) {
+		return nil, ErrAdminKeyNotFound
 	}
 	return key, nil
 }

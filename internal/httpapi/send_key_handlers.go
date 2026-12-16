@@ -11,20 +11,22 @@ import (
 )
 
 type sendKeyView struct {
-	ID              string    `json:"id"`
-	Name            string    `json:"name"`
-	KeyHint         string    `json:"key_hint"`
-	AllowedChannels []string  `json:"allowed_channels"`
-	CreatedAt       time.Time `json:"created_at"`
+	ID              string     `json:"id"`
+	Name            string     `json:"name"`
+	KeyHint         string     `json:"key_hint"`
+	AllowedChannels []string   `json:"allowed_channels"`
+	ExpiresAt       *time.Time `json:"expires_at"`
+	CreatedAt       time.Time  `json:"created_at"`
 }
 
 type createdSendKeyView struct {
-	ID              string    `json:"id"`
-	Name            string    `json:"name"`
-	KeyHint         string    `json:"key_hint"`
-	AllowedChannels []string  `json:"allowed_channels"`
-	CreatedAt       time.Time `json:"created_at"`
-	APIKey          string    `json:"api_key"`
+	ID              string     `json:"id"`
+	Name            string     `json:"name"`
+	KeyHint         string     `json:"key_hint"`
+	AllowedChannels []string   `json:"allowed_channels"`
+	ExpiresAt       *time.Time `json:"expires_at"`
+	CreatedAt       time.Time  `json:"created_at"`
+	APIKey          string     `json:"api_key"`
 }
 
 func newSendKeyView(value *model.SendKey) sendKeyView {
@@ -37,6 +39,7 @@ func newSendKeyView(value *model.SendKey) sendKeyView {
 		Name:            value.Name,
 		KeyHint:         value.KeyHint,
 		AllowedChannels: allowed,
+		ExpiresAt:       value.ExpiresAt,
 		CreatedAt:       value.CreatedAt,
 	}
 }
@@ -48,6 +51,7 @@ func newCreatedSendKeyView(value *model.SendKey, apiKey string) createdSendKeyVi
 		Name:            view.Name,
 		KeyHint:         view.KeyHint,
 		AllowedChannels: view.AllowedChannels,
+		ExpiresAt:       view.ExpiresAt,
 		CreatedAt:       view.CreatedAt,
 		APIKey:          apiKey,
 	}
@@ -70,14 +74,21 @@ func (h *Handlers) createSendKey(c *gin.Context) {
 	var req struct {
 		Name            string   `json:"name"`
 		AllowedChannels []string `json:"allowed_channels"`
+		ExpiresAt       *string  `json:"expires_at"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeBindError(c, err)
 		return
 	}
+	expiresAt, err := parseOptionalExpiresAt(req.ExpiresAt)
+	if err != nil {
+		badRequest(c, err.Error())
+		return
+	}
 	created, apiKey, err := h.service.CreateSendKey(c.Request.Context(), service.SendKeyInput{
 		Name:            req.Name,
 		AllowedChannels: req.AllowedChannels,
+		ExpiresAt:       expiresAt,
 	})
 	if err != nil {
 		h.serviceError(c, err)
