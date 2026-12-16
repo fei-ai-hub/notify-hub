@@ -14,8 +14,6 @@ import (
 )
 
 const (
-	minAPIKeyLength = 32
-
 	// DefaultAdminUsername is the initial Web UI username.
 	DefaultAdminUsername = "admin"
 	// DefaultAdminPassword is the initial Web UI password. It is only a
@@ -31,7 +29,6 @@ const (
 type Config struct {
 	HTTPAddr        string
 	DBPath          string
-	AdminAPIKey     string
 	LogLevel        slog.Level
 	LogFormat       string
 	ShutdownTimeout time.Duration
@@ -59,17 +56,6 @@ type Config struct {
 
 // Load reads configuration from environment variables and applies defaults.
 func Load() (Config, error) {
-	adminKey, adminKeySource, err := loadAdminKey()
-	if err != nil {
-		return Config{}, err
-	}
-	if adminKey == "" {
-		return Config{}, fmt.Errorf("NOTIFY_API_KEY or NOTIFY_ADMIN_API_KEY must be set")
-	}
-	if len(adminKey) < minAPIKeyLength {
-		return Config{}, fmt.Errorf("%s must be at least %d characters", adminKeySource, minAPIKeyLength)
-	}
-
 	secretKeyRaw, err := loadSecret("NOTIFY_SECRET_KEY")
 	if err != nil {
 		return Config{}, err
@@ -114,7 +100,6 @@ func Load() (Config, error) {
 	cfg := Config{
 		HTTPAddr:                  strings.TrimSpace(getenv("NOTIFY_HTTP_ADDR", ":8080")),
 		DBPath:                    strings.TrimSpace(getenv("NOTIFY_DB_PATH", "./data/notify-hub.db")),
-		AdminAPIKey:               adminKey,
 		SecretKey:                 secretKey,
 		LogFormat:                 strings.ToLower(strings.TrimSpace(getenv("NOTIFY_LOG_FORMAT", "text"))),
 		AdminUsername:             adminUsername,
@@ -268,23 +253,6 @@ func parseTrustedProxies(raw string) ([]string, error) {
 		proxies = append(proxies, entry)
 	}
 	return proxies, nil
-}
-
-// loadAdminKey resolves the administrator key, preferring
-// NOTIFY_ADMIN_API_KEY over NOTIFY_API_KEY. Both support the *_FILE form.
-func loadAdminKey() (string, string, error) {
-	key, err := loadSecret("NOTIFY_ADMIN_API_KEY")
-	if err != nil {
-		return "", "", err
-	}
-	if key != "" {
-		return key, "NOTIFY_ADMIN_API_KEY", nil
-	}
-	key, err = loadSecret("NOTIFY_API_KEY")
-	if err != nil {
-		return "", "", err
-	}
-	return key, "NOTIFY_API_KEY", nil
 }
 
 // loadSecret reads a secret from NAME or NAME_FILE. Setting both is an error

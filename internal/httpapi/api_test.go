@@ -37,7 +37,26 @@ type testAPI struct {
 
 func newTestAPI(t *testing.T) *testAPI {
 	t.Helper()
-	return newTestAPIWithConfig(t, config.Config{AdminAPIKey: testAPIKey})
+	return newTestAPIWithConfig(t, config.Config{})
+}
+
+func newTestAPIWithoutAdminKey(t *testing.T, cfg config.Config) *testAPI {
+	t.Helper()
+	return newTestAPIOptions(t, cfg, false)
+}
+
+func seedTestAdminKey(t *testing.T, st *store.SQLiteStore, secret string) {
+	t.Helper()
+	sum := sha256.Sum256([]byte(secret))
+	if err := st.CreateAdminKey(t.Context(), &model.AdminKey{
+		ID:        "seeded-test-admin-key",
+		Name:      "seeded-test-admin",
+		KeyHash:   hex.EncodeToString(sum[:]),
+		KeyHint:   "nh_admin_…test",
+		CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed admin key: %v", err)
+	}
 }
 
 func newTestCredentials(t *testing.T, st *store.SQLiteStore, cfg config.Config) *auth.Manager {
@@ -59,6 +78,11 @@ func newTestCredentials(t *testing.T, st *store.SQLiteStore, cfg config.Config) 
 
 func newTestAPIWithConfig(t *testing.T, cfg config.Config) *testAPI {
 	t.Helper()
+	return newTestAPIOptions(t, cfg, true)
+}
+
+func newTestAPIOptions(t *testing.T, cfg config.Config, seedAdminKey bool) *testAPI {
+	t.Helper()
 
 	st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "api.db"), testStoreKey)
 	if err != nil {
@@ -69,6 +93,9 @@ func newTestAPIWithConfig(t *testing.T, cfg config.Config) *testAPI {
 			t.Errorf("close store: %v", err)
 		}
 	})
+	if seedAdminKey {
+		seedTestAdminKey(t, st, testAPIKey)
+	}
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	svc := service.New(st, channel.NewRegistry(logger), logger, 5*time.Second, 0)
@@ -752,7 +779,6 @@ func TestSendOnlyAPIKeyPermissions(t *testing.T) {
 
 func TestRateLimitAndSecurityHeaders(t *testing.T) {
 	api := newTestAPIWithConfig(t, config.Config{
-		AdminAPIKey:    testAPIKey,
 		RateLimitRPS:   0.001,
 		RateLimitBurst: 2,
 	})
@@ -789,7 +815,6 @@ func TestRateLimitAndSecurityHeaders(t *testing.T) {
 
 func TestAuthFailureRateLimit(t *testing.T) {
 	api := newTestAPIWithConfig(t, config.Config{
-		AdminAPIKey:      testAPIKey,
 		AuthFailureLimit: 2,
 	})
 
@@ -919,6 +944,173 @@ func TestSendKeyChannelAllowlist(t *testing.T) {
 	}, sendKey)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("allowed channel status = %d, want 201, body = %s", resp.StatusCode, data)
+	}
+}
+
+func TestAdminAPIKeyDisabledByDefault(t *testing.T) {
+	api := newTestAPIWithoutAdminKey(t, config.Config{})
+
+	resp, _ := api.doWithKey(http.MethodGet, "/api/v1/channels", nil, "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated channels status = %d, want 401", resp.StatusCode)
+	}
+	resp, _ = api.doWithKey(http.MethodGet, "/api/v1/channels", nil, "any-key")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unknown key channels status = %d, want 401", resp.StatusCode)
+	}
+	resp, _ = api.doWithKey(http.MethodGet, "/api/v1/admin-keys", nil, "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated admin keys status = %d, want 401", resp.StatusCode)
+	}
+
+	client := newSessionTestClient(t)
+	resp, data := sessionRequest(t, client, http.MethodPost, api.baseURL+"/api/v1/session", map[string]string{
+		"username": "admin",
+		"password": "notify-hub",
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("web login status = %d, body = %s", resp.StatusCode, data)
+	}
+	login := decode[sessionPayload](t, data)
+	csrf := map[string]string{"X-CSRF-Token": login.CSRFToken}
+	resp, data = sessionRequest(t, client, http.MethodPost, api.baseURL+"/api/v1/session/password", map[string]string{
+		"current_password": "notify-hub",
+		"new_password":     "console-admin-password-123",
+	}, csrf)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("change password status = %d, body = %s", resp.StatusCode, data)
+	}
+	changed := decode[sessionPayload](t, data)
+	resp, data = sessionRequest(t, client, http.MethodPost, api.baseURL+"/api/v1/admin-keys", map[string]any{
+		"name": "console-admin",
+	}, map[string]string{"X-CSRF-Token": changed.CSRFToken})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create admin key via session status = %d, body = %s", resp.StatusCode, data)
+	}
+	created := decode[struct {
+		ID     string `json:"id"`
+		APIKey string `json:"api_key"`
+	}](t, data)
+	if created.ID == "" || created.APIKey == "" {
+		t.Fatalf("created admin key = %+v", created)
+	}
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/channels", nil, created.APIKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("console-created admin key status = %d, body = %s", resp.StatusCode, data)
+	}
+}
+
+func TestAdminKeyManagementAndPermissions(t *testing.T) {
+	api := newTestAPI(t)
+
+	resp, data := api.do(http.MethodPost, "/api/v1/admin-keys", map[string]any{"name": "ops-admin"})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create admin key status = %d, want 201, body = %s", resp.StatusCode, data)
+	}
+	if strings.Contains(string(data), "key_hash") {
+		t.Fatalf("create admin key response leaked key hash: %s", data)
+	}
+	created := decode[struct {
+		ID      string `json:"id"`
+		Name    string `json:"name"`
+		KeyHint string `json:"key_hint"`
+		APIKey  string `json:"api_key"`
+		Created string `json:"created_at"`
+	}](t, data)
+	if created.ID == "" || created.Name != "ops-admin" || created.APIKey == "" || created.KeyHint == "" {
+		t.Fatalf("created admin key = %+v", created)
+	}
+	if created.KeyHint == created.APIKey || !strings.HasPrefix(created.APIKey, "nh_admin_") {
+		t.Fatalf("admin key secret/hint unexpected: key=%q hint=%q", created.APIKey, created.KeyHint)
+	}
+
+	resp, data = api.do(http.MethodGet, "/api/v1/admin-keys", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list admin keys status = %d, body = %s", resp.StatusCode, data)
+	}
+	if strings.Contains(string(data), created.APIKey) || strings.Contains(string(data), "api_key") {
+		t.Fatalf("list admin keys leaked secret or api_key field: %s", data)
+	}
+	listed := decode[struct {
+		Items []struct {
+			ID      string `json:"id"`
+			Name    string `json:"name"`
+			KeyHint string `json:"key_hint"`
+		} `json:"items"`
+	}](t, data)
+	foundListed := false
+	for _, item := range listed.Items {
+		if item.ID == created.ID && item.KeyHint == created.KeyHint {
+			foundListed = true
+		}
+	}
+	if !foundListed {
+		t.Fatalf("list admin keys missing created key: %+v", listed.Items)
+	}
+
+	resp, data = api.do(http.MethodPost, "/api/v1/admin-keys", map[string]any{"name": "ops-admin"})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("duplicate admin key name status = %d, want 409, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodPost, "/api/v1/admin-keys", map[string]any{"name": " "})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty admin key name status = %d, want 400, body = %s", resp.StatusCode, data)
+	}
+
+	// The new admin key has full administrative API access.
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/channels", nil, created.APIKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin key list channels status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send-keys", nil, created.APIKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin key list send keys status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.doWithKey(http.MethodPost, "/api/v1/channels", map[string]any{
+		"name": "admin-created", "type": "log", "config": map[string]string{"level": "info"},
+	}, created.APIKey)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("admin key create channel status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.doWithKey(http.MethodPost, "/api/v1/send-keys", map[string]any{"name": "from-admin-key"}, created.APIKey)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("admin key create send key status = %d, body = %s", resp.StatusCode, data)
+	}
+	sendKey := decode[struct {
+		APIKey string `json:"api_key"`
+	}](t, data).APIKey
+	if sendKey == "" {
+		t.Fatal("admin key created send key missing api_key")
+	}
+
+	// A send key cannot manage admin keys.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodGet, "/api/v1/admin-keys", nil},
+		{http.MethodPost, "/api/v1/admin-keys", map[string]any{"name": "forbidden"}},
+		{http.MethodDelete, "/api/v1/admin-keys/" + created.ID, nil},
+	} {
+		resp, data = api.doWithKey(tc.method, tc.path, tc.body, sendKey)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s %s with send key status = %d, want 403, body = %s", tc.method, tc.path, resp.StatusCode, data)
+		}
+	}
+
+	// Deleting an admin key revokes it immediately.
+	resp, data = api.doWithKey(http.MethodDelete, "/api/v1/admin-keys/"+created.ID, nil, created.APIKey)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete admin key status = %d, want 204, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/channels", nil, created.APIKey)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("deleted admin key status = %d, want 401, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodDelete, "/api/v1/admin-keys/"+created.ID, nil)
+	if resp.StatusCode != http.StatusNotFound || errorCode(t, data) != "admin_key_not_found" {
+		t.Fatalf("delete missing admin key = %d %s", resp.StatusCode, data)
 	}
 }
 
@@ -1093,7 +1285,6 @@ func TestSendKeyManagementAndAuthentication(t *testing.T) {
 
 func TestSendKeysHaveIndependentRateLimits(t *testing.T) {
 	api := newTestAPIWithConfig(t, config.Config{
-		AdminAPIKey:    testAPIKey,
 		RateLimitRPS:   0.001,
 		RateLimitBurst: 1,
 	})

@@ -17,7 +17,7 @@ import (
 
 const (
 	sendKeyPrefix              = "nh_send_"
-	sendKeyRandomBytes         = 32
+	apiKeyRandomBytes          = 32
 	maxSendKeyNameRunes        = 100
 	maxSendKeyAllowedChannels  = 100
 	maxSendKeyAllowedValueSize = 200
@@ -48,7 +48,7 @@ func (s *Service) CreateSendKey(ctx context.Context, in SendKeyInput) (*model.Se
 	if err != nil {
 		return nil, "", err
 	}
-	plaintext, err := generateSendKey()
+	plaintext, err := generateAPIKey(sendKeyPrefix)
 	if err != nil {
 		return nil, "", fmt.Errorf("generate send key: %w", err)
 	}
@@ -115,10 +115,10 @@ func normalizeSendKeyAllowedChannels(raw []string) ([]string, error) {
 	return normalized, nil
 }
 
-func generateSendKey() (string, error) {
-	buf := make([]byte, sendKeyRandomBytes)
+func generateAPIKey(prefix string) (string, error) {
+	buf := make([]byte, apiKeyRandomBytes)
 	if _, err := rand.Read(buf); err != nil {
 		return "", err
 	}
-	return sendKeyPrefix + base64.RawURLEncoding.EncodeToString(buf), nil
+	return prefix + base64.RawURLEncoding.EncodeToString(buf), nil
 }

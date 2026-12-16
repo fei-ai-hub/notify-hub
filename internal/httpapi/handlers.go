@@ -39,6 +39,8 @@ func (h *Handlers) serviceError(c *gin.Context, err error) {
 		respondError(c, http.StatusConflict, "sender_in_use", err.Error())
 	case errors.Is(err, service.ErrSendKeyNotFound):
 		respondError(c, http.StatusNotFound, "send_key_not_found", "send key not found")
+	case errors.Is(err, service.ErrAdminKeyNotFound):
+		respondError(c, http.StatusNotFound, "admin_key_not_found", "admin key not found")
 	case errors.Is(err, store.ErrNotFound):
 		respondError(c, http.StatusNotFound, "not_found", "resource not found")
 	case errors.Is(err, service.ErrIdempotencyConflict):

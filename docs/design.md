@@ -16,7 +16,7 @@ internal/session     浏览器会话与 CSRF token（内存）
 internal/httpapi     Gin 路由、鉴权、限流、请求体限制、指标中间件
 internal/channel     Webhook / SMTP / 日志渠道、共享发信配置校验与 SSRF 策略
 internal/service     通知编排、发信配置解析、幂等、并发投递、保留清理
-internal/store       SQLite 连接、迁移（含旧内联邮件渠道迁移、发送密钥）、查询、恢复与加密存储
+internal/store       SQLite 连接、迁移（含旧内联邮件渠道迁移、API 密钥）、查询、恢复与加密存储
 internal/secure      AES-256-GCM 加密（渠道配置密钥）
 internal/model       领域模型与状态枚举
 internal/metrics     Prometheus 指标定义
@@ -69,7 +69,7 @@ pending -> success
 ## 6. 安全边界
 
 - Web 登录：管理员用户名密码登录，首次访问使用默认密码（`admin` / `notify-hub`）并强制修改；新密码 12-72 字节，bcrypt 哈希保存在 SQLite，环境变量仅作为初始/重置密码，修改后不会被普通重启覆盖。会话使用 HttpOnly + SameSite=Strict Cookie（HTTPS 下 Secure），非安全方法要求 `X-CSRF-Token`；未改密前的会话只能访问会话端点。
-- API 鉴权：管理员 API 密钥和数据库发送密钥用于程序化客户端，使用 SHA-256 摘要和恒定时间比较；管理员密钥至少 32 字符。发送密钥仅在创建响应中返回一次完整密钥，数据库只保存 SHA-256 摘要和非敏感提示，支持按密钥配置允许渠道；删除立即吊销，审计日志不记录完整密钥或摘要。
+- API 鉴权：管理员 API 密钥和发送密钥都保存在数据库中，使用 SHA-256 摘要和恒定时间比较；管理员密钥默认关闭（初始无管理员密钥），需要时由管理员会话在管理台创建。两类密钥都只在创建响应中返回一次完整密钥，数据库只保存 SHA-256 摘要和非敏感提示；发送密钥支持按密钥配置允许渠道；删除立即吊销，审计日志不记录完整密钥或摘要。
 - 限流：鉴权通过后按凭据使用令牌桶（管理员凭据共享一个桶，每个发送密钥独立一个桶）；鉴权失败按客户端 IP 单独计数。
 - 请求体：`/api/v1` 限制 1 MiB，并拒绝未知 JSON 字段。
 - 发送授权：`POST /notifications` 的 `channels` 必填且必须显式指定至少一个渠道，不会隐式广播；`GET /send/channels` 只返回当前密钥可投递的启用渠道（`id`/`name`/`type`，不含配置），发送密钥受各自的 `allowed_channels` 限制。
@@ -83,7 +83,7 @@ pending -> success
 
 - `/healthz`：进程存活，无需鉴权。
 - `/readyz`：SQLite 可 ping，无需鉴权，Compose healthcheck 使用。
-- `/metrics`：Prometheus 格式，需要管理员密钥，不经过业务限流。
+- `/metrics`：Prometheus 格式，需要管理员密钥或管理员会话，不经过业务限流。
 - 指标前缀 `notify_hub_`，包括 HTTP 请求计数/延迟、通知结果、投递结果和进行中的投递数。路由标签使用 Gin 路由模板，避免原始 URL 造成高基数。
 
 ## 8. 持久化与部署

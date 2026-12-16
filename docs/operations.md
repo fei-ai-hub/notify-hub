@@ -5,8 +5,8 @@
 - Docker Engine + Docker Compose v2
 - 能访问 `ghcr.io/fei-ai-hub/notify-hub`
 - 生产数据目录，例如 `/srv/notify-hub/data`
-- 至少 32 字符的 `NOTIFY_API_KEY`
 - 32 字节的 `NOTIFY_SECRET_KEY`（用于加密数据库中的渠道配置，建议用 `openssl rand -hex 32` 生成并单独备份）
+- Web 管理台登录后即可管理；管理员 API 密钥默认关闭，需要时在控制台「管理员密钥」页面按需创建
 
 生产节点**只拉取已发布镜像**，不允许 `git clone`、`docker build`、`docker compose build`、`docker compose up --build` 或调用项目构建脚本。镜像拉取失败时停止部署并原样报告错误，不得改用本地构建或其他 registry。
 
@@ -17,7 +17,6 @@
 cp .env.example .env
 chmod 600 .env
 # 编辑 .env：
-#   NOTIFY_API_KEY=<至少 32 字符的随机值>
 #   NOTIFY_SECRET_KEY=<openssl rand -hex 32 生成的 64 位十六进制>
 #   NOTIFY_DATA_DIR=/srv/notify-hub/data
 #   NOTIFY_BIND_ADDR=127.0.0.1
@@ -42,15 +41,9 @@ image: ghcr.io/fei-ai-hub/notify-hub:v0.4.0
 
 不要使用 `latest`，也不要省略 tag。
 
-## 3. 配置密钥
+## 3. 密钥配置
 
-推荐把密钥放入文件，并通过只读 bind mount 或 Docker secret 提供给容器：
-
-```dotenv
-NOTIFY_API_KEY_FILE=/run/secrets/notify_api_key
-```
-
-应用会读取文件内容并去掉首尾空白。`NOTIFY_API_KEY` 与 `NOTIFY_API_KEY_FILE` 不能同时设置，管理员密钥至少 32 字符；发送密钥通过 Web 管理台或管理员 API 创建。
+运行配置中唯一必填的密钥是渠道配置加密密钥 `NOTIFY_SECRET_KEY`（或其文件形式）。Web 管理台登录凭据也可通过环境变量设置；管理员 API 密钥和发送密钥不在环境变量中配置，统一由管理员在 Web 管理台创建，服务端只保存 SHA-256 摘要。
 
 ### 渠道配置加密密钥
 
@@ -74,6 +67,13 @@ NOTIFY_SECRET_KEY=<64 位十六进制密钥>
 - 每个邮件渠道只保存收件人列表 `to`，可单独启停、单独作为发送目标，并分别产生投递记录。
 - 升级时旧版本内联 SMTP 的邮件渠道会自动迁移：创建共享发信配置（相同配置去重），原渠道保留 ID/名称并改为引用该发信配置；旧明文和旧配置在迁移清理阶段清除。
 - 发信配置密码使用 AES-256-GCM 加密保存，API 响应隐藏为 `***`；修改发信配置立即影响所有引用渠道，仍被引用的发信配置禁止删除。
+
+### 管理员密钥管理
+
+- 管理员 API 密钥默认关闭，初始不存在任何管理员密钥；需要程序化管理 API 时，在 Web 管理台「管理员密钥」页面或管理员会话调用 `/api/v1/admin-keys` 创建。
+- 管理员密钥拥有完整管理权限，可访问渠道、发信配置、发送密钥、管理员密钥、通知记录和指标接口；请仅在确需程序化管理时创建，不要把管理员密钥分发给普通业务系统。
+- 完整密钥只在创建响应中返回一次，服务端只保存 SHA-256 摘要和 `key_hint`；删除后立即吊销，使用该密钥的请求返回 `401`。
+- 升级提示：管理员密钥不再从环境变量读取。升级到该版本后需登录 Web 管理台，按需创建管理员密钥和发送密钥；旧环境变量会被忽略，不会继续生效。
 
 ### 发送密钥管理
 
@@ -159,7 +159,7 @@ SQLite 使用 WAL 模式，运行中复制文件可能丢失未检查点的数�
 docker compose logs -f --tail=100 notify-hub
 curl http://127.0.0.1:8080/healthz
 curl http://127.0.0.1:8080/readyz
-curl -H "X-API-Key: $NOTIFY_API_KEY" http://127.0.0.1:8080/metrics
+curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
 ```
 
 浏览器访问 `http://127.0.0.1:8080/` 可使用内置 Web 管理台，使用用户名密码登录（默认 `admin` / `notify-hub`，首次登录强制改密）。
@@ -193,7 +193,8 @@ curl -H "X-API-Key: $NOTIFY_API_KEY" http://127.0.0.1:8080/metrics
 | --- | --- |
 | `docker compose pull` 返回 401/403 | 检查 GHCR 包可见性和部署节点登录凭据；不要改为本地构建 |
 | tag 不存在 | 检查 Release 是否成功、tag 是否以 `v` 开头 |
-| 容器启动即退出 | 查看日志；通常是 API Key/加密密钥缺失或格式错误，或密钥文件不可读 |
+| 容器启动即退出 | 查看日志；通常是 `NOTIFY_SECRET_KEY` 缺失或格式错误，或密钥文件不可读 |
+| 管理 API 返回 401 | 确认已在 Web 管理台「管理员密钥」创建管理员密钥且未删除；默认不存在管理员密钥 |
 | `/readyz` 返回 503 | 检查数据目录权限是否为 `10001:10001` 且可写 |
 | 容器无法写数据库 | bind mount 目录属主/权限错误；不要改成命名卷绕过 |
 | 渠道查询报解密失败 | `NOTIFY_SECRET_KEY` 与数据库加密时使用的密钥不一致；恢复原密钥，不要覆盖数据库 |

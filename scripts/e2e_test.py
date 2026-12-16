@@ -433,10 +433,40 @@ class Suite:
         status, _, body = session.request("GET", "/api/v1/channels")
         self.check("改密后会话可访问渠道接口", status == 200, f"{status} {body}")
 
+        # Admin API key is disabled by default (no admin keys exist yet).
         status, _, _ = self.client.request("GET", "/api/v1/channels", key=None)
-        self.check("无 API Key 返回 401", status == 401, str(status))
+        self.check("默认关闭管理员密钥：无 API Key 返回 401", status == 401, str(status))
         status, _, _ = self.client.request("GET", "/api/v1/channels", key="wrong-key")
-        self.check("错误 API Key 返回 401", status == 401, str(status))
+        self.check("默认关闭管理员密钥：错误 API Key 返回 401", status == 401, str(status))
+
+        # Create an administrator API key from the Web console session.
+        status, _, body = session.request(
+            "POST",
+            "/api/v1/admin-keys",
+            {"name": f"e2e-admin-{self.suffix}"},
+        )
+        admin_key = body.get("api_key") if isinstance(body, dict) else None
+        self.check(
+            "控制台创建管理员密钥返回 201 和一次性明文",
+            status == 201
+            and isinstance(admin_key, str)
+            and admin_key.startswith("nh_admin_")
+            and "key_hash" not in json.dumps(body),
+            f"{status} keys={sorted(body.keys()) if isinstance(body, dict) else type(body).__name__}",
+        )
+        self.client.api_key = admin_key
+        status, _, body = session.request("GET", "/api/v1/admin-keys")
+        admin_key_items = body.get("items", []) if isinstance(body, dict) else []
+        self.check(
+            "管理员密钥列表不返回完整密钥",
+            status == 200
+            and admin_key not in json.dumps(body)
+            and all("api_key" not in item for item in admin_key_items)
+            and any(item.get("name") == f"e2e-admin-{self.suffix}" for item in admin_key_items),
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request("GET", "/api/v1/channels")
+        self.check("管理员密钥访问渠道接口成功", status == 200, f"{status} {body}")
         status, _, body = self.client.request("GET", "/api/v1/channels", bearer=True)
         self.check("Authorization Bearer 鉴权成功", status == 200, f"{status} {body}")
 
@@ -1163,13 +1193,11 @@ def main():
     # disposable, so world-writable is acceptable here; production docs require
     # chown 10001:10001 instead.
     os.chmod(data_dir, 0o777)
-    api_key = secrets.token_hex(24)
     api_port = free_port()
     base_url = f"http://127.0.0.1:{api_port}"
     env = os.environ.copy()
     env.update(
         {
-            "NOTIFY_API_KEY": api_key,
             "NOTIFY_SECRET_KEY": secrets.token_hex(32),
             "NOTIFY_SECRET_KEY_FILE": "",
             "NOTIFY_ADMIN_USERNAME": "admin",
@@ -1199,7 +1227,7 @@ def main():
         wait_for_health(base_url, timeout=args.timeout)
 
         print("==> 运行端到端测试", flush=True)
-        client = APIClient(base_url, api_key)
+        client = APIClient(base_url, "")
         suite = Suite(client, mocks, mock_dir)
         success = suite.run()
     except subprocess.CalledProcessError as exc:

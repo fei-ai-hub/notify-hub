@@ -134,6 +134,16 @@ type SendKey struct {
 	CreatedAt       time.Time `json:"created_at"`
 }
 
+// AdminKey is an API key managed through the admin UI/API that grants full
+// administrator API access. Only the SHA-256 hash of the secret is persisted.
+type AdminKey struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	KeyHash   string    `json:"-"`
+	KeyHint   string    `json:"key_hint"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
 // User is the persisted Web UI administrator credential. The password hash is
 // stored as bcrypt; the environment-provided password is only a bootstrap or
 // reset secret.

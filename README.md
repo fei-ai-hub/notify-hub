@@ -13,7 +13,7 @@
 - 共享发信配置：多个邮件渠道可复用同一 SMTP 发送端（账号/密码只保存一份），每个收件目标作为独立邮件渠道管理
 - 发送审计：通知与每个渠道的投递结果落库，可查询、筛选、分页
 - SQLite 持久化：纯 Go 驱动，无需额外数据库；WAL 模式
-- API Key 鉴权：支持 `X-API-Key` 或 `Authorization: Bearer`，用于程序化 API 客户端
+- API Key 鉴权：管理员 API 密钥默认关闭，可在 Web 管理台「管理员密钥」按需创建/删除；发送密钥按业务系统独立创建，支持 `X-API-Key` 或 `Authorization: Bearer`
 - Web 管理台用户名密码登录：首次登录使用默认账号 `admin` / 默认密码 `notify-hub`，强制修改密码；bcrypt 哈希存储在 SQLite
 - 内置限流：管理员密钥和每个发送密钥分别限流，登录与鉴权失败按客户端 IP 限流并记录审计日志
 - 崩溃恢复：启动时自动收尾上次进程遗留的 `processing` / `pending` 记录
@@ -73,7 +73,6 @@ notify-hub/
 cp .env.example .env
 chmod 600 .env
 # 编辑 .env：
-#   NOTIFY_API_KEY=<至少 32 字符的随机值>
 #   NOTIFY_SECRET_KEY=<openssl rand -hex 32 生成的 64 位十六进制>
 #   NOTIFY_DATA_DIR=/srv/notify-hub/data
 
@@ -88,6 +87,7 @@ curl http://127.0.0.1:8080/healthz
 curl http://127.0.0.1:8080/readyz
 # 浏览器打开 http://127.0.0.1:8080/
 # 首次登录默认账号 admin / 默认密码 notify-hub，登录后强制修改密码
+# 管理员 API 密钥默认关闭；如需通过 API 管理，请在「管理员密钥」页面创建
 ```
 
 镜像在 `compose.yaml` 中固定为 `ghcr.io/fei-ai-hub/notify-hub:v0.4.0`。不要使用 `latest`，也不要省略 tag。升级只修改 tag，然后重新执行 `docker compose pull && docker compose up -d`。
@@ -97,7 +97,7 @@ curl http://127.0.0.1:8080/readyz
 创建日志渠道：
 
 ```bash
-export API_KEY='替换为 .env 中的 NOTIFY_API_KEY'
+export API_KEY='<在 Web 管理台「管理员密钥」中创建的管理员密钥>'
 
 curl -s -X POST http://127.0.0.1:8080/api/v1/channels \
   -H "X-API-Key: $API_KEY" \
@@ -229,10 +229,6 @@ curl -s http://127.0.0.1:8080/api/v1/send/channels \
 | --- | --- | --- |
 | `NOTIFY_HTTP_ADDR` | `:8080` | 容器内 HTTP 监听地址 |
 | `NOTIFY_DB_PATH` | `./data/notify-hub.db` | SQLite 文件路径；容器内为 `/data/notify-hub.db` |
-| `NOTIFY_API_KEY` | 无 | 管理员 API 密钥，必填，至少 32 字符 |
-| `NOTIFY_API_KEY_FILE` | 无 | 从文件读取管理员密钥；与 `NOTIFY_API_KEY` 不能同时设置 |
-| `NOTIFY_ADMIN_API_KEY` | 无 | 管理员密钥别名，优先级高于 `NOTIFY_API_KEY` |
-| `NOTIFY_ADMIN_API_KEY_FILE` | 无 | 从文件读取管理员密钥别名 |
 | `NOTIFY_SECRET_KEY` | 无 | 渠道配置加密密钥，必填，32 字节（64 位十六进制或 base64）；丢失后已有渠道配置无法解密 |
 | `NOTIFY_SECRET_KEY_FILE` | 无 | 从文件读取渠道配置加密密钥；与 `NOTIFY_SECRET_KEY` 不能同时设置 |
 | `NOTIFY_ADMIN_USERNAME` | `admin` | Web 管理台登录用户名 |
@@ -259,7 +255,7 @@ Compose 会读取 `.env`。容器内数据库固定为 `/data/notify-hub.db`，�
 
 > 安全提示：Web 管理台首次登录使用默认账号 `admin` / 默认密码 `notify-hub`，登录后必须立即修改密码（新密码至少 12 个字符）；修改后的 bcrypt 哈希保存在 SQLite。可通过 `NOTIFY_ADMIN_PASSWORD` / `NOTIFY_ADMIN_PASSWORD_FILE` 设置初始密码或重置已忘记的密码，重置后首次登录仍需修改。未修改默认密码前，Web 会话只能访问修改密码接口，不能操作业务接口。
 
-> 安全提示：只设置 `NOTIFY_API_KEY` 时，该密钥同时拥有渠道管理权限，可以创建任意 Webhook/Email 目标，不要把它作为业务系统发送密钥分发。若要把密钥分发给多个业务系统，请在 Web 管理台「发送密钥」中为每个系统创建独立的发送密钥，业务系统只使用发送密钥。发送密钥完整内容只在创建时显示一次，服务端只保存 SHA-256 摘要；删除后立即吊销。发送密钥只能调用 `POST /notifications` 和 `GET /send/channels`，不能查询通知列表、通知详情或管理渠道；发送接口会直接返回最终投递结果，重试时配合 `Idempotency-Key` 获取首次结果。需要查询历史记录时请使用管理员密钥。发送密钥创建时可选择允许渠道，未列出的渠道会返回 `403`。
+> 安全提示：管理员 API 密钥默认关闭，不提供默认或环境变量管理员密钥；如需程序化管理（管理渠道、发送密钥、管理员密钥或查询历史），请登录 Web 管理台后在「管理员密钥」页面创建。完整密钥只在创建时显示一次，服务端只保存 SHA-256 摘要；删除后立即吊销。请勿把管理员密钥作为业务系统发送密钥分发；若要把密钥分发给多个业务系统，请在 Web 管理台「发送密钥」中为每个系统创建独立的发送密钥。发送密钥完整内容只在创建时显示一次，服务端只保存 SHA-256 摘要；删除后立即吊销。发送密钥只能调用 `POST /notifications` 和 `GET /send/channels`，不能查询通知列表、通知详情或管理渠道；发送接口会直接返回最终投递结果，重试时配合 `Idempotency-Key` 获取首次结果。发送密钥创建时可选择允许渠道，未列出的渠道会返回 `403`。
 
 限流按管理员凭据和每个发送密钥分别计数；未通过鉴权的请求直接返回 `401`，不进入限流桶，因此无法通过伪造 API Key 消耗或撑大限流状态。同一 IP 持续失败会触发独立的鉴权失败限流（`NOTIFY_AUTH_FAILURE_LIMIT`），返回 `429`；有效密钥不会被该限制误伤。鉴权失败和发送密钥/渠道变更会写入审计日志（不含密钥和渠道配置）。只有配置了 `NOTIFY_TRUSTED_PROXIES`，服务才会采信反向代理传入的 `X-Forwarded-For`，否则访问日志使用直连地址。
 
@@ -268,12 +264,12 @@ Compose 会读取 `.env`。容器内数据库固定为 `/data/notify-hub.db`，�
 要求 Go 1.27.5 或更高版本：
 
 ```bash
-export NOTIFY_API_KEY=dev-key-at-least-32-characters-long
+export NOTIFY_SECRET_KEY="$(openssl rand -hex 32)"
 export NOTIFY_DB_PATH=./data/notify-hub.db
 make run
 ```
 
-本地启动后打开 `http://127.0.0.1:8080/`，使用默认账号 `admin` / 默认密码 `notify-hub` 登录，首次登录强制修改密码。
+本地启动后打开 `http://127.0.0.1:8080/`，使用默认账号 `admin` / 默认密码 `notify-hub` 登录，首次登录强制修改密码；管理员密钥和发送密钥可在登录后的管理台页面创建。
 
 本地 Docker 开发使用开发覆盖文件，允许从源码构建；生产 `compose.yaml` 不包含 `build:`：
 

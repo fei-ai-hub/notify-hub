@@ -31,6 +31,7 @@ const (
 )
 
 type sendKeyLookupFunc func(ctx context.Context, hash string) (*model.SendKey, error)
+type adminKeyLookupFunc func(ctx context.Context, hash string) (*model.AdminKey, error)
 
 func requestIDMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -86,21 +87,9 @@ func accessLogMiddleware(logger *slog.Logger) gin.HandlerFunc {
 	}
 }
 
-func authMiddleware(adminKey string, allowSend bool, sessions *session.Manager, authFailures *authFailureLimiter, lookupSendKey sendKeyLookupFunc, logger *slog.Logger) gin.HandlerFunc {
+func authMiddleware(allowSend bool, sessions *session.Manager, authFailures *authFailureLimiter, lookupAdminKey adminKeyLookupFunc, lookupSendKey sendKeyLookupFunc, logger *slog.Logger) gin.HandlerFunc {
 	if logger == nil {
 		logger = slog.Default()
-	}
-	if adminKey == "" && lookupSendKey == nil {
-		return func(c *gin.Context) {
-			c.Set(authScopeKey, authScopeAdmin)
-			c.Set(authRateLimitKey, authScopeAdmin)
-			c.Next()
-		}
-	}
-
-	var adminHash [sha256.Size]byte
-	if adminKey != "" {
-		adminHash = sha256.Sum256([]byte(adminKey))
 	}
 
 	return func(c *gin.Context) {
@@ -110,17 +99,29 @@ func authMiddleware(adminKey string, allowSend bool, sessions *session.Manager, 
 		provided := apiKeyFromRequest(c)
 		if provided != "" {
 			providedHash := sha256.Sum256([]byte(provided))
-			adminMatch := adminKey != "" && subtle.ConstantTimeCompare(providedHash[:], adminHash[:]) == 1
-			if adminMatch {
-				authFailures.reset(clientIP)
-				c.Set(authScopeKey, authScopeAdmin)
-				c.Set(authRateLimitKey, authScopeAdmin)
-				c.Next()
-				return
+			hash := hex.EncodeToString(providedHash[:])
+
+			if lookupAdminKey != nil {
+				key, err := lookupAdminKey(c.Request.Context(), hash)
+				if err != nil {
+					logger.Error("admin key lookup failed",
+						"client_ip", clientIP,
+						"path", c.Request.URL.Path,
+						"request_id", requestIDFrom(c),
+						"error", err)
+					respondError(c, http.StatusInternalServerError, "internal_error", "could not verify credentials")
+					return
+				}
+				if key != nil && subtle.ConstantTimeCompare([]byte(key.KeyHash), []byte(hash)) == 1 {
+					authFailures.reset(clientIP)
+					c.Set(authScopeKey, authScopeAdmin)
+					c.Set(authRateLimitKey, authScopeAdmin)
+					c.Next()
+					return
+				}
 			}
 
 			if lookupSendKey != nil {
-				hash := hex.EncodeToString(providedHash[:])
 				key, err := lookupSendKey(c.Request.Context(), hash)
 				if err != nil {
 					logger.Error("send key lookup failed",

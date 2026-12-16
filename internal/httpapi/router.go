@@ -40,8 +40,16 @@ func NewRouter(cfg config.Config, svc *service.Service, creds *auth.Manager, log
 		sessions:     sessions,
 		authFailures: authFailures,
 	}
+	var lookupAdminKey adminKeyLookupFunc
 	var lookupSendKey sendKeyLookupFunc
 	if svc != nil {
+		lookupAdminKey = func(ctx context.Context, hash string) (*model.AdminKey, error) {
+			key, err := svc.FindAdminKeyByHash(ctx, hash)
+			if errors.Is(err, service.ErrAdminKeyNotFound) {
+				return nil, nil
+			}
+			return key, err
+		}
 		lookupSendKey = func(ctx context.Context, hash string) (*model.SendKey, error) {
 			key, err := svc.FindSendKeyByHash(ctx, hash)
 			if errors.Is(err, service.ErrSendKeyNotFound) {
@@ -99,8 +107,8 @@ func NewRouter(cfg config.Config, svc *service.Service, creds *auth.Manager, log
 	api := router.Group("/api/v1")
 	api.Use(bodyLimitMiddleware(maxBodyBytes))
 
-	adminOnly := authMiddleware(cfg.AdminAPIKey, false, sessions, authFailures, lookupSendKey, logger)
-	adminOrSend := authMiddleware(cfg.AdminAPIKey, true, sessions, authFailures, lookupSendKey, logger)
+	adminOnly := authMiddleware(false, sessions, authFailures, lookupAdminKey, lookupSendKey, logger)
+	adminOrSend := authMiddleware(true, sessions, authFailures, lookupAdminKey, lookupSendKey, logger)
 	rateLimit := rateLimitMiddleware(cfg.RateLimitRPS, cfg.RateLimitBurst)
 
 	// Session endpoints manage their own cookie/CSRF checks. They are outside
@@ -130,6 +138,9 @@ func NewRouter(cfg config.Config, svc *service.Service, creds *auth.Manager, log
 	adminAPI.GET("/send-keys", handlers.listSendKeys)
 	adminAPI.POST("/send-keys", handlers.createSendKey)
 	adminAPI.DELETE("/send-keys/:id", handlers.deleteSendKey)
+	adminAPI.GET("/admin-keys", handlers.listAdminKeys)
+	adminAPI.POST("/admin-keys", handlers.createAdminKey)
+	adminAPI.DELETE("/admin-keys/:id", handlers.deleteAdminKey)
 	adminAPI.GET("/notifications", handlers.listNotifications)
 	// Send-only keys get the final result from POST /notifications, including
 	// idempotent replays. Reading arbitrary notifications stays admin-only.

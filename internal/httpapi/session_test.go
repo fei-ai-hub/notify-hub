@@ -266,7 +266,6 @@ func TestSessionLoginPasswordChangeAndCSRF(t *testing.T) {
 
 func TestLoginFailureRateLimit(t *testing.T) {
 	api := newTestAPIWithConfig(t, config.Config{
-		AdminAPIKey:      testAPIKey,
 		AuthFailureLimit: 2,
 	})
 	client := newSessionTestClient(t)

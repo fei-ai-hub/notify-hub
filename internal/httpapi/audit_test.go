@@ -34,7 +34,8 @@ func TestChannelAuditLogOmitsSecrets(t *testing.T) {
 	})
 
 	svc := service.New(st, channel.NewRegistry(logger), logger, 5*time.Second, 0)
-	cfg := config.Config{AdminAPIKey: testAPIKey}
+	cfg := config.Config{}
+	seedTestAdminKey(t, st, testAPIKey)
 	creds := newTestCredentials(t, st, cfg)
 	server := httptest.NewServer(httpapi.NewRouter(cfg, svc, creds, logger))
 	t.Cleanup(server.Close)
@@ -121,13 +122,50 @@ func TestChannelAuditLogOmitsSecrets(t *testing.T) {
 		t.Fatalf("delete send key status = %d, want 204", resp.StatusCode)
 	}
 
+	adminKeyBody := `{"name":"audit-admin-key"}`
+	req, err = http.NewRequest(http.MethodPost, server.URL+"/api/v1/admin-keys", bytes.NewReader([]byte(adminKeyBody)))
+	if err != nil {
+		t.Fatalf("build admin key request: %v", err)
+	}
+	req.Header.Set("X-API-Key", testAPIKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("create admin key: %v", err)
+	}
+	adminKeyPayload, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create admin key status = %d, want 201", resp.StatusCode)
+	}
+	var adminKey struct {
+		ID     string `json:"id"`
+		APIKey string `json:"api_key"`
+	}
+	if err := json.Unmarshal(adminKeyPayload, &adminKey); err != nil || adminKey.ID == "" || adminKey.APIKey == "" {
+		t.Fatalf("decode admin key: %v", err)
+	}
+	req, err = http.NewRequest(http.MethodDelete, server.URL+"/api/v1/admin-keys/"+adminKey.ID, nil)
+	if err != nil {
+		t.Fatalf("build delete admin key request: %v", err)
+	}
+	req.Header.Set("X-API-Key", testAPIKey)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("delete admin key: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete admin key status = %d, want 204", resp.StatusCode)
+	}
+
 	logged := logs.String()
 	if !strings.Contains(logged, "sender audit") || !strings.Contains(logged, "channel audit") ||
-		!strings.Contains(logged, "send key audit") || !strings.Contains(logged, "action=create") ||
-		!strings.Contains(logged, "action=delete") {
+		!strings.Contains(logged, "send key audit") || !strings.Contains(logged, "admin key audit") ||
+		!strings.Contains(logged, "action=create") || !strings.Contains(logged, "action=delete") {
 		t.Fatalf("audit log missing: %s", logged)
 	}
-	if strings.Contains(logged, "super-secret") || strings.Contains(logged, sendKey.APIKey) {
+	if strings.Contains(logged, "super-secret") || strings.Contains(logged, sendKey.APIKey) || strings.Contains(logged, adminKey.APIKey) {
 		t.Fatalf("audit log leaked a secret: %s", logged)
 	}
 }

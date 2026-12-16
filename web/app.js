@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const ROUTES = ['send', 'notifications', 'channels', 'send-keys'];
+  const ROUTES = ['send', 'notifications', 'channels', 'send-keys', 'admin-keys'];
   const NOTIFICATION_STATUS_LABELS = {
     processing: '处理中',
     success: '成功',
@@ -65,6 +65,12 @@
     sendKeysError: '',
     sendKeyEditor: null,
     newSendKey: null,
+    adminKeys: [],
+    adminKeysLoading: false,
+    adminKeysLoaded: false,
+    adminKeysError: '',
+    adminKeyEditor: null,
+    newAdminKey: null,
     detail: { id: null, loading: false, data: null, error: '' },
   };
 
@@ -277,6 +283,12 @@
     state.sendKeysError = '';
     state.sendKeyEditor = null;
     state.newSendKey = null;
+    state.adminKeys = [];
+    state.adminKeysLoading = false;
+    state.adminKeysLoaded = false;
+    state.adminKeysError = '';
+    state.adminKeyEditor = null;
+    state.newAdminKey = null;
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.loginError = message || '';
     state.changePasswordError = '';
@@ -311,8 +323,30 @@
       loadChannels();
     } else if (state.route === 'send-keys') {
       loadSendKeys();
+    } else if (state.route === 'admin-keys') {
+      loadAdminKeys();
     } else if (state.route === 'send' && !state.channelsLoaded && !state.channelsLoading) {
       loadChannels();
+    }
+  }
+
+  async function loadAdminKeys() {
+    if (!state.authenticated) return;
+    const routeAtStart = state.route;
+    state.adminKeysLoading = true;
+    if (routeAtStart === 'admin-keys') render();
+    try {
+      const keyData = await apiRequest('/admin-keys');
+      state.adminKeys = (keyData && keyData.items) || [];
+      state.adminKeysError = '';
+      state.adminKeysLoaded = true;
+    } catch (err) {
+      if (handleUnauthorized(err)) return;
+      state.adminKeysError = err.message;
+      state.adminKeysLoaded = true;
+    } finally {
+      state.adminKeysLoading = false;
+      if (state.route === routeAtStart && routeAtStart === 'admin-keys') render();
     }
   }
 
@@ -406,6 +440,8 @@
     state.senderEditor = null;
     state.sendKeyEditor = null;
     state.newSendKey = null;
+    state.adminKeyEditor = null;
+    state.newAdminKey = null;
     state.detail = { id, loading: true, data: null, error: '' };
     renderModal();
     apiRequest('/notifications/' + encodeURIComponent(id))
@@ -427,6 +463,8 @@
     state.senderEditor = null;
     state.sendKeyEditor = null;
     state.newSendKey = null;
+    state.adminKeyEditor = null;
+    state.newAdminKey = null;
     state.channelEditor = {
       mode: channel ? 'edit' : 'create',
       type: channel ? channel.type : 'webhook',
@@ -445,6 +483,8 @@
     state.channelEditor = null;
     state.sendKeyEditor = null;
     state.newSendKey = null;
+    state.adminKeyEditor = null;
+    state.newAdminKey = null;
     state.senderEditor = {
       mode: sender ? 'edit' : 'create',
       sender: sender || null,
@@ -462,6 +502,8 @@
     state.channelEditor = null;
     state.senderEditor = null;
     state.newSendKey = null;
+    state.adminKeyEditor = null;
+    state.newAdminKey = null;
     state.sendKeyEditor = { error: '' };
     renderModal();
     window.requestAnimationFrame(() => {
@@ -475,7 +517,35 @@
     state.channelEditor = null;
     state.senderEditor = null;
     state.sendKeyEditor = null;
+    state.adminKeyEditor = null;
+    state.newAdminKey = null;
     state.newSendKey = created;
+    renderModal();
+  }
+
+  function openAdminKeyEditor() {
+    state.detail = { id: null, loading: false, data: null, error: '' };
+    state.channelEditor = null;
+    state.senderEditor = null;
+    state.sendKeyEditor = null;
+    state.newSendKey = null;
+    state.newAdminKey = null;
+    state.adminKeyEditor = { error: '' };
+    renderModal();
+    window.requestAnimationFrame(() => {
+      const name = byId('admin-key-name');
+      if (name) name.focus();
+    });
+  }
+
+  function openNewAdminKey(created) {
+    state.detail = { id: null, loading: false, data: null, error: '' };
+    state.channelEditor = null;
+    state.senderEditor = null;
+    state.sendKeyEditor = null;
+    state.newSendKey = null;
+    state.adminKeyEditor = null;
+    state.newAdminKey = created;
     renderModal();
   }
 
@@ -485,6 +555,8 @@
     state.senderEditor = null;
     state.sendKeyEditor = null;
     state.newSendKey = null;
+    state.adminKeyEditor = null;
+    state.newAdminKey = null;
     renderModal();
   }
 
@@ -644,6 +716,7 @@
       notifications: { title: '通知记录', subtitle: '查看投递结果与历史记录' },
       channels: { title: '渠道管理', subtitle: '配置 Webhook、SMTP 邮件和日志渠道' },
       'send-keys': { title: '发送密钥', subtitle: '管理外部程序调用发送接口使用的 API Key' },
+      'admin-keys': { title: '管理员密钥', subtitle: '默认关闭；仅在需要程序化管理时创建管理员 API Key' },
     };
     const page = pages[state.route] || pages.send;
     const nav = [
@@ -651,6 +724,7 @@
       { id: 'notifications', label: '通知记录', glyph: '☰' },
       { id: 'channels', label: '渠道管理', glyph: '⚙' },
       { id: 'send-keys', label: '发送密钥', glyph: '⚿' },
+      { id: 'admin-keys', label: '管理员密钥', glyph: '★' },
     ];
 
     return `
@@ -700,6 +774,7 @@
     if (state.route === 'notifications') return renderNotificationsPage();
     if (state.route === 'channels') return renderChannelsPage();
     if (state.route === 'send-keys') return renderSendKeysPage();
+    if (state.route === 'admin-keys') return renderAdminKeysPage();
     return renderSendPage();
   }
 
@@ -1155,6 +1230,64 @@
     `;
   }
 
+  function renderAdminKeysPage() {
+    const keys = state.adminKeys || [];
+    let body = '';
+    if (state.adminKeysLoading && !keys.length) {
+      body = renderLoading('正在加载管理员密钥…');
+    } else if (state.adminKeysError && !keys.length) {
+      body = renderError(state.adminKeysError, 'refresh-admin-keys');
+    } else if (!keys.length) {
+      body = renderEmpty('还没有管理员密钥', '管理员密钥默认关闭；如需通过 API 管理渠道、发送密钥或查询记录，可在此创建。完整密钥只在创建时显示一次。');
+    } else {
+      const rows = keys.map((key) => `
+        <tr>
+          <td>
+            <div class="cell-title">${esc(key.name)}</div>
+            <div class="cell-sub mono">${esc(truncate(key.id, 18))}</div>
+          </td>
+          <td><code class="key-hint">${esc(key.key_hint || '—')}</code></td>
+          <td class="nowrap">${esc(formatTime(key.created_at))}</td>
+          <td class="cell-actions">
+            <button class="btn btn-sm btn-danger-ghost" type="button" data-action="delete-admin-key" data-id="${esc(key.id)}" ${state.adminKeysLoading ? 'disabled' : ''}>删除</button>
+          </td>
+        </tr>
+      `).join('');
+      body = `
+        ${state.adminKeysError ? `<div class="inline-error table-error"><span>${esc(state.adminKeysError)}</span></div>` : ''}
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>名称</th>
+                <th>密钥提示</th>
+                <th>创建时间</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="page-stack">
+        <div class="toolbar">
+          <div>
+            <h2>管理员密钥</h2>
+            <p class="muted small">共 ${keys.length} 个管理员 API 密钥；默认关闭，仅在需要程序化管理时创建。完整密钥仅在创建时显示一次，服务端只保存 SHA-256 摘要。</p>
+          </div>
+          <div class="toolbar-actions">
+            <button class="btn btn-ghost" type="button" data-action="refresh-admin-keys" ${state.adminKeysLoading ? 'disabled' : ''}>刷新</button>
+            <button class="btn btn-primary" type="button" data-action="new-admin-key" ${state.adminKeysLoading ? 'disabled' : ''}>新建管理员密钥</button>
+          </div>
+        </div>
+        <div class="card table-card">${body}</div>
+      </div>
+    `;
+  }
+
   function renderLoading(message) {
     return `<div class="state-box"><div class="spinner" aria-hidden="true"></div><p>${esc(message)}</p></div>`;
   }
@@ -1197,6 +1330,10 @@
         html = renderSendKeyEditorModal();
       } else if (state.newSendKey) {
         html = renderNewSendKeyModal();
+      } else if (state.adminKeyEditor) {
+        html = renderAdminKeyEditorModal();
+      } else if (state.newAdminKey) {
+        html = renderNewAdminKeyModal();
       }
     }
     root.innerHTML = html;
@@ -1452,6 +1589,62 @@
             <div class="form-actions">
               <button class="btn btn-ghost" type="button" data-action="close-modal">我已保存，关闭</button>
               <button class="btn btn-primary" type="button" data-action="copy-send-key">复制密钥</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderAdminKeyEditorModal() {
+    const editor = state.adminKeyEditor;
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="admin-key-modal-title">
+          <div class="modal-header">
+            <h2 id="admin-key-modal-title">新建管理员密钥</h2>
+            <button class="icon-btn" type="button" data-action="close-modal" aria-label="关闭">×</button>
+          </div>
+          <form data-form="admin-key" class="modal-body form-stack" novalidate>
+            <div class="notice">管理员密钥可以访问全部管理接口（渠道、发信配置、发送密钥、管理员密钥、通知记录和指标）。请仅在确实需要程序化管理时创建，并妥善保管。</div>
+            <div class="field">
+              <label for="admin-key-name">名称</label>
+              <input id="admin-key-name" type="text" maxlength="100" placeholder="例如：部署脚本" required>
+              <p class="hint">用于识别调用方；名称唯一，不能重复。</p>
+            </div>
+            <div class="form-error" id="admin-key-error" ${editor.error ? '' : 'hidden'}>${esc(editor.error)}</div>
+            <div class="form-actions">
+              <button class="btn btn-ghost" type="button" data-action="close-modal">取消</button>
+              <button class="btn btn-primary" type="submit">创建管理员密钥</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderNewAdminKeyModal() {
+    const created = state.newAdminKey;
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-card modal-wide" role="dialog" aria-modal="true" aria-labelledby="new-admin-key-title">
+          <div class="modal-header">
+            <h2 id="new-admin-key-title">管理员密钥已创建</h2>
+            <button class="icon-btn" type="button" data-action="close-modal" aria-label="关闭">×</button>
+          </div>
+          <div class="modal-body form-stack">
+            <div class="notice">请立即复制并妥善保存此密钥。关闭此窗口后，将无法再次查看完整密钥；服务端只保存其 SHA-256 摘要。该密钥拥有完整管理权限，请勿分发给普通业务系统。</div>
+            <div class="field">
+              <label>名称</label>
+              <div class="cell-title">${esc(created.name)}</div>
+            </div>
+            <div class="field">
+              <label>管理员密钥</label>
+              <pre class="code-block key-secret">${esc(created.api_key)}</pre>
+            </div>
+            <div class="form-actions">
+              <button class="btn btn-ghost" type="button" data-action="close-modal">我已保存，关闭</button>
+              <button class="btn btn-primary" type="button" data-action="copy-admin-key">复制密钥</button>
             </div>
           </div>
         </div>
@@ -1752,15 +1945,59 @@
     }
   }
 
-  async function copyNewSendKey() {
-    const key = state.newSendKey && state.newSendKey.api_key;
+  async function handleAdminKeySubmit(form) {
+    const editor = state.adminKeyEditor;
+    if (!editor) return;
+    const name = valueOf('admin-key-name').trim();
+    if (!name) {
+      showFormError('admin-key-error', '请输入管理员密钥名称');
+      return;
+    }
+    const button = form.querySelector('button[type="submit"]');
+    setButtonLoading(button, true, '创建中…');
+    showFormError('admin-key-error', '');
+    try {
+      const created = await apiRequest('/admin-keys', {
+        method: 'POST',
+        body: { name },
+      });
+      openNewAdminKey(created);
+      showToast('管理员密钥已创建，请立即复制保存', 'success');
+      await loadAdminKeys();
+    } catch (err) {
+      setButtonLoading(button, false);
+      if (handleUnauthorized(err)) return;
+      showFormError('admin-key-error', err.message);
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function deleteAdminKey(button) {
+    const key = state.adminKeys.find((item) => item.id === button.dataset.id);
     if (!key) return;
+    if (!window.confirm(`确定删除管理员密钥「${key.name}」吗？使用该密钥的程序将立即无法访问管理后台 API。`)) return;
+    setButtonLoading(button, true, '删除中…');
+    try {
+      await apiRequest('/admin-keys/' + encodeURIComponent(key.id), { method: 'DELETE' });
+      state.adminKeys = state.adminKeys.filter((item) => item.id !== key.id);
+      showToast('管理员密钥已删除', 'success');
+      await loadAdminKeys();
+    } catch (err) {
+      setButtonLoading(button, false);
+      if (handleUnauthorized(err)) return;
+      showToast(err.message, 'error');
+      render();
+    }
+  }
+
+  async function copySecretValue(value, successMessage) {
+    if (!value) return;
     try {
       if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(key);
+        await navigator.clipboard.writeText(value);
       } else {
         const textarea = document.createElement('textarea');
-        textarea.value = key;
+        textarea.value = value;
         textarea.setAttribute('readonly', '');
         textarea.style.position = 'fixed';
         textarea.style.opacity = '0';
@@ -1770,10 +2007,20 @@
         textarea.remove();
         if (!copied) throw new Error('copy failed');
       }
-      showToast('已复制发送密钥', 'success');
+      showToast(successMessage, 'success');
     } catch (err) {
       showToast('复制失败，请手动选择密钥复制', 'error');
     }
+  }
+
+  async function copyNewSendKey() {
+    const key = state.newSendKey && state.newSendKey.api_key;
+    await copySecretValue(key, '已复制发送密钥');
+  }
+
+  async function copyNewAdminKey() {
+    const key = state.newAdminKey && state.newAdminKey.api_key;
+    await copySecretValue(key, '已复制管理员密钥');
   }
 
   async function handleLoginSubmit(form) {
@@ -2080,6 +2327,18 @@
       case 'copy-send-key':
         copyNewSendKey();
         break;
+      case 'refresh-admin-keys':
+        loadAdminKeys();
+        break;
+      case 'new-admin-key':
+        openAdminKeyEditor();
+        break;
+      case 'delete-admin-key':
+        deleteAdminKey(element);
+        break;
+      case 'copy-admin-key':
+        copyNewAdminKey();
+        break;
       case 'close-modal':
         closeModal();
         break;
@@ -2114,6 +2373,7 @@
     else if (formType === 'channel') handleChannelSubmit(form);
     else if (formType === 'sender') handleSenderSubmit(form);
     else if (formType === 'send-key') handleSendKeySubmit(form);
+    else if (formType === 'admin-key') handleAdminKeySubmit(form);
   });
 
   document.addEventListener('change', (event) => {
@@ -2125,7 +2385,7 @@
   });
 
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && (state.detail.id !== null || state.channelEditor || state.senderEditor || state.sendKeyEditor || state.newSendKey)) {
+    if (event.key === 'Escape' && (state.detail.id !== null || state.channelEditor || state.senderEditor || state.sendKeyEditor || state.newSendKey || state.adminKeyEditor || state.newAdminKey)) {
       closeModal();
     }
   });

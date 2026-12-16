@@ -28,7 +28,7 @@ func newTestRouterForLogging(t *testing.T, cfg config.Config) (*httptest.Respons
 }
 
 func TestClientIPIgnoresForwardedHeadersByDefault(t *testing.T) {
-	rec, logs := newTestRouterForLogging(t, config.Config{AdminAPIKey: "key"})
+	rec, logs := newTestRouterForLogging(t, config.Config{})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d", rec.Code)
 	}
@@ -42,7 +42,6 @@ func TestClientIPIgnoresForwardedHeadersByDefault(t *testing.T) {
 
 func TestClientIPUsesConfiguredTrustedProxy(t *testing.T) {
 	rec, logs := newTestRouterForLogging(t, config.Config{
-		AdminAPIKey:    "key",
 		TrustedProxies: []string{"192.0.2.0/24"},
 	})
 	if rec.Code != http.StatusOK {

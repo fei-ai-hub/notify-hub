@@ -41,6 +41,8 @@ var (
 	ErrSenderInUse = errors.New("sender is in use")
 	// ErrSendKeyNotFound marks an unknown managed send API key.
 	ErrSendKeyNotFound = errors.New("send key not found")
+	// ErrAdminKeyNotFound marks an unknown managed administrator API key.
+	ErrAdminKeyNotFound = errors.New("admin key not found")
 )
 
 const (

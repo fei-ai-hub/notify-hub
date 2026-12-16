@@ -38,6 +38,11 @@ type Store interface {
 	ListSendKeys(ctx context.Context) ([]model.SendKey, error)
 	DeleteSendKey(ctx context.Context, id string) error
 
+	CreateAdminKey(ctx context.Context, key *model.AdminKey) error
+	GetAdminKeyByHash(ctx context.Context, hash string) (*model.AdminKey, error)
+	ListAdminKeys(ctx context.Context) ([]model.AdminKey, error)
+	DeleteAdminKey(ctx context.Context, id string) error
+
 	CreateNotification(ctx context.Context, notification *model.Notification, deliveries []model.Delivery) error
 	GetNotification(ctx context.Context, id string) (*model.Notification, error)
 	GetNotificationByIdempotencyKey(ctx context.Context, key string) (*model.Notification, error)

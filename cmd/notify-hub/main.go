@@ -109,7 +109,6 @@ func run() error {
 			"version", version,
 			"http_addr", cfg.HTTPAddr,
 			"db_path", cfg.DBPath,
-			"auth_enabled", cfg.AdminAPIKey != "",
 			"login_user", cfg.AdminUsername)
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErr <- err
