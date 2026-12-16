@@ -2,6 +2,8 @@
 
 基础路径：`/api/v1`
 
+面向外部业务系统的端到端接入说明见 [`integration.md`](integration.md)。本文档偏重接口参考。
+
 ## 鉴权
 
 `GET /healthz` 和 `GET /readyz` 不需要鉴权。其余接口（包括 `GET /metrics`）支持两种鉴权方式：

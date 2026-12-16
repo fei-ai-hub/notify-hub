@@ -57,7 +57,7 @@ notify-hub/
 ├── scripts/e2e_test.py    # 端到端测试
 ├── web/                   # 内嵌 Web 管理台（原生 HTML/CSS/JS）
 ├── .github/workflows/     # CI + GHCR 发布
-├── docs/                  # API、设计与运维文档
+├── docs/                  # API、外部接入、设计、运维文档与发布模板
 ├── compose.yaml           # 生产部署（只拉 GHCR 镜像）
 ├── compose.dev.yaml       # 本地开发覆盖（允许源码构建）
 ├── compose.e2e.yaml       # 端到端测试覆盖
@@ -133,7 +133,7 @@ curl -s http://127.0.0.1:8080/api/v1/send/channels \
   -H "X-API-Key: $NOTIFY_SEND_API_KEY"
 ```
 
-完整接口说明见 [`docs/api.md`](docs/api.md)，部署、升级、备份和回滚见 [`docs/operations.md`](docs/operations.md)。
+完整接口说明见 [`docs/api.md`](docs/api.md)，外部程序接入指南见 [`docs/integration.md`](docs/integration.md)，部署、升级、备份和回滚见 [`docs/operations.md`](docs/operations.md)。
 
 ## 渠道配置
 
