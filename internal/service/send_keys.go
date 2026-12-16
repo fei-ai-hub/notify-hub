@@ -89,6 +89,18 @@ func (s *Service) CreateSendKey(ctx context.Context, in SendKeyInput) (*model.Se
 	return key, plaintext, nil
 }
 
+// GetSendKeyByID returns a managed send key by ID without exposing its hash.
+func (s *Service) GetSendKeyByID(ctx context.Context, id string) (*model.SendKey, error) {
+	key, err := s.store.GetSendKeyByID(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, ErrSendKeyNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find send key: %w", err)
+	}
+	return key, nil
+}
+
 // DeleteSendKey revokes a managed send API key immediately.
 func (s *Service) DeleteSendKey(ctx context.Context, id string) error {
 	if err := s.store.DeleteSendKey(ctx, id); err != nil {

@@ -52,6 +52,22 @@ func (s *SQLiteStore) GetSendKeyByHash(ctx context.Context, hash string) (*model
 	return key, nil
 }
 
+// GetSendKeyByID fetches a managed send key by ID.
+func (s *SQLiteStore) GetSendKeyByID(ctx context.Context, id string) (*model.SendKey, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT k.id, k.application_id, a.name, k.name, k.key_hash, k.key_hint, k.allowed_channels, k.expires_at, k.created_at
+		FROM send_keys k JOIN applications a ON a.id = k.application_id
+		WHERE k.id = ?`, id)
+	key, err := scanSendKey(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get send key by id: %w", err)
+	}
+	return key, nil
+}
+
 // ListSendKeys returns all managed send keys ordered by application and key name.
 func (s *SQLiteStore) ListSendKeys(ctx context.Context) ([]model.SendKey, error) {
 	rows, err := s.db.QueryContext(ctx, `

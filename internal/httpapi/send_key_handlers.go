@@ -110,11 +110,16 @@ func (h *Handlers) createSendKey(c *gin.Context) {
 
 func (h *Handlers) deleteSendKey(c *gin.Context) {
 	id := c.Param("id")
+	key, err := h.service.GetSendKeyByID(c.Request.Context(), id)
+	if err != nil {
+		h.serviceError(c, err)
+		return
+	}
 	if err := h.service.DeleteSendKey(c.Request.Context(), id); err != nil {
 		h.serviceError(c, err)
 		return
 	}
-	h.auditSendKey(c, "delete", id, "", "")
+	h.auditSendKey(c, "delete", key.ID, key.Name, key.ApplicationID)
 	c.Status(http.StatusNoContent)
 }
 

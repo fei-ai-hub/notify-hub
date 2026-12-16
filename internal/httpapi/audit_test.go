@@ -190,6 +190,18 @@ func TestChannelAuditLogOmitsSecrets(t *testing.T) {
 		!strings.Contains(logged, "application_id="+app.ID) {
 		t.Fatalf("audit log missing: %s", logged)
 	}
+	deleteAuditFound := false
+	for _, line := range strings.Split(strings.TrimSpace(logged), "\n") {
+		if strings.Contains(line, "send key audit") && strings.Contains(line, "action=delete") {
+			deleteAuditFound = true
+			if !strings.Contains(line, "application_id="+app.ID) {
+				t.Fatalf("delete send key audit missing application_id: %s", line)
+			}
+		}
+	}
+	if !deleteAuditFound {
+		t.Fatalf("audit log missing delete send key event: %s", logged)
+	}
 	if strings.Contains(logged, "super-secret") || strings.Contains(logged, sendKey.APIKey) || strings.Contains(logged, adminKey.APIKey) {
 		t.Fatalf("audit log leaked a secret: %s", logged)
 	}

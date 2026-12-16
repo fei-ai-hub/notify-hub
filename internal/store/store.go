@@ -40,6 +40,7 @@ type Store interface {
 
 	CreateSendKey(ctx context.Context, key *model.SendKey) error
 	GetSendKeyByHash(ctx context.Context, hash string) (*model.SendKey, error)
+	GetSendKeyByID(ctx context.Context, id string) (*model.SendKey, error)
 	ListSendKeys(ctx context.Context) ([]model.SendKey, error)
 	DeleteSendKey(ctx context.Context, id string) error
 

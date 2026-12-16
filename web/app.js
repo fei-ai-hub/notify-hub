@@ -390,7 +390,7 @@
       state.sendKeysLoaded = true;
     } finally {
       state.sendKeysLoading = false;
-      if (state.route === routeAtStart && routeAtStart === 'send-keys') render();
+      if (state.route === routeAtStart && (routeAtStart === 'send-keys' || routeAtStart === 'applications')) render();
     }
   }
 
