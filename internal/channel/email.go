@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"mime"
 	"mime/quotedprintable"
 	"net"
 	"net/mail"
@@ -349,31 +349,45 @@ func buildEmailMessage(msg Message, from *mail.Address, to []*mail.Address) ([]b
 }
 
 // encodeHeaderValue encodes a header value as RFC 2047 encoded words and folds
-// the result so that no physical line exceeds the RFC 5322 limit.
+// the result so that no physical line exceeds the RFC 5322 limit. Long plain
+// ASCII values must be encoded as words too: folding a bare token inserts a
+// space when the header is unfolded, altering the subject.
 func encodeHeaderValue(value string) string {
 	if value == "" {
 		return ""
 	}
+	if len(value) <= 75 && isPlainHeaderValue(value) {
+		return value
+	}
 
-	const maxEncodedWordBytes = 75
-
-	words := make([]string, 0, 4)
-	var chunk strings.Builder
+	const maxRawChunkBytes = 45 // base64 expands 45 bytes to 60 bytes; word <= 75 chars
+	words := make([]string, 0, (len(value)+maxRawChunkBytes-1)/maxRawChunkBytes)
+	chunk := make([]byte, 0, maxRawChunkBytes)
 	for _, r := range value {
-		candidate := chunk.String() + string(r)
-		if chunk.Len() > 0 && len(mime.QEncoding.Encode("utf-8", candidate)) > maxEncodedWordBytes {
-			words = append(words, mime.QEncoding.Encode("utf-8", chunk.String()))
-			chunk.Reset()
+		encoded := string(r)
+		if len(chunk) > 0 && len(chunk)+len(encoded) > maxRawChunkBytes {
+			words = append(words, encodeHeaderWord(chunk))
+			chunk = chunk[:0]
 		}
-		chunk.WriteRune(r)
+		chunk = append(chunk, encoded...)
 	}
-	if chunk.Len() > 0 {
-		words = append(words, mime.QEncoding.Encode("utf-8", chunk.String()))
-	}
-	if len(words) == 0 {
-		return ""
+	if len(chunk) > 0 {
+		words = append(words, encodeHeaderWord(chunk))
 	}
 	return strings.Join(words, "\r\n ")
+}
+
+func encodeHeaderWord(raw []byte) string {
+	return "=?utf-8?b?" + base64.StdEncoding.EncodeToString(raw) + "?="
+}
+
+func isPlainHeaderValue(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if value[i] < ' ' || value[i] > '~' {
+			return false
+		}
+	}
+	return true
 }
 
 // formatAddressList joins addresses and folds long recipient lists at address

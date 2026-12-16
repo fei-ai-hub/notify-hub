@@ -106,7 +106,7 @@ func TestChannelAuditLogOmitsSecrets(t *testing.T) {
 		APIKey string `json:"api_key"`
 	}
 	if err := json.Unmarshal(sendKeyPayload, &sendKey); err != nil || sendKey.ID == "" || sendKey.APIKey == "" {
-		t.Fatalf("decode send key: %v body=%s", err, sendKeyPayload)
+		t.Fatalf("decode send key response: %v", err)
 	}
 	req, err = http.NewRequest(http.MethodDelete, server.URL+"/api/v1/send-keys/"+sendKey.ID, nil)
 	if err != nil {
@@ -143,7 +143,7 @@ func TestChannelAuditLogOmitsSecrets(t *testing.T) {
 		APIKey string `json:"api_key"`
 	}
 	if err := json.Unmarshal(adminKeyPayload, &adminKey); err != nil || adminKey.ID == "" || adminKey.APIKey == "" {
-		t.Fatalf("decode admin key: %v", err)
+		t.Fatalf("decode admin key response: %v", err)
 	}
 	req, err = http.NewRequest(http.MethodDelete, server.URL+"/api/v1/admin-keys/"+adminKey.ID, nil)
 	if err != nil {

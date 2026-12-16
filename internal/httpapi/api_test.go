@@ -929,6 +929,26 @@ func TestSendKeyChannelAllowlist(t *testing.T) {
 		t.Fatalf("explicit blocked channel status = %d, want 403, body = %s", resp.StatusCode, data)
 	}
 
+	resp, data = api.doWithHeaders(http.MethodPost, "/api/v1/notifications", map[string]any{
+		"title":    "replay",
+		"content":  "created by admin for blocked channel",
+		"channels": []string{"blocked"},
+	}, map[string]string{"X-API-Key": testAPIKey, "Idempotency-Key": "cross-key-replay"})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("admin create replay notification status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.doWithHeaders(http.MethodPost, "/api/v1/notifications", map[string]any{
+		"title":    "replay",
+		"content":  "created by admin for blocked channel",
+		"channels": []string{"blocked"},
+	}, map[string]string{
+		"X-API-Key":       sendKey,
+		"Idempotency-Key": "cross-key-replay",
+	})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("send key replay of unauthorized channel status = %d, want 403, body = %s", resp.StatusCode, data)
+	}
+
 	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
 		"title":   "missing-channels",
 		"content": "channels is required",
@@ -992,7 +1012,7 @@ func TestAdminAPIKeyDisabledByDefault(t *testing.T) {
 		APIKey string `json:"api_key"`
 	}](t, data)
 	if created.ID == "" || created.APIKey == "" {
-		t.Fatalf("created admin key = %+v", created)
+		t.Fatal("created admin key missing id or api_key")
 	}
 	resp, data = api.doWithKey(http.MethodGet, "/api/v1/channels", nil, created.APIKey)
 	if resp.StatusCode != http.StatusOK {
@@ -1018,10 +1038,10 @@ func TestAdminKeyManagementAndPermissions(t *testing.T) {
 		Created string `json:"created_at"`
 	}](t, data)
 	if created.ID == "" || created.Name != "ops-admin" || created.APIKey == "" || created.KeyHint == "" {
-		t.Fatalf("created admin key = %+v", created)
+		t.Fatal("created admin key missing expected fields")
 	}
 	if created.KeyHint == created.APIKey || !strings.HasPrefix(created.APIKey, "nh_admin_") {
-		t.Fatalf("admin key secret/hint unexpected: key=%q hint=%q", created.APIKey, created.KeyHint)
+		t.Fatal("admin key secret/hint format unexpected")
 	}
 
 	resp, data = api.do(http.MethodGet, "/api/v1/admin-keys", nil)
@@ -1148,10 +1168,10 @@ func TestSendKeyManagementAndAuthentication(t *testing.T) {
 		APIKey          string   `json:"api_key"`
 	}](t, data)
 	if created.ID == "" || created.Name != "billing" || created.APIKey == "" || created.KeyHint == "" {
-		t.Fatalf("created send key = %+v", created)
+		t.Fatal("created send key missing expected fields")
 	}
 	if created.KeyHint == created.APIKey || !strings.HasPrefix(created.APIKey, "nh_send_") {
-		t.Fatalf("send key secret/hint unexpected: key=%q hint=%q", created.APIKey, created.KeyHint)
+		t.Fatal("send key secret/hint format unexpected")
 	}
 	if len(created.AllowedChannels) != 1 || created.AllowedChannels[0] != channelIDs["allowed"] {
 		t.Fatalf("created allowed_channels = %v", created.AllowedChannels)

@@ -320,6 +320,64 @@ func TestSendIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestIdempotentReplayRespectsAllowedChannels(t *testing.T) {
+	svc, _ := newTestService(t, 2*time.Second)
+	createLog := func(name string) {
+		t.Helper()
+		if _, err := svc.CreateChannel(t.Context(), service.ChannelInput{
+			Name: name, Type: model.ChannelTypeLog,
+			Config: json.RawMessage(`{"level":"info"}`),
+		}); err != nil {
+			t.Fatalf("create channel %s: %v", name, err)
+		}
+	}
+	createLog("allowed")
+	createLog("blocked")
+
+	replayInput := service.SendInput{
+		Title:          "idempotent replay",
+		Content:        "same payload",
+		Channels:       []string{"blocked"},
+		IdempotencyKey: "shared-key",
+	}
+	adminNotification, err := svc.Send(t.Context(), replayInput)
+	if err != nil {
+		t.Fatalf("admin send: %v", err)
+	}
+
+	restricted := replayInput
+	restricted.AllowedChannels = []string{"allowed"}
+	if _, err := svc.Send(t.Context(), restricted); !errors.Is(err, service.ErrChannelForbidden) {
+		t.Fatalf("restricted replay error = %v, want ErrChannelForbidden", err)
+	}
+
+	allowedInput := service.SendInput{
+		Title:           "allowed replay",
+		Content:         "same payload",
+		Channels:        []string{"allowed"},
+		IdempotencyKey:  "allowed-key",
+		AllowedChannels: []string{"allowed"},
+	}
+	first, err := svc.Send(t.Context(), allowedInput)
+	if err != nil {
+		t.Fatalf("first allowed send: %v", err)
+	}
+	second, err := svc.Send(t.Context(), allowedInput)
+	if err != nil {
+		t.Fatalf("allowed replay: %v", err)
+	}
+	if first.ID != second.ID {
+		t.Fatalf("allowed replay IDs = %q / %q, want same", first.ID, second.ID)
+	}
+	if first.ID == adminNotification.ID {
+		t.Fatal("unexpected notification identity reuse")
+	}
+	_, total, err := svc.ListNotifications(t.Context(), model.NotificationFilter{})
+	if err != nil || total != 2 {
+		t.Fatalf("notification total = %d, err = %v, want 2", total, err)
+	}
+}
+
 func TestSendIdempotentConcurrent(t *testing.T) {
 	svc, _ := newTestService(t, 2*time.Second)
 	createTestChannel(t, svc, "log", json.RawMessage(`{"level":"info"}`))

@@ -158,15 +158,58 @@ func (p *webhookHostPolicy) dialContext(ctx context.Context, network, address st
 	return nil, fmt.Errorf("webhook host %q resolves only to private or reserved addresses; add it to NOTIFY_WEBHOOK_ALLOWED_HOSTS to permit it", host)
 }
 
+var nonPublicIPBlocks = mustParseIPBlocks(
+	// IPv4 special-purpose ranges not fully covered by net.IP.IsPrivate.
+	"0.0.0.0/8",
+	"100.64.0.0/10", // carrier-grade NAT, includes some cloud metadata endpoints
+	"192.0.0.0/24",
+	"192.0.2.0/24",
+	"192.88.99.0/24",
+	"198.18.0.0/15",
+	"198.51.100.0/24",
+	"203.0.113.0/24",
+	"240.0.0.0/4",
+	// IPv6 special-purpose ranges not fully covered by net.IP.IsPrivate.
+	"64:ff9b::/96",
+	"64:ff9b:1::/48",
+	"100::/64",
+	"2001:2::/48",
+	"2001:10::/28",
+	"2001:db8::/32",
+)
+
+func mustParseIPBlocks(raw ...string) []*net.IPNet {
+	blocks := make([]*net.IPNet, 0, len(raw))
+	for _, entry := range raw {
+		_, block, err := net.ParseCIDR(entry)
+		if err != nil {
+			panic(fmt.Sprintf("invalid built-in IP block %q: %v", entry, err))
+		}
+		blocks = append(blocks, block)
+	}
+	return blocks
+}
+
 func isPublicIP(ip net.IP) bool {
 	if ip == nil {
 		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		ip = ip4
 	}
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() ||
 		ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
 		return false
 	}
-	return ip.IsGlobalUnicast()
+	if !ip.IsGlobalUnicast() {
+		return false
+	}
+	for _, block := range nonPublicIPBlocks {
+		if block.Contains(ip) {
+			return false
+		}
+	}
+	return true
 }
 
 func validWebhookHostname(host string) bool {

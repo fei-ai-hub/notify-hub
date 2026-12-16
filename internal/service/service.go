@@ -145,7 +145,7 @@ func (s *Service) Send(ctx context.Context, in SendInput) (*model.Notification, 
 		fingerprint = idempotencyFingerprint(title, in.Content, severity, metadata, in.Channels)
 		existing, err := s.store.GetNotificationByIdempotencyKey(ctx, idempotencyKey)
 		if err == nil {
-			return replayExisting(existing, fingerprint)
+			return replayExisting(existing, fingerprint, in.AllowedChannels)
 		}
 		if !errors.Is(err, store.ErrNotFound) {
 			return nil, fmt.Errorf("lookup idempotency key: %w", err)
@@ -190,7 +190,7 @@ func (s *Service) Send(ctx context.Context, in SendInput) (*model.Notification, 
 	if err := s.store.CreateNotification(ctx, notification, deliveries); err != nil {
 		if idempotencyKey != "" {
 			if existing, lookupErr := s.store.GetNotificationByIdempotencyKey(context.WithoutCancel(ctx), idempotencyKey); lookupErr == nil {
-				return replayExisting(existing, fingerprint)
+				return replayExisting(existing, fingerprint, in.AllowedChannels)
 			}
 		}
 		return nil, fmt.Errorf("persist notification: %w", err)
@@ -357,6 +357,7 @@ func (s *Service) GetNotification(ctx context.Context, id string) (*model.Notifi
 func (s *Service) resolveDeliveryConfigs(ctx context.Context, channels []model.Channel) ([]model.Channel, error) {
 	resolved := make([]model.Channel, len(channels))
 	copy(resolved, channels)
+	senderCache := make(map[string]*model.Sender)
 	for i := range resolved {
 		if resolved[i].Type != model.ChannelTypeEmail {
 			continue
@@ -365,12 +366,16 @@ func (s *Service) resolveDeliveryConfigs(ctx context.Context, channels []model.C
 		if err != nil {
 			return nil, fmt.Errorf("%w: channel %q: %v", ErrChannelUnavailable, resolved[i].Name, err)
 		}
-		sender, err := s.store.GetSender(ctx, senderID)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil, fmt.Errorf("%w: email sender %q for channel %q not found", ErrChannelUnavailable, senderID, resolved[i].Name)
+		sender, ok := senderCache[senderID]
+		if !ok {
+			sender, err = s.store.GetSender(ctx, senderID)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return nil, fmt.Errorf("%w: email sender %q for channel %q not found", ErrChannelUnavailable, senderID, resolved[i].Name)
+				}
+				return nil, fmt.Errorf("load email sender %q: %w", senderID, err)
 			}
-			return nil, fmt.Errorf("load email sender %q: %w", senderID, err)
+			senderCache[senderID] = sender
 		}
 		runtimeConfig, err := channel.BuildEmailRuntimeConfig(resolved[i].Config, sender.Config)
 		if err != nil {
@@ -502,13 +507,37 @@ func idempotencyFingerprint(title, content string, severity model.Severity, meta
 	return hex.EncodeToString(sum[:])
 }
 
-func replayExisting(existing *model.Notification, fingerprint string) (*model.Notification, error) {
+func replayExisting(existing *model.Notification, fingerprint string, allowedChannels []string) (*model.Notification, error) {
 	// Rows created before payload fingerprints were introduced have no value;
 	// they keep the historical "return the first notification" behavior.
 	if existing.IdempotencyFingerprint != "" && existing.IdempotencyFingerprint != fingerprint {
 		return nil, ErrIdempotencyConflict
 	}
+	if err := authorizeReplayChannels(existing, allowedChannels); err != nil {
+		return nil, err
+	}
 	return existing, nil
+}
+
+// authorizeReplayChannels prevents a restricted send key from replaying an
+// existing notification that was created for channels outside its allowlist.
+// Without this check the idempotency lookup (which intentionally happens
+// before resolving targets) would bypass per-key channel authorization.
+func authorizeReplayChannels(existing *model.Notification, allowedChannels []string) error {
+	allowedSet := buildAllowedChannelSet(allowedChannels)
+	if len(allowedSet) == 0 {
+		return nil
+	}
+	for _, delivery := range existing.Deliveries {
+		if _, ok := allowedSet[delivery.ChannelID]; ok {
+			continue
+		}
+		if _, ok := allowedSet[delivery.ChannelName]; ok {
+			continue
+		}
+		return fmt.Errorf("%w: %q", ErrChannelForbidden, delivery.ChannelName)
+	}
+	return nil
 }
 
 func newID() string {

@@ -96,6 +96,9 @@ func TestWebhookPolicyBlocksPrivateTargetsByDefault(t *testing.T) {
 		`{"url":"http://169.254.169.254/latest/meta-data"}`,
 		`{"url":"http://10.0.0.5/hook"}`,
 		`{"url":"http://192.168.1.10/hook"}`,
+		`{"url":"http://100.100.100.200/latest/meta-data"}`,
+		`{"url":"http://198.18.0.1/hook"}`,
+		`{"url":"http://240.0.0.1/hook"}`,
 	} {
 		if err := registry.ValidateConfig(model.ChannelTypeWebhook, json.RawMessage(raw)); err == nil {
 			t.Errorf("private target %s was accepted without an allowlist", raw)
@@ -135,7 +138,11 @@ func TestWebhookPolicyResolvesPrivateNamesAtDialTime(t *testing.T) {
 
 func TestIsPublicIP(t *testing.T) {
 	public := []string{"8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"}
-	private := []string{"127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.0.1", "169.254.1.1", "::1", "fc00::1", "fe80::1", "0.0.0.0"}
+	private := []string{
+		"127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.0.1", "169.254.1.1",
+		"100.64.0.1", "100.100.100.200", "192.0.2.1", "198.18.0.1", "240.0.0.1",
+		"::1", "fc00::1", "fe80::1", "0.0.0.0", "2001:db8::1", "64:ff9b::1",
+	}
 	for _, raw := range public {
 		if !isPublicIP(net.ParseIP(raw)) {
 			t.Errorf("isPublicIP(%s) = false, want true", raw)

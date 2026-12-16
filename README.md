@@ -18,7 +18,7 @@
 - 内置限流：管理员密钥和每个发送密钥分别限流，登录与鉴权失败按客户端 IP 限流并记录审计日志
 - 崩溃恢复：启动时自动收尾上次进程遗留的 `processing` / `pending` 记录
 - 数据保留：按 `NOTIFY_RETENTION_DAYS` 每天清理过期通知
-- Webhook SSRF 防护：默认拒绝私网、回环和链路本地目标，可按主机白名单放行
+- Webhook SSRF 防护：默认拒绝私网、CGNAT、回环、链路本地、文档/基准测试/保留和组播目标，可按主机白名单放行
 - 渠道密钥加密存储：SMTP 密码、Webhook 鉴权头等渠道配置使用 AES-256-GCM 加密后写入 SQLite，密钥由 `NOTIFY_SECRET_KEY` 提供
 - Prometheus 指标：`/metrics` 需要管理员密钥
 - 结构化日志、请求 ID、优雅停机
@@ -161,7 +161,7 @@ curl -s http://127.0.0.1:8080/api/v1/send/channels \
 - 请求体为 JSON：`notification_id`、`title`、`content`、`severity`、`metadata`、`sent_at`
 - HTTP 2xx 视为成功；其他状态码记录响应片段作为错误
 - 自定义 `headers` 在创建/更新时即校验名称和值，禁止覆盖 `Host`、`Content-Length` 等由 HTTP 客户端管理的头
-- 默认拒绝私网、回环和链路本地地址。需要访问内网 Webhook 时，把目标主机、IP 或 CIDR 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`；配置后只允许列表内主机
+- 默认拒绝私网、CGNAT、回环、链路本地、文档/基准测试/保留和组播地址。需要访问内网 Webhook 时，把目标主机、IP 或 CIDR 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`；配置后只允许列表内主机
 
 未配置白名单时，DNS 解析和拨号阶段都会检查目标 IP，并直接拨号到校验后的公网地址，避免 DNS rebinding。渠道配置中的 `headers` 在 API 响应中会被替换为 `***`，更新时原样回传 `***` 即可保留旧值。
 
@@ -247,7 +247,7 @@ curl -s http://127.0.0.1:8080/api/v1/send/channels \
 | `NOTIFY_MAX_CONCURRENT_DELIVERIES` | `64` | 所有通知共用的最大并发出站投递数，范围 1-4096 |
 | `NOTIFY_RETENTION_DAYS` | `30` | 通知与投递记录保留天数，每天清理一次；`0` 关闭清理 |
 | `NOTIFY_AUTH_FAILURE_LIMIT` | `10` | 同一客户端 IP 每分钟允许的鉴权失败次数，超过后返回 `429`；`0` 关闭 |
-| `NOTIFY_WEBHOOK_ALLOWED_HOSTS` | 空 | Webhook 出站白名单，支持精确主机、`*.example.com`、IP、CIDR；留空时允许公网目标并拒绝私网/回环/链路本地目标 |
+| `NOTIFY_WEBHOOK_ALLOWED_HOSTS` | 空 | Webhook 出站白名单，支持精确主机、`*.example.com`、IP、CIDR；留空时允许公网目标并拒绝私网、CGNAT、回环、链路本地及其他保留地址 |
 
 Compose 会读取 `.env`。容器内数据库固定为 `/data/notify-hub.db`，宿主机目录由 `NOTIFY_DATA_DIR` 指定并 bind mount 到 `/data`，不使用命名卷。`compose.yaml` 的 `stop_grace_period` 固定为 `40s`；若调大 `NOTIFY_SHUTDOWN_TIMEOUT`，必须同步调大该值，否则容器会在优雅停机完成前被强制终止。
 

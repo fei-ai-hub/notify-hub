@@ -243,6 +243,66 @@ func (s *SQLiteStore) encryptLegacyChannelConfigs(ctx context.Context) (bool, er
 	return migrated, nil
 }
 
+// encryptLegacySenderConfigs applies the same at-rest encryption migration and
+// active-key validation to shared email sender configs. Without this check a
+// deployment whose only sensitive rows are senders could start successfully
+// with a mismatched NOTIFY_SECRET_KEY and fail only when delivery is attempted.
+func (s *SQLiteStore) encryptLegacySenderConfigs(ctx context.Context) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin sender config encryption transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `SELECT id, config FROM senders`)
+	if err != nil {
+		return false, fmt.Errorf("read sender configs: %w", err)
+	}
+	type legacyConfig struct {
+		id     string
+		config string
+	}
+	var configs []legacyConfig
+	for rows.Next() {
+		var item legacyConfig
+		if err := rows.Scan(&item.id, &item.config); err != nil {
+			rows.Close()
+			return false, fmt.Errorf("scan sender config: %w", err)
+		}
+		configs = append(configs, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return false, fmt.Errorf("read sender configs: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return false, fmt.Errorf("close sender config rows: %w", err)
+	}
+
+	migrated := false
+	for _, item := range configs {
+		if secure.IsEncrypted(item.config) {
+			if _, err := s.cipher.Decrypt(item.config); err != nil {
+				return false, fmt.Errorf("decrypt existing sender config %s with NOTIFY_SECRET_KEY: %w", item.id, err)
+			}
+			continue
+		}
+		encrypted, err := s.encryptConfigValue(json.RawMessage(item.config))
+		if err != nil {
+			return false, fmt.Errorf("encrypt sender config %s: %w", item.id, err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE senders SET config = ? WHERE id = ?`, encrypted, item.id); err != nil {
+			return false, fmt.Errorf("update sender config %s: %w", item.id, err)
+		}
+		migrated = true
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit sender config encryption: %w", err)
+	}
+	return migrated, nil
+}
+
 // cleanupChannelConfigRemnants removes old plaintext pages left in SQLite main
 // file, free pages and WAL after encrypting legacy channel configs. The marker
 // makes the VACUUM one-time for fresh installations while still forcing a new

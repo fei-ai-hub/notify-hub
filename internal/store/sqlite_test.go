@@ -216,6 +216,78 @@ func TestChannelConfigEncryptionRequiresMatchingKey(t *testing.T) {
 	}
 }
 
+func TestLegacyPlaintextSenderConfigEncryptedOnOpen(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "legacy-sender.db")
+	key := []byte("0123456789abcdef0123456789abcdef")
+	plaintext := `{"host":"smtp.legacy.example","password":"plaintext-sender-secret"}`
+
+	st, err := Open(ctx, path, key)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	now := formatTimestamp(time.Now().UTC())
+	if _, err := st.db.ExecContext(ctx, `
+		INSERT INTO senders (id, name, config, created_at, updated_at)
+		VALUES ('snd_legacy', 'legacy', ?, ?, ?)`, plaintext, now, now); err != nil {
+		t.Fatalf("insert legacy plaintext sender: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	st, err = Open(ctx, path, key)
+	if err != nil {
+		t.Fatalf("Open() migration error = %v", err)
+	}
+	defer st.Close()
+	var raw string
+	if err := st.db.QueryRowContext(ctx, `SELECT config FROM senders WHERE id = 'snd_legacy'`).Scan(&raw); err != nil {
+		t.Fatalf("read migrated sender config: %v", err)
+	}
+	if !secure.IsEncrypted(raw) || strings.Contains(raw, "plaintext-sender-secret") {
+		t.Fatalf("legacy sender config was not encrypted: %q", raw)
+	}
+	sender, err := st.GetSender(ctx, "snd_legacy")
+	if err != nil {
+		t.Fatalf("GetSender() error = %v", err)
+	}
+	if string(sender.Config) != plaintext {
+		t.Fatalf("decrypted sender config = %s, want %s", sender.Config, plaintext)
+	}
+}
+
+func TestSenderConfigEncryptionRequiresMatchingKey(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "sender-key-check.db")
+	keyA := []byte("0123456789abcdef0123456789abcdef")
+	keyB := []byte("fedcba9876543210fedcba9876543210")
+
+	st, err := Open(ctx, path, keyA)
+	if err != nil {
+		t.Fatalf("Open(keyA) error = %v", err)
+	}
+	now := time.Now().UTC()
+	if err := st.CreateSender(ctx, &model.Sender{
+		ID: "snd_key", Name: "mail", Config: json.RawMessage(`{"host":"smtp.example.com"}`),
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("CreateSender() error = %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	bad, err := Open(ctx, path, keyB)
+	if err == nil {
+		bad.Close()
+		t.Fatal("Open() with wrong encryption key succeeded with sender configs present")
+	}
+	if !strings.Contains(err.Error(), "NOTIFY_SECRET_KEY") {
+		t.Fatalf("Open() wrong key error = %v, want NOTIFY_SECRET_KEY hint", err)
+	}
+}
+
 func TestDeleteChannelCascadesAssociatedNotifications(t *testing.T) {
 	st := newTestStore(t)
 	ctx := context.Background()

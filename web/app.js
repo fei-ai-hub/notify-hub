@@ -2216,7 +2216,7 @@
   async function deleteChannel(button) {
     const channel = state.channels.find((item) => item.id === button.dataset.id);
     if (!channel) return;
-    if (!window.confirm(`确定删除渠道「${channel.name}」吗？历史投递记录会保留。`)) return;
+    if (!window.confirm(`确定删除渠道「${channel.name}」吗？所有包含该渠道投递记录的通知及其投递记录也会一并删除。`)) return;
     setButtonLoading(button, true, '删除中…');
     try {
       await apiRequest('/channels/' + encodeURIComponent(channel.id), { method: 'DELETE' });

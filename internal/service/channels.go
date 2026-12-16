@@ -154,7 +154,8 @@ func (s *Service) UpdateChannel(ctx context.Context, id string, patch ChannelPat
 	return existing, nil
 }
 
-// DeleteChannel removes a channel. Historical deliveries keep their snapshot.
+// DeleteChannel removes a channel together with all notifications that have a
+// delivery to it (and all deliveries of those notifications).
 func (s *Service) DeleteChannel(ctx context.Context, id string) error {
 	return s.store.DeleteChannel(ctx, id)
 }
