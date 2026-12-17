@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -120,6 +121,41 @@ func createTestApplication(t *testing.T, api *testAPI, name string) string {
 		t.Fatalf("created application %q missing id: %s", name, data)
 	}
 	return id
+}
+
+func createTestChannelID(t *testing.T, api *testAPI, name, kind string, config map[string]any) string {
+	t.Helper()
+	resp, data := api.do(http.MethodPost, "/api/v1/channels", map[string]any{
+		"name": name, "type": kind, "config": config,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create channel %q status = %d, body = %s", name, resp.StatusCode, data)
+	}
+	id := decode[model.Channel](t, data).ID
+	if id == "" {
+		t.Fatalf("created channel %q missing id: %s", name, data)
+	}
+	return id
+}
+
+func createTestSendKey(t *testing.T, api *testAPI, applicationID, name string, allowed []string) (string, string) {
+	t.Helper()
+	body := map[string]any{"application_id": applicationID, "name": name}
+	if allowed != nil {
+		body["allowed_channels"] = allowed
+	}
+	resp, data := api.do(http.MethodPost, "/api/v1/send-keys", body)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create send key %q status = %d, body = %s", name, resp.StatusCode, data)
+	}
+	created := decode[struct {
+		ID     string `json:"id"`
+		APIKey string `json:"api_key"`
+	}](t, data)
+	if created.ID == "" || created.APIKey == "" {
+		t.Fatalf("create send key %q missing fields: %s", name, data)
+	}
+	return created.ID, created.APIKey
 }
 
 func (a *testAPI) do(method, path string, body any) (*http.Response, []byte) {
@@ -1822,7 +1858,7 @@ func TestSendKeysHaveIndependentRateLimits(t *testing.T) {
 		t.Fatalf("create channel: %v", err)
 	}
 	if err := api.st.CreateApplication(ctx, &model.Application{
-		ID: "app_rate", Name: "rate-app", CreatedAt: now, UpdatedAt: now,
+		ID: "app_rate", Name: "rate-app", Enabled: true, CreatedAt: now, UpdatedAt: now,
 	}); err != nil {
 		t.Fatalf("create application: %v", err)
 	}
@@ -1927,5 +1963,477 @@ func TestReadinessAndJSONErrors(t *testing.T) {
 	resp, data = api.doWithKey(http.MethodPost, "/healthz", nil, "")
 	if resp.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("wrong method status = %d, want 405, body = %s", resp.StatusCode, data)
+	}
+}
+
+func TestApplicationDisableAndUpdateAPI(t *testing.T) {
+	api := newTestAPI(t)
+	createTestChannelID(t, api, "local-log", "log", map[string]any{"level": "info"})
+
+	resp, data := api.do(http.MethodPost, "/api/v1/applications", map[string]any{"name": "支付系统"})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create application status = %d, body = %s", resp.StatusCode, data)
+	}
+	created := decode[struct {
+		ID      string `json:"id"`
+		Name    string `json:"name"`
+		Enabled bool   `json:"enabled"`
+	}](t, data)
+	if created.ID == "" || created.Name != "支付系统" || !created.Enabled {
+		t.Fatalf("created application = %+v", created)
+	}
+	appID := created.ID
+
+	resp, data = api.do(http.MethodPatch, "/api/v1/applications/"+appID, map[string]any{"name": "支付系统-新"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("rename application status = %d, body = %s", resp.StatusCode, data)
+	}
+	renamed := decode[struct {
+		Name    string `json:"name"`
+		Enabled bool   `json:"enabled"`
+	}](t, data)
+	if renamed.Name != "支付系统-新" || !renamed.Enabled {
+		t.Fatalf("renamed application = %+v", renamed)
+	}
+	for _, body := range []map[string]any{
+		{},
+		{"name": "  "},
+		{"enabled": "not-bool"},
+	} {
+		resp, data = api.do(http.MethodPatch, "/api/v1/applications/"+appID, body)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("PATCH invalid body=%v status = %d, body = %s, want 400", body, resp.StatusCode, data)
+		}
+	}
+	resp, data = api.do(http.MethodPatch, "/api/v1/applications/missing", map[string]any{"enabled": false})
+	if resp.StatusCode != http.StatusNotFound || errorCode(t, data) != "application_not_found" {
+		t.Fatalf("PATCH missing application = %d %s", resp.StatusCode, data)
+	}
+	secondApp := createTestApplication(t, api, "告警系统")
+	if secondApp == "" {
+		t.Fatal("second app id empty")
+	}
+	resp, data = api.do(http.MethodPatch, "/api/v1/applications/"+appID, map[string]any{"name": "告警系统"})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("PATCH duplicate app name status = %d, body = %s", resp.StatusCode, data)
+	}
+
+	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
+		"application_id": appID,
+		"name":           "primary",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create send key status = %d, body = %s", resp.StatusCode, data)
+	}
+	keyResp := decode[struct {
+		ID          string     `json:"id"`
+		APIKey      string     `json:"api_key"`
+		Application string     `json:"application_id"`
+		LastUsedAt  *time.Time `json:"last_used_at"`
+		UseCount    int64      `json:"use_count"`
+	}](t, data)
+	if keyResp.ID == "" || keyResp.APIKey == "" || keyResp.Application != appID || keyResp.LastUsedAt != nil || keyResp.UseCount != 0 {
+		t.Fatalf("created send key response = %+v", keyResp)
+	}
+	sendKeyID, sendKey := keyResp.ID, keyResp.APIKey
+
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, sendKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("send key channels status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/send-keys", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list send keys status = %d, body = %s", resp.StatusCode, data)
+	}
+	listedKeys := decode[struct {
+		Items []struct {
+			ID              string     `json:"id"`
+			ApplicationName string     `json:"application_name"`
+			LastUsedAt      *time.Time `json:"last_used_at"`
+			UseCount        int64      `json:"use_count"`
+		} `json:"items"`
+	}](t, data)
+	foundUsed := false
+	for _, item := range listedKeys.Items {
+		if item.ID == sendKeyID {
+			foundUsed = item.UseCount == 1 && item.LastUsedAt != nil && item.ApplicationName == "支付系统-新"
+		}
+	}
+	if !foundUsed {
+		t.Fatalf("send key after use = %+v, want use_count=1 and last_used_at", listedKeys.Items)
+	}
+
+	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
+		"title": "before disable", "content": "body", "channels": []string{"local-log"},
+	}, sendKey)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("send before disable status = %d, body = %s", resp.StatusCode, data)
+	}
+	notificationID := decode[model.Notification](t, data).ID
+
+	resp, data = api.do(http.MethodPatch, "/api/v1/applications/"+appID, map[string]any{"enabled": false})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("disable application status = %d, body = %s", resp.StatusCode, data)
+	}
+	disabled := decode[struct {
+		Enabled bool `json:"enabled"`
+	}](t, data)
+	if disabled.Enabled {
+		t.Fatal("application still enabled after disable")
+	}
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, sendKey)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("disabled app send key channels status = %d, want 401, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
+		"title": "blocked", "content": "body", "channels": []string{"local-log"},
+	}, sendKey)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("disabled app send status = %d, want 401, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
+		"application_id": appID, "name": "blocked-new",
+	})
+	if resp.StatusCode != http.StatusBadRequest || errorCode(t, data) != "invalid_request" {
+		t.Fatalf("create send key under disabled app = %d %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/notifications/"+notificationID, nil)
+	if resp.StatusCode != http.StatusOK || decode[model.Notification](t, data).ApplicationID != appID {
+		t.Fatalf("history after app disable = %d %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/applications/"+appID, nil)
+	if resp.StatusCode != http.StatusOK || decode[struct {
+		ID      string `json:"id"`
+		Name    string `json:"name"`
+		Enabled bool   `json:"enabled"`
+	}](t, data).Enabled {
+		t.Fatalf("get disabled app = %d %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/send-keys", nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(data), `"id":"`+sendKeyID+`"`) {
+		t.Fatalf("disabled app keys vanished = %d %s", resp.StatusCode, data)
+	}
+
+	resp, data = api.do(http.MethodPatch, "/api/v1/applications/"+appID, map[string]any{
+		"enabled": true, "name": "支付系统-最终",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("re-enable application status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, sendKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("re-enabled send key status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/send-keys", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list send keys after re-enable = %d, body = %s", resp.StatusCode, data)
+	}
+	listedKeys = decode[struct {
+		Items []struct {
+			ID              string     `json:"id"`
+			ApplicationName string     `json:"application_name"`
+			LastUsedAt      *time.Time `json:"last_used_at"`
+			UseCount        int64      `json:"use_count"`
+		} `json:"items"`
+	}](t, data)
+	for _, item := range listedKeys.Items {
+		if item.ID == sendKeyID {
+			if item.ApplicationName != "支付系统-最终" || item.UseCount < 2 || item.LastUsedAt == nil {
+				t.Fatalf("re-enabled key = %+v", item)
+			}
+		}
+	}
+}
+
+func TestNotificationSearchExportAndDeleteAPI(t *testing.T) {
+	api := newTestAPI(t)
+	appA := createTestApplication(t, api, "A 应用")
+	appB := createTestApplication(t, api, "B 应用")
+	channelA := createTestChannelID(t, api, "channel-a", "log", map[string]any{"level": "info"})
+	channelB := createTestChannelID(t, api, "channel-b", "log", map[string]any{"level": "info"})
+	base := time.Date(2026, 12, 17, 8, 0, 0, 0, time.UTC)
+	t1, t2, t3 := base.Add(-2*time.Hour), base.Add(-time.Hour), base.Add(-30*time.Minute)
+
+	seed := func(id, appID, title, content string, createdAt time.Time, status model.NotificationStatus, dels []model.Delivery) {
+		t.Helper()
+		if err := api.st.CreateNotification(t.Context(), &model.Notification{
+			ID: id, ApplicationID: appID, Title: title, Content: content,
+			Severity: model.SeverityInfo, Metadata: json.RawMessage(`{}`),
+			Status: status, CreatedAt: createdAt,
+		}, dels); err != nil {
+			t.Fatalf("seed notification %s: %v", id, err)
+		}
+	}
+	del := func(id, ntfID, channelID, channelName string) model.Delivery {
+		return model.Delivery{
+			ID: id, NotificationID: ntfID, ChannelID: channelID, ChannelName: channelName,
+			ChannelType: model.ChannelTypeLog, ChannelConfig: json.RawMessage(`{"level":"info"}`),
+			Status: model.DeliveryStatusPending, CreatedAt: base,
+		}
+	}
+	seed("ntf_ab", appA, "部署完成", "service deploy finished", t1, model.StatusPartial, []model.Delivery{
+		del("d_a_ok", "ntf_ab", channelA, "channel-a"),
+		del("d_b_fail", "ntf_ab", channelB, "channel-b"),
+	})
+	seed("ntf_a_fail", appB, "Alert", "High CPU usage", t2, model.StatusFailed, []model.Delivery{
+		del("d_af", "ntf_a_fail", channelA, "channel-a"),
+	})
+	seed("ntf_a_ok", appA, "Quiet", "all good", t3, model.StatusSuccess, []model.Delivery{
+		del("d_aok", "ntf_a_ok", channelA, "channel-a"),
+	})
+	for _, item := range []struct {
+		id, errMessage string
+		status         model.DeliveryStatus
+	}{
+		{"d_a_ok", "", model.DeliveryStatusSuccess},
+		{"d_b_fail", "boom", model.DeliveryStatusFailed},
+		{"d_af", "fail", model.DeliveryStatusFailed},
+		{"d_aok", "", model.DeliveryStatusSuccess},
+	} {
+		if err := api.st.RecordDeliveryAttempt(t.Context(), item.id, item.status, item.errMessage, base, base.Add(time.Second)); err != nil {
+			t.Fatalf("record attempt %s: %v", item.id, err)
+		}
+	}
+	for id, status := range map[string]model.NotificationStatus{
+		"ntf_ab": model.StatusPartial, "ntf_a_fail": model.StatusFailed, "ntf_a_ok": model.StatusSuccess,
+	} {
+		if err := api.st.UpdateNotificationResult(t.Context(), id, status, base.Add(time.Second)); err != nil {
+			t.Fatalf("update notification result %s: %v", id, err)
+		}
+	}
+
+	list := func(query string) (int, []model.Notification, int) {
+		t.Helper()
+		resp, data := api.do(http.MethodGet, "/api/v1/notifications?"+query, nil)
+		if resp.StatusCode != http.StatusOK {
+			return resp.StatusCode, nil, 0
+		}
+		body := decode[struct {
+			Items []model.Notification `json:"items"`
+			Total int                  `json:"total"`
+		}](t, data)
+		return resp.StatusCode, body.Items, body.Total
+	}
+	if status, items, total := list("from=" + url.QueryEscape(t1.Format(time.RFC3339)) + "&to=" + url.QueryEscape(t2.Format(time.RFC3339))); status != 200 || total != 2 || len(items) != 2 {
+		t.Fatalf("from/to filter = %d total=%d items=%+v", status, total, items)
+	}
+	if status, items, total := list("q=" + url.QueryEscape("部署")); status != 200 || total != 1 || len(items) != 1 || items[0].ID != "ntf_ab" {
+		t.Fatalf("q filter = %d total=%d items=%+v", status, total, items)
+	}
+	if status, items, total := list("q=cpu"); status != 200 || total != 1 || items[0].ID != "ntf_a_fail" {
+		t.Fatalf("q case-insensitive filter = %d total=%d items=%+v", status, total, items)
+	}
+	if status, items, total := list("channel=" + url.QueryEscape(channelA) + "&delivery_status=failed"); status != 200 || total != 1 || items[0].ID != "ntf_a_fail" {
+		t.Fatalf("same-delivery filter = %d total=%d items=%+v", status, total, items)
+	}
+	if status, items, total := list("channel=" + url.QueryEscape(channelB) + "&delivery_status=failed"); status != 200 || total != 1 || items[0].ID != "ntf_ab" {
+		t.Fatalf("channel-b failed filter = %d total=%d items=%+v", status, total, items)
+	}
+	for _, query := range []string{
+		"from=not-a-time",
+		"from=" + url.QueryEscape(t2.Format(time.RFC3339)) + "&to=" + url.QueryEscape(t1.Format(time.RFC3339)),
+		"delivery_status=unknown",
+		"q=" + url.QueryEscape(strings.Repeat("a", 101)),
+	} {
+		resp, data := api.do(http.MethodGet, "/api/v1/notifications?"+query, nil)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("invalid filter %q status = %d, body = %s, want 400", query, resp.StatusCode, data)
+		}
+	}
+
+	// Export CSV/JSON and ensure channel_config is not exported.
+	resp, data := api.do(http.MethodGet, "/api/v1/notifications/export?format=csv&channel="+url.QueryEscape(channelB)+"&delivery_status=failed", nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "text/csv") ||
+		!strings.Contains(resp.Header.Get("Content-Disposition"), "attachment; filename=\"notifications-") ||
+		!strings.Contains(string(data), "id,application_id,application_name,title,content,severity,status,created_at,finished_at,delivery_count,success_count,failed_count,pending_count,channels") ||
+		!strings.Contains(string(data), "ntf_ab") || !strings.Contains(string(data), "channel-b:failed") ||
+		strings.Contains(string(data), "channel_config") || strings.Contains(string(data), "level") {
+		t.Fatalf("export CSV status=%d headers=%v body=%s", resp.StatusCode, resp.Header, data)
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/notifications/export?format=json&application_id="+url.QueryEscape(appA), nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "application/json") ||
+		strings.Contains(string(data), "channel_config") {
+		t.Fatalf("export JSON status=%d headers=%v body=%s", resp.StatusCode, resp.Header, data)
+	}
+	exported := decode[struct {
+		Items []model.Notification `json:"items"`
+	}](t, data)
+	if len(exported.Items) != 2 {
+		t.Fatalf("export JSON items len = %d, want 2", len(exported.Items))
+	}
+	foundAttempts := false
+	for _, item := range exported.Items {
+		for _, delivery := range item.Deliveries {
+			if delivery.ChannelConfig != nil {
+				t.Fatalf("export JSON leaked channel_config: %+v", delivery)
+			}
+			if len(delivery.Attempts) > 0 {
+				foundAttempts = true
+			}
+		}
+	}
+	if !foundAttempts {
+		t.Fatalf("export JSON missing attempts: %+v", exported.Items)
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/notifications/export", nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "text/csv") {
+		t.Fatalf("default export format status=%d headers=%v body=%s", resp.StatusCode, resp.Header, data)
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/notifications/export?format=xml", nil)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid export format status = %d, body = %s, want 400", resp.StatusCode, data)
+	}
+
+	_, sendKey := createTestSendKey(t, api, appA, "export-delete-perm", nil)
+	for _, tc := range []struct {
+		method, path string
+		body         any
+	}{
+		{http.MethodGet, "/api/v1/notifications/export", nil},
+		{http.MethodDelete, "/api/v1/notifications/ntf_ab", nil},
+		{http.MethodPost, "/api/v1/notifications/ntf_ab/retry", nil},
+	} {
+		resp, data = api.doWithKey(tc.method, tc.path, tc.body, sendKey)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("send key %s %s = %d, want 403, body = %s", tc.method, tc.path, resp.StatusCode, data)
+		}
+	}
+
+	// Delete notification, then same app/key can send again with released idempotency key.
+	sendWithKey := func(content string) (*http.Response, []byte) {
+		return api.doWithHeaders(http.MethodPost, "/api/v1/notifications", map[string]any{
+			"title": "idempotent", "content": content, "channels": []string{"channel-a"},
+		}, map[string]string{"X-API-Key": sendKey, "Idempotency-Key": "released-key"})
+	}
+	resp, data = sendWithKey("first payload")
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("send for delete status = %d, body = %s", resp.StatusCode, data)
+	}
+	createdNtf := decode[model.Notification](t, data).ID
+	resp, data = api.do(http.MethodDelete, "/api/v1/notifications/"+createdNtf, nil)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete notification status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/notifications/"+createdNtf, nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("get deleted notification status = %d, body = %s, want 404", resp.StatusCode, data)
+	}
+	resp, data = sendWithKey("second payload")
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("resend after delete status = %d, body = %s", resp.StatusCode, data)
+	}
+	if decode[model.Notification](t, data).ID == createdNtf {
+		t.Fatal("resend after delete reused deleted notification id")
+	}
+	resp, data = api.do(http.MethodDelete, "/api/v1/notifications/missing", nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("delete missing notification status = %d, body = %s, want 404", resp.StatusCode, data)
+	}
+}
+
+func TestRetryNotificationAPI(t *testing.T) {
+	api := newTestAPI(t)
+	channelID := createTestChannelID(t, api, "retry-log", "log", map[string]any{"level": "debug"})
+	channelName := "retry-log"
+
+	resp, data := api.do(http.MethodPost, "/api/v1/notifications", map[string]any{
+		"title": "retry api", "content": "first fails", "channels": []string{channelName},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("send failing notification status = %d, body = %s", resp.StatusCode, data)
+	}
+	failed := decode[model.Notification](t, data)
+	if failed.Status != model.StatusFailed || len(failed.Deliveries) != 1 || len(failed.Deliveries[0].Attempts) != 1 {
+		t.Fatalf("failed notification = %+v", failed)
+	}
+
+	resp, data = api.do(http.MethodPatch, "/api/v1/channels/"+channelID, map[string]any{
+		"config": map[string]any{"level": "info"},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("fix channel config status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodPost, "/api/v1/notifications/"+failed.ID+"/retry", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("retry notification status = %d, body = %s", resp.StatusCode, data)
+	}
+	retried := decode[model.Notification](t, data)
+	if retried.Status != model.StatusSuccess || len(retried.Deliveries) != 1 || len(retried.Deliveries[0].Attempts) != 2 ||
+		retried.Deliveries[0].Attempts[0].Status != model.DeliveryStatusFailed ||
+		retried.Deliveries[0].Attempts[1].Status != model.DeliveryStatusSuccess {
+		t.Fatalf("retried notification = %+v", retried)
+	}
+	resp, data = api.do(http.MethodPost, "/api/v1/notifications/"+failed.ID+"/retry", nil)
+	if resp.StatusCode != http.StatusConflict || errorCode(t, data) != "no_failed_deliveries" {
+		t.Fatalf("second retry = %d %s, want 409 no_failed_deliveries", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodPost, "/api/v1/notifications/missing/retry", nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("retry missing notification = %d %s, want 404", resp.StatusCode, data)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	seed := func(id string, status model.NotificationStatus, ds model.DeliveryStatus) {
+		t.Helper()
+		if err := api.st.CreateNotification(t.Context(), &model.Notification{
+			ID: id, Title: id, Content: "body", Severity: model.SeverityInfo,
+			Metadata: json.RawMessage(`{}`), Status: status, CreatedAt: now,
+		}, []model.Delivery{{
+			ID: id + "-d", NotificationID: id, ChannelID: "ch_1", ChannelName: "log",
+			ChannelType: model.ChannelTypeLog, Status: ds, CreatedAt: now,
+		}}); err != nil {
+			t.Fatalf("seed %s: %v", id, err)
+		}
+	}
+	seed("ntf_processing_api", model.StatusProcessing, model.DeliveryStatusPending)
+	seed("ntf_pending_api", model.StatusPartial, model.DeliveryStatusPending)
+	for _, id := range []string{"ntf_processing_api", "ntf_pending_api"} {
+		resp, data = api.do(http.MethodPost, "/api/v1/notifications/"+id+"/retry", nil)
+		if resp.StatusCode != http.StatusConflict || errorCode(t, data) != "notification_processing" {
+			t.Fatalf("retry %s = %d %s, want 409 notification_processing", id, resp.StatusCode, data)
+		}
+	}
+}
+
+func TestIdempotencyScopeHTTP(t *testing.T) {
+	api := newTestAPI(t)
+	createTestChannelID(t, api, "local-log", "log", map[string]any{"level": "info"})
+	appA := createTestApplication(t, api, "A 应用")
+	appB := createTestApplication(t, api, "B 应用")
+	_, keyA := createTestSendKey(t, api, appA, "key-a", nil)
+	_, keyB := createTestSendKey(t, api, appB, "key-b", nil)
+
+	send := func(apiKey, content string) (*http.Response, []byte) {
+		if apiKey == "" {
+			apiKey = testAPIKey
+		}
+		headers := map[string]string{"Idempotency-Key": "shared-http-key", "X-API-Key": apiKey}
+		return api.doWithHeaders(http.MethodPost, "/api/v1/notifications", map[string]any{
+			"title": "idempotent http", "content": content, "channels": []string{"local-log"},
+		}, headers)
+	}
+	resp, data := send(keyA, "payload A")
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("send A status = %d, body = %s", resp.StatusCode, data)
+	}
+	idA := decode[model.Notification](t, data).ID
+	resp, data = send(keyB, "payload B")
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("send B same key status = %d, body = %s", resp.StatusCode, data)
+	}
+	idB := decode[model.Notification](t, data).ID
+	if idA == idB {
+		t.Fatal("different apps with same idempotency key got same notification")
+	}
+	resp, data = send(keyA, "payload A changed")
+	if resp.StatusCode != http.StatusConflict || errorCode(t, data) != "idempotency_conflict" {
+		t.Fatalf("same app conflict = %d %s", resp.StatusCode, data)
+	}
+	resp, data = send("", "payload admin")
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("admin scope same key status = %d, body = %s", resp.StatusCode, data)
+	}
+	idAdmin := decode[model.Notification](t, data).ID
+	if idAdmin == idA || idAdmin == idB {
+		t.Fatal("admin scope reused app notification id")
 	}
 }

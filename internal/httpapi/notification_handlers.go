@@ -1,11 +1,14 @@
 package httpapi
 
 import (
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 
@@ -86,6 +89,69 @@ type supportedChannelView struct {
 	Type model.ChannelType `json:"type"`
 }
 
+func parseNotificationFilter(c *gin.Context) (model.NotificationFilter, error) {
+	filter := model.NotificationFilter{}
+	if raw := strings.TrimSpace(c.Query("application_id")); raw != "" {
+		filter.ApplicationID = raw
+	}
+	if raw := strings.TrimSpace(c.Query("status")); raw != "" {
+		status := model.NotificationStatus(raw)
+		if !status.Valid() {
+			return filter, fmt.Errorf("status must be one of processing, success, partial or failed")
+		}
+		filter.Status = status
+	}
+	if raw := strings.TrimSpace(c.Query("severity")); raw != "" {
+		severity := model.Severity(raw)
+		if !severity.Valid() {
+			return filter, fmt.Errorf("severity must be one of info, warning or critical")
+		}
+		filter.Severity = severity
+	}
+	if raw := strings.TrimSpace(c.Query("delivery_status")); raw != "" {
+		status := model.DeliveryStatus(raw)
+		if !status.Valid() {
+			return filter, fmt.Errorf("delivery_status must be one of pending, success or failed")
+		}
+		filter.DeliveryStatus = status
+	}
+	if raw := strings.TrimSpace(c.Query("q")); raw != "" {
+		if utf8.RuneCountInString(raw) > 100 {
+			return filter, fmt.Errorf("q must be at most 100 characters")
+		}
+		filter.Keyword = raw
+	}
+	if raw := strings.TrimSpace(c.Query("channel")); raw != "" {
+		filter.Channel = raw
+	}
+	parseTime := func(name string) (*time.Time, error) {
+		raw := strings.TrimSpace(c.Query(name))
+		if raw == "" {
+			return nil, nil
+		}
+		value, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			return nil, fmt.Errorf("%s must be a valid RFC 3339 timestamp", name)
+		}
+		value = value.UTC()
+		return &value, nil
+	}
+	from, err := parseTime("from")
+	if err != nil {
+		return filter, err
+	}
+	to, err := parseTime("to")
+	if err != nil {
+		return filter, err
+	}
+	if from != nil && to != nil && from.After(*to) {
+		return filter, fmt.Errorf("from must not be after to")
+	}
+	filter.From = from
+	filter.To = to
+	return filter, nil
+}
+
 func (h *Handlers) listNotifications(c *gin.Context) {
 	limit, err := parseLimit(c.Query("limit"))
 	if err != nil {
@@ -97,27 +163,13 @@ func (h *Handlers) listNotifications(c *gin.Context) {
 		badRequest(c, err.Error())
 		return
 	}
-
-	filter := model.NotificationFilter{Limit: limit, Offset: offset}
-	if raw := strings.TrimSpace(c.Query("application_id")); raw != "" {
-		filter.ApplicationID = raw
+	filter, err := parseNotificationFilter(c)
+	if err != nil {
+		badRequest(c, err.Error())
+		return
 	}
-	if raw := strings.TrimSpace(c.Query("status")); raw != "" {
-		status := model.NotificationStatus(raw)
-		if !status.Valid() {
-			badRequest(c, "status must be one of processing, success, partial or failed")
-			return
-		}
-		filter.Status = status
-	}
-	if raw := strings.TrimSpace(c.Query("severity")); raw != "" {
-		severity := model.Severity(raw)
-		if !severity.Valid() {
-			badRequest(c, "severity must be one of info, warning or critical")
-			return
-		}
-		filter.Severity = severity
-	}
+	filter.Limit = limit
+	filter.Offset = offset
 
 	items, total, err := h.service.ListNotifications(c.Request.Context(), filter)
 	if err != nil {
@@ -130,6 +182,115 @@ func (h *Handlers) listNotifications(c *gin.Context) {
 		"limit":  limit,
 		"offset": offset,
 	})
+}
+
+func (h *Handlers) exportNotifications(c *gin.Context) {
+	filter, err := parseNotificationFilter(c)
+	if err != nil {
+		badRequest(c, err.Error())
+		return
+	}
+	format := strings.ToLower(strings.TrimSpace(c.Query("format")))
+	if format == "" {
+		format = "csv"
+	}
+	if format != "csv" && format != "json" {
+		badRequest(c, "format must be csv or json")
+		return
+	}
+	items, err := h.service.ExportNotifications(c.Request.Context(), filter)
+	if err != nil {
+		h.serviceError(c, err)
+		return
+	}
+	filename := fmt.Sprintf("notifications-%s.%s", time.Now().UTC().Format("20060102-150405"), format)
+	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	if format == "json" {
+		for i := range items {
+			for j := range items[i].Deliveries {
+				items[i].Deliveries[j].ChannelConfig = nil
+			}
+		}
+		c.JSON(http.StatusOK, gin.H{"items": items})
+		return
+	}
+
+	c.Header("Content-Type", "text/csv; charset=utf-8")
+	c.Status(http.StatusOK)
+	writer := csv.NewWriter(c.Writer)
+	if err := writer.Write([]string{
+		"id", "application_id", "application_name", "title", "content", "severity", "status",
+		"created_at", "finished_at", "delivery_count", "success_count", "failed_count", "pending_count", "channels",
+	}); err != nil {
+		h.logger.Error("write export csv header failed", "error", err)
+		return
+	}
+	for _, notification := range items {
+		successes, failed, pending := 0, 0, 0
+		channels := make([]string, 0, len(notification.Deliveries))
+		for _, delivery := range notification.Deliveries {
+			switch delivery.Status {
+			case model.DeliveryStatusSuccess:
+				successes++
+			case model.DeliveryStatusFailed:
+				failed++
+			case model.DeliveryStatusPending:
+				pending++
+			}
+			channels = append(channels, delivery.ChannelName+":"+string(delivery.Status))
+		}
+		finishedAt := ""
+		if notification.FinishedAt != nil {
+			finishedAt = notification.FinishedAt.UTC().Format(time.RFC3339)
+		}
+		row := []string{
+			notification.ID,
+			notification.ApplicationID,
+			notification.ApplicationName,
+			notification.Title,
+			notification.Content,
+			string(notification.Severity),
+			string(notification.Status),
+			notification.CreatedAt.UTC().Format(time.RFC3339),
+			finishedAt,
+			strconv.Itoa(len(notification.Deliveries)),
+			strconv.Itoa(successes),
+			strconv.Itoa(failed),
+			strconv.Itoa(pending),
+			strings.Join(channels, ";"),
+		}
+		if err := writer.Write(row); err != nil {
+			h.logger.Error("write export csv row failed", "notification_id", notification.ID, "error", err)
+			return
+		}
+	}
+	writer.Flush()
+	if err := writer.Error(); err != nil {
+		h.logger.Error("flush export csv failed", "error", err)
+	}
+}
+
+func (h *Handlers) deleteNotification(c *gin.Context) {
+	if err := h.service.DeleteNotification(c.Request.Context(), c.Param("id")); err != nil {
+		h.serviceError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+func (h *Handlers) retryNotification(c *gin.Context) {
+	updated, err := h.service.RetryNotification(c.Request.Context(), c.Param("id"))
+	if err != nil {
+		h.serviceError(c, err)
+		return
+	}
+	h.logger.Info("notification retried",
+		"notification_id", updated.ID,
+		"status", updated.Status,
+		"deliveries", len(updated.Deliveries),
+		"client_ip", c.ClientIP(),
+		"request_id", requestIDFrom(c))
+	c.JSON(http.StatusOK, notificationForScope(c, updated))
 }
 
 func (h *Handlers) getNotification(c *gin.Context) {

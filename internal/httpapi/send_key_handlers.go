@@ -18,6 +18,8 @@ type sendKeyView struct {
 	KeyHint         string     `json:"key_hint"`
 	AllowedChannels []string   `json:"allowed_channels"`
 	ExpiresAt       *time.Time `json:"expires_at"`
+	LastUsedAt      *time.Time `json:"last_used_at"`
+	UseCount        int64      `json:"use_count"`
 	CreatedAt       time.Time  `json:"created_at"`
 }
 
@@ -29,6 +31,8 @@ type createdSendKeyView struct {
 	KeyHint         string     `json:"key_hint"`
 	AllowedChannels []string   `json:"allowed_channels"`
 	ExpiresAt       *time.Time `json:"expires_at"`
+	LastUsedAt      *time.Time `json:"last_used_at"`
+	UseCount        int64      `json:"use_count"`
 	CreatedAt       time.Time  `json:"created_at"`
 	APIKey          string     `json:"api_key"`
 }
@@ -46,6 +50,8 @@ func newSendKeyView(value *model.SendKey) sendKeyView {
 		KeyHint:         value.KeyHint,
 		AllowedChannels: allowed,
 		ExpiresAt:       value.ExpiresAt,
+		LastUsedAt:      value.LastUsedAt,
+		UseCount:        value.UseCount,
 		CreatedAt:       value.CreatedAt,
 	}
 }
@@ -60,6 +66,8 @@ func newCreatedSendKeyView(value *model.SendKey, apiKey string) createdSendKeyVi
 		KeyHint:         view.KeyHint,
 		AllowedChannels: view.AllowedChannels,
 		ExpiresAt:       view.ExpiresAt,
+		LastUsedAt:      view.LastUsedAt,
+		UseCount:        view.UseCount,
 		CreatedAt:       view.CreatedAt,
 		APIKey:          apiKey,
 	}
