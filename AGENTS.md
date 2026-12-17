@@ -42,8 +42,12 @@ make test-e2e-build # 从当前源码构建后运行 E2E
 
 ## 安全约定
 
-- API Key：管理员 API 密钥和发送密钥只能通过管理台或管理员 API（`/api/v1/admin-keys`、`/api/v1/send-keys`）创建，不从环境变量读取；管理员密钥默认关闭，仅在需要程序化管理时由管理员会话创建。发送密钥必须归属已存在的应用（`/api/v1/applications`），同一应用可多密钥轮换、名称在应用内唯一，不同应用可同名；应用不提供删除；管理员密钥不归属应用。
-- 通知归属：使用发送密钥创建的通知保存 `application_id`，列表/详情返回 `application_id`/`application_name` 并支持按 `application_id` 筛选；删除或过期密钥只吊销鉴权，不删除通知、不影响应用历史；管理员密钥、Web 会话与升级前旧通知不归属应用；应用重命名即时反映当前名称。
+- API Key：管理员 API 密钥和发送密钥只能通过管理台或管理员 API（`/api/v1/admin-keys`、`/api/v1/send-keys`）创建，不从环境变量读取；管理员密钥默认关闭，仅在需要程序化管理时由管理员会话创建。发送密钥必须归属已存在且启用的应用（`/api/v1/applications`），同一应用可多密钥轮换、名称在应用内唯一，不同应用可同名；应用不提供删除，但支持启用/停用；管理员密钥不归属应用。
+- 应用停用与密钥统计：`PATCH /api/v1/applications/{id}` 部分更新 `name`/`enabled`（至少提供一个）；停用应用的发送密钥鉴权统一返回 `401`，停用期间新建发送密钥返回 `400 invalid_request`，密钥/历史/配置保留，重新启用后未过期密钥恢复可用，停用应用密钥仍可在 `/send-keys` 查看和删除。发送密钥每次鉴权成功更新 `last_used_at` 并递增 `use_count`（统计失败仅 warning 不阻塞鉴权）；管理台轮换预填原允许渠道且不自动删除旧密钥，删除旧密钥需确认。
+- 通知归属：使用发送密钥创建的通知保存 `application_id`，列表/详情返回 `application_id`/`application_name` 并支持按 `application_id` 筛选；删除、过期密钥或停用应用只吊销鉴权，不删除通知、不影响应用历史；管理员密钥、Web 会话与升级前旧通知不归属应用；应用重命名即时反映当前名称。
+- 幂等作用域：幂等键按 `(COALESCE(application_id,''), idempotency_key)` 隔离；发送密钥作用域为其应用，管理员/Web 会话共享空作用域；不同应用可复用同一 key 且互不重放/冲突；同一作用域相同内容重放、不同内容返回 `409`。删除通知或渠道级联删除通知、过期清理时释放对应幂等键。
+- 通知检索/导出/删除：列表筛选 `from`/`to`（RFC3339 闭区间，`from` 不晚于 `to`）、`q`（标题/内容 ASCII 大小写不敏感子串，最长 100 字符）、`channel` 与 `delivery_status` 以 AND 组合；同时提供 `channel` 与 `delivery_status` 时必须匹配同一条投递记录。`GET /notifications/export` 仅管理员可用，`format=csv|json`（默认 csv），复用全部筛选、忽略分页，响应带附件头；CSV 列固定为 `id,application_id,application_name,title,content,severity,status,created_at,finished_at,delivery_count,success_count,failed_count,pending_count,channels`，JSON 为 `{"items":[...]}`（含 deliveries/attempts）；两种格式均不得导出 `channel_config`。`DELETE /notifications/{id}` 仅管理员可用，事务级联删除投递/尝试并释放幂等键。
+- 投递尝试与手动重试：投递结果通过 `RecordDeliveryAttempt` 更新并追加 `delivery_attempts`（启动恢复同步处理待处理尝试；迁移 `014` 回填既有投递）。`POST /notifications/{id}/retry` 仅管理员可用，同步串行重试全部 `failed` 投递并使用当前渠道配置（渠道删除/禁用或发信配置不可用时记录失败尝试）；通知 `processing` 或含 `pending` 投递返回 `409 notification_processing`，无失败返回 `409 no_failed_deliveries`，不存在返回 `404`；返回 200 最新通知并重算状态。重试不增加 `notify_hub_notifications_total`，增加 `notify_hub_deliveries_total`/`notify_hub_deliveries_in_flight` 与 `notify_hub_notification_retries_total{status}`；尝试记录与重试日志不得输出完整密钥、摘要、邮件密码或 Webhook 鉴权头。
 - 管理员密钥和发送密钥完整密钥只在创建响应中返回一次，数据库只保存 SHA-256 摘要；禁止在列表、日志、错误响应和审计日志中输出完整密钥或摘要；删除密钥后立即失效。
 - Web 管理台使用用户名密码登录（默认 `admin` / `notify-hub`，首次登录强制改密，新密码至少 12 字符），会话 Cookie 使用 HttpOnly + SameSite=Strict，非安全方法校验 `X-CSRF-Token`；API Key 继续用于 API 客户端。
 - 不在日志、错误响应、测试输出中打印密钥、邮件密码或 Webhook 鉴权头。
