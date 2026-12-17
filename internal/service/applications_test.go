@@ -1,6 +1,8 @@
 package service_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"testing"
@@ -92,5 +94,97 @@ func TestSendKeyApplicationValidation(t *testing.T) {
 	}
 	if created.ApplicationID != app.ID || created.ApplicationName != "支付系统" {
 		t.Fatalf("created send key application = %q/%q, want %q/支付系统", created.ApplicationID, created.ApplicationName, app.ID)
+	}
+}
+
+func TestApplicationUpdatesAndDisable(t *testing.T) {
+	svc, _ := newTestService(t, 2*time.Second)
+	ctx := t.Context()
+
+	app, err := svc.CreateApplication(ctx, service.ApplicationInput{Name: "支付系统"})
+	if err != nil {
+		t.Fatalf("CreateApplication() error = %v", err)
+	}
+	if !app.Enabled {
+		t.Fatalf("created application Enabled = false, want true")
+	}
+	time.Sleep(time.Millisecond)
+	renamedOnly := " 支付系统-新 "
+	updated, err := svc.UpdateApplication(ctx, app.ID, service.ApplicationUpdate{Name: &renamedOnly})
+	if err != nil {
+		t.Fatalf("UpdateApplication(name) error = %v", err)
+	}
+	if updated.Name != "支付系统-新" || !updated.Enabled || !updated.UpdatedAt.After(app.UpdatedAt) {
+		t.Fatalf("updated application (name) = %+v", updated)
+	}
+	disabled := false
+	updated, err = svc.UpdateApplication(ctx, app.ID, service.ApplicationUpdate{Enabled: &disabled})
+	if err != nil {
+		t.Fatalf("UpdateApplication(disable) error = %v", err)
+	}
+	if updated.Enabled || updated.Name != "支付系统-新" {
+		t.Fatalf("updated application (disable) = %+v", updated)
+	}
+	enabled := true
+	finalName := " 支付系统-最终 "
+	updated, err = svc.UpdateApplication(ctx, app.ID, service.ApplicationUpdate{Name: &finalName, Enabled: &enabled})
+	if err != nil {
+		t.Fatalf("UpdateApplication(both) error = %v", err)
+	}
+	if !updated.Enabled || updated.Name != "支付系统-最终" {
+		t.Fatalf("updated application (both) = %+v", updated)
+	}
+	if _, err := svc.UpdateApplication(ctx, app.ID, service.ApplicationUpdate{}); !errors.Is(err, service.ErrInvalidInput) {
+		t.Fatalf("UpdateApplication(empty) error = %v, want ErrInvalidInput", err)
+	}
+	emptyName := "   "
+	if _, err := svc.UpdateApplication(ctx, app.ID, service.ApplicationUpdate{Name: &emptyName}); !errors.Is(err, service.ErrInvalidInput) {
+		t.Fatalf("UpdateApplication(empty name) error = %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.UpdateApplication(ctx, "missing", service.ApplicationUpdate{Enabled: &enabled}); !errors.Is(err, service.ErrApplicationNotFound) {
+		t.Fatalf("UpdateApplication(missing) error = %v, want ErrApplicationNotFound", err)
+	}
+	if _, err := svc.CreateApplication(ctx, service.ApplicationInput{Name: "告警系统"}); err != nil {
+		t.Fatalf("CreateApplication(second) error = %v", err)
+	}
+	conflictName := "告警系统"
+	if _, err := svc.UpdateApplication(ctx, app.ID, service.ApplicationUpdate{Name: &conflictName}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("UpdateApplication(conflict) error = %v, want store.ErrConflict", err)
+	}
+}
+
+func TestSendKeyUnderDisabledApplication(t *testing.T) {
+	svc, _ := newTestService(t, 2*time.Second)
+	ctx := t.Context()
+
+	app, err := svc.CreateApplication(ctx, service.ApplicationInput{Name: "支付系统"})
+	if err != nil {
+		t.Fatalf("CreateApplication() error = %v", err)
+	}
+	created, secret, err := svc.CreateSendKey(ctx, service.SendKeyInput{Name: "primary", ApplicationID: app.ID})
+	if err != nil {
+		t.Fatalf("CreateSendKey() error = %v", err)
+	}
+	sum := sha256.Sum256([]byte(secret))
+	hash := hex.EncodeToString(sum[:])
+	if _, err := svc.FindSendKeyByHash(ctx, hash); err != nil {
+		t.Fatalf("FindSendKeyByHash(enabled app) error = %v", err)
+	}
+	disabled := false
+	if _, err := svc.UpdateApplication(ctx, app.ID, service.ApplicationUpdate{Enabled: &disabled}); err != nil {
+		t.Fatalf("UpdateApplication(disable) error = %v", err)
+	}
+	if _, err := svc.FindSendKeyByHash(ctx, hash); !errors.Is(err, service.ErrSendKeyNotFound) {
+		t.Fatalf("FindSendKeyByHash(disabled app) error = %v, want ErrSendKeyNotFound", err)
+	}
+	if _, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{Name: "blocked", ApplicationID: app.ID}); !errors.Is(err, service.ErrInvalidInput) {
+		t.Fatalf("CreateSendKey(disabled app) error = %v, want ErrInvalidInput", err)
+	}
+	enabled := true
+	if _, err := svc.UpdateApplication(ctx, app.ID, service.ApplicationUpdate{Enabled: &enabled}); err != nil {
+		t.Fatalf("UpdateApplication(enable) error = %v", err)
+	}
+	if got, err := svc.FindSendKeyByHash(ctx, hash); err != nil || got.ID != created.ID {
+		t.Fatalf("FindSendKeyByHash(re-enabled) = %+v, %v", got, err)
 	}
 }

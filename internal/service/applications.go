@@ -18,6 +18,12 @@ type ApplicationInput struct {
 	Name string
 }
 
+// ApplicationUpdate describes a partial application update.
+type ApplicationUpdate struct {
+	Name    *string
+	Enabled *bool
+}
+
 // ListApplications returns all applications ordered by name.
 func (s *Service) ListApplications(ctx context.Context) ([]model.Application, error) {
 	return s.store.ListApplications(ctx)
@@ -45,6 +51,7 @@ func (s *Service) CreateApplication(ctx context.Context, in ApplicationInput) (*
 	app := &model.Application{
 		ID:        newID(),
 		Name:      name,
+		Enabled:   true,
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
@@ -54,11 +61,18 @@ func (s *Service) CreateApplication(ctx context.Context, in ApplicationInput) (*
 	return app, nil
 }
 
-// RenameApplication updates an application's display name.
-func (s *Service) RenameApplication(ctx context.Context, id string, in ApplicationInput) (*model.Application, error) {
-	name, err := normalizeApplicationName(in.Name)
-	if err != nil {
-		return nil, err
+// UpdateApplication partially updates an application's name and enabled state.
+func (s *Service) UpdateApplication(ctx context.Context, id string, in ApplicationUpdate) (*model.Application, error) {
+	if in.Name == nil && in.Enabled == nil {
+		return nil, fmt.Errorf("%w: name or enabled is required", ErrInvalidInput)
+	}
+	var normalizedName string
+	if in.Name != nil {
+		name, err := normalizeApplicationName(*in.Name)
+		if err != nil {
+			return nil, err
+		}
+		normalizedName = name
 	}
 	app, err := s.store.GetApplication(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
@@ -67,7 +81,12 @@ func (s *Service) RenameApplication(ctx context.Context, id string, in Applicati
 	if err != nil {
 		return nil, fmt.Errorf("find application: %w", err)
 	}
-	app.Name = name
+	if in.Name != nil {
+		app.Name = normalizedName
+	}
+	if in.Enabled != nil {
+		app.Enabled = *in.Enabled
+	}
 	app.UpdatedAt = s.now().UTC()
 	if err := s.store.UpdateApplication(ctx, app); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -76,6 +95,12 @@ func (s *Service) RenameApplication(ctx context.Context, id string, in Applicati
 		return nil, err
 	}
 	return app, nil
+}
+
+// RenameApplication updates an application's display name.
+func (s *Service) RenameApplication(ctx context.Context, id string, in ApplicationInput) (*model.Application, error) {
+	name := in.Name
+	return s.UpdateApplication(ctx, id, ApplicationUpdate{Name: &name})
 }
 
 func normalizeApplicationName(raw string) (string, error) {

@@ -217,3 +217,57 @@ func TestSendKeyRotationPreservesApplicationHistory(t *testing.T) {
 		}
 	}
 }
+
+func TestSendKeyUsageTracking(t *testing.T) {
+	svc, st := newTestService(t, 2*time.Second)
+	ctx := t.Context()
+
+	app, err := svc.CreateApplication(ctx, service.ApplicationInput{Name: "支付系统"})
+	if err != nil {
+		t.Fatalf("CreateApplication() error = %v", err)
+	}
+	created, secret, err := svc.CreateSendKey(ctx, service.SendKeyInput{Name: "primary", ApplicationID: app.ID})
+	if err != nil {
+		t.Fatalf("CreateSendKey() error = %v", err)
+	}
+	sum := sha256.Sum256([]byte(secret))
+	hash := hex.EncodeToString(sum[:])
+	if _, err := svc.FindSendKeyByHash(ctx, hash); err != nil {
+		t.Fatalf("FindSendKeyByHash(first) error = %v", err)
+	}
+	if _, err := svc.FindSendKeyByHash(ctx, hash); err != nil {
+		t.Fatalf("FindSendKeyByHash(second) error = %v", err)
+	}
+	if _, err := svc.FindSendKeyByHash(ctx, "missing-hash"); !errors.Is(err, service.ErrSendKeyNotFound) {
+		t.Fatalf("FindSendKeyByHash(missing) error = %v, want ErrSendKeyNotFound", err)
+	}
+	past := time.Now().UTC().Add(-time.Hour)
+	expiredSecret := "expired-usage-secret"
+	expiredSum := sha256.Sum256([]byte(expiredSecret))
+	if err := st.CreateSendKey(ctx, &model.SendKey{
+		ID: "snd_expired_usage", ApplicationID: app.ID, Name: "expired",
+		KeyHash: hex.EncodeToString(expiredSum[:]), KeyHint: "nh_send_…test",
+		AllowedChannels: []string{}, ExpiresAt: &past, CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed expired key: %v", err)
+	}
+	if _, err := svc.FindSendKeyByHash(ctx, hex.EncodeToString(expiredSum[:])); !errors.Is(err, service.ErrSendKeyNotFound) {
+		t.Fatalf("FindSendKeyByHash(expired) error = %v, want ErrSendKeyNotFound", err)
+	}
+	items, err := svc.ListSendKeys(ctx)
+	if err != nil {
+		t.Fatalf("ListSendKeys() error = %v", err)
+	}
+	byID := make(map[string]model.SendKey, len(items))
+	for _, item := range items {
+		byID[item.ID] = item
+	}
+	used := byID[created.ID]
+	if used.UseCount != 2 || used.LastUsedAt == nil {
+		t.Fatalf("used key = %+v, want use_count=2 and last_used_at set", used)
+	}
+	expired := byID["snd_expired_usage"]
+	if expired.UseCount != 0 || expired.LastUsedAt != nil {
+		t.Fatalf("expired key = %+v, want no usage recorded", expired)
+	}
+}

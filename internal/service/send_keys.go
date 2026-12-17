@@ -51,6 +51,9 @@ func (s *Service) CreateSendKey(ctx context.Context, in SendKeyInput) (*model.Se
 	if err != nil {
 		return nil, "", fmt.Errorf("find application: %w", err)
 	}
+	if !app.Enabled {
+		return nil, "", fmt.Errorf("%w: application is disabled", ErrInvalidInput)
+	}
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
 		return nil, "", fmt.Errorf("%w: send key name is required", ErrInvalidInput)
@@ -124,6 +127,9 @@ func (s *Service) FindSendKeyByHash(ctx context.Context, hash string) (*model.Se
 	}
 	if keyExpired(key.ExpiresAt, s.now()) {
 		return nil, ErrSendKeyNotFound
+	}
+	if err := s.store.TouchSendKeyUsage(ctx, key.ID, s.now().UTC()); err != nil {
+		s.logger.Warn("record send key usage failed", "send_key_id", key.ID, "error", err)
 	}
 	return key, nil
 }

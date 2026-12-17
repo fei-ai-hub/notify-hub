@@ -45,6 +45,10 @@ var (
 	ErrAdminKeyNotFound = errors.New("admin key not found")
 	// ErrApplicationNotFound marks an unknown application.
 	ErrApplicationNotFound = errors.New("application not found")
+	// ErrNotificationProcessing marks a notification that cannot be retried yet.
+	ErrNotificationProcessing = errors.New("notification is still processing")
+	// ErrNoFailedDeliveries marks a notification without failed deliveries.
+	ErrNoFailedDeliveries = errors.New("no failed deliveries")
 )
 
 const (
@@ -64,6 +68,7 @@ type Service struct {
 	logger          *slog.Logger
 	dispatchTimeout time.Duration
 	deliverySlots   chan struct{}
+	retryMu         sync.Mutex
 	now             func() time.Time
 }
 
@@ -148,7 +153,7 @@ func (s *Service) Send(ctx context.Context, in SendInput) (*model.Notification, 
 	var fingerprint string
 	if idempotencyKey != "" {
 		fingerprint = idempotencyFingerprint(title, in.Content, severity, metadata, in.Channels)
-		existing, err := s.store.GetNotificationByIdempotencyKey(ctx, idempotencyKey)
+		existing, err := s.store.GetNotificationByIdempotencyKey(ctx, in.ApplicationID, idempotencyKey)
 		if err == nil {
 			return replayExisting(existing, fingerprint, in.AllowedChannels)
 		}
@@ -195,7 +200,7 @@ func (s *Service) Send(ctx context.Context, in SendInput) (*model.Notification, 
 
 	if err := s.store.CreateNotification(ctx, notification, deliveries); err != nil {
 		if idempotencyKey != "" {
-			if existing, lookupErr := s.store.GetNotificationByIdempotencyKey(context.WithoutCancel(ctx), idempotencyKey); lookupErr == nil {
+			if existing, lookupErr := s.store.GetNotificationByIdempotencyKey(context.WithoutCancel(ctx), in.ApplicationID, idempotencyKey); lookupErr == nil {
 				return replayExisting(existing, fingerprint, in.AllowedChannels)
 			}
 		}
@@ -232,6 +237,7 @@ func (s *Service) dispatch(ctx context.Context, notification *model.Notification
 
 			target := channels[index]
 			delivery := &deliveries[index]
+			startedAt := s.now().UTC()
 
 			var sendErr error
 			select {
@@ -270,7 +276,7 @@ func (s *Service) dispatch(ctx context.Context, notification *model.Notification
 			delivery.FinishedAt = &finishedAt
 			metrics.DeliveriesTotal.WithLabelValues(string(target.Type), string(status)).Inc()
 
-			if err := s.persistDeliveryResult(baseCtx, delivery.ID, status, errorMessage, finishedAt); err != nil {
+			if err := s.persistDeliveryResult(baseCtx, delivery.ID, status, errorMessage, startedAt, finishedAt); err != nil {
 				s.logger.Error("persist delivery result failed",
 					"notification_id", notification.ID,
 					"delivery_id", delivery.ID,
@@ -301,13 +307,13 @@ func (s *Service) dispatch(ctx context.Context, notification *model.Notification
 	}
 }
 
-func (s *Service) persistDeliveryResult(ctx context.Context, deliveryID string, status model.DeliveryStatus, errorMessage string, finishedAt time.Time) error {
+func (s *Service) persistDeliveryResult(ctx context.Context, deliveryID string, status model.DeliveryStatus, errorMessage string, startedAt, finishedAt time.Time) error {
 	const attempts = 3
 	const backoff = 25 * time.Millisecond
 
 	var err error
 	for attempt := 1; attempt <= attempts; attempt++ {
-		err = s.store.UpdateDeliveryResult(ctx, deliveryID, status, errorMessage, finishedAt)
+		err = s.store.RecordDeliveryAttempt(ctx, deliveryID, status, errorMessage, startedAt, finishedAt)
 		if err == nil {
 			return nil
 		}
@@ -344,6 +350,16 @@ func (s *Service) PurgeExpired(ctx context.Context, retention time.Duration) (in
 // ListNotifications returns notifications and the total count.
 func (s *Service) ListNotifications(ctx context.Context, filter model.NotificationFilter) ([]model.Notification, int, error) {
 	return s.store.ListNotifications(ctx, filter)
+}
+
+// ExportNotifications returns all matching notifications with deliveries and attempts.
+func (s *Service) ExportNotifications(ctx context.Context, filter model.NotificationFilter) ([]model.Notification, error) {
+	return s.store.ExportNotifications(ctx, filter)
+}
+
+// DeleteNotification removes a notification and its deliveries/attempts.
+func (s *Service) DeleteNotification(ctx context.Context, id string) error {
+	return s.store.DeleteNotification(ctx, id)
 }
 
 // Ready reports whether the backing store is reachable.

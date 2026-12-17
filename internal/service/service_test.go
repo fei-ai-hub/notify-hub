@@ -653,3 +653,61 @@ func createTestChannel(t *testing.T, svc *service.Service, name string, config j
 func boolPtr(value bool) *bool {
 	return &value
 }
+
+func TestSendIdempotencyScopedByApplication(t *testing.T) {
+	svc, _ := newTestService(t, 2*time.Second)
+	ctx := t.Context()
+	createTestChannel(t, svc, "log", json.RawMessage(`{"level":"info"}`))
+
+	appA, err := svc.CreateApplication(ctx, service.ApplicationInput{Name: "A 应用"})
+	if err != nil {
+		t.Fatalf("CreateApplication(A): %v", err)
+	}
+	appB, err := svc.CreateApplication(ctx, service.ApplicationInput{Name: "B 应用"})
+	if err != nil {
+		t.Fatalf("CreateApplication(B): %v", err)
+	}
+	base := service.SendInput{
+		Title:          "idempotent",
+		Content:        "first payload",
+		Channels:       []string{"log"},
+		IdempotencyKey: "same-key",
+	}
+	inputA := base
+	inputA.ApplicationID = appA.ID
+	firstA, err := svc.Send(ctx, inputA)
+	if err != nil {
+		t.Fatalf("Send(A): %v", err)
+	}
+	inputB := base
+	inputB.ApplicationID = appB.ID
+	inputB.Content = "second payload"
+	firstB, err := svc.Send(ctx, inputB)
+	if err != nil {
+		t.Fatalf("Send(B same key): %v", err)
+	}
+	if firstA.ID == firstB.ID {
+		t.Fatalf("app A/B same idempotency key returned same notification %q", firstA.ID)
+	}
+	replayA, err := svc.Send(ctx, inputA)
+	if err != nil {
+		t.Fatalf("Send(A replay): %v", err)
+	}
+	if replayA.ID != firstA.ID {
+		t.Fatalf("replay A ID = %q, want %q", replayA.ID, firstA.ID)
+	}
+	conflictA := inputA
+	conflictA.Content = "different payload"
+	if _, err := svc.Send(ctx, conflictA); !errors.Is(err, service.ErrIdempotencyConflict) {
+		t.Fatalf("Send(A conflict) error = %v, want ErrIdempotencyConflict", err)
+	}
+	adminInput := base
+	adminInput.Content = "admin payload"
+	adminFirst, err := svc.Send(ctx, adminInput)
+	if err != nil {
+		t.Fatalf("Send(admin scope): %v", err)
+	}
+	if adminFirst.ID == firstA.ID || adminFirst.ID == firstB.ID {
+		t.Fatalf("admin scope reused application notification id %q", adminFirst.ID)
+	}
+}

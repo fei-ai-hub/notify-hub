@@ -50,6 +50,15 @@ var (
 			Help:      "Channel deliveries currently being attempted.",
 		},
 	)
+
+	NotificationRetriesTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "notify_hub",
+			Name:      "notification_retries_total",
+			Help:      "Manual notification retries by final status.",
+		},
+		[]string{"status"},
+	)
 )
 
 func init() {
@@ -59,5 +68,6 @@ func init() {
 		NotificationsTotal,
 		DeliveriesTotal,
 		DeliveriesInFlight,
+		NotificationRetriesTotal,
 	)
 }
