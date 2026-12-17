@@ -451,7 +451,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 {
   "id": "0199c0a2-...",
   "title": "部署完成",
-  "content": "v0.6.0 已上线",
+  "content": "v0.7.0 已上线",
   "severity": "info",
   "metadata": {"env": "prod"},
   "status": "success",
@@ -512,7 +512,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 ```json
 {
   "title": "部署完成",
-  "content": "v0.6.0 已上线",
+  "content": "v0.7.0 已上线",
   "severity": "warning",
   "metadata": {"env": "prod", "service": "api"},
   "channels": ["ops-webhook", "ops-mail"]
