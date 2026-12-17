@@ -29,6 +29,10 @@ http://127.0.0.1:8080/
 
 管理台使用 hash 路由（`#/send`、`#/notifications`、`#/channels`、`#/applications`、`#/admin-keys`），因此不需要额外的 SPA fallback 路由；旧 `#/send-keys` 链接会自动跳转到 `#/applications`。登录后会展示强制修改密码页面，修改成功才进入管理台。
 
+## 浏览器端到端测试
+
+`scripts/ui_test.mjs` 使用 Playwright 操作真实 Chromium，CI 的 `browser-e2e` job 会在全新临时数据库上启动服务，验证登录/强制改密与会话 Cookie、渠道创建/编辑、应用启停与发送密钥轮换/删除旧密钥、通知发送/筛选/导出下载/尝试历史/失败重试/删除、退出与重新登录等关键路径。本地运行方式见根目录 README 的「浏览器端到端测试」一节；不要在已有数据或生产实例上运行。
+
 ## 文件
 
 ```text

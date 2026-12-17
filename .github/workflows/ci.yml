@@ -43,8 +43,69 @@ jobs:
       - name: Run end-to-end tests
         run: python3 scripts/e2e_test.py --build
 
+  browser-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: scripts/package-lock.json
+      - name: Install Playwright
+        working-directory: scripts
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Browser e2e
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/notify-hub-browser-e2e
+          mkdir -p /tmp/notify-hub-browser-e2e
+          go build -o /tmp/notify-hub-browser-e2e/notify-hub ./cmd/notify-hub
+          NOTIFY_HTTP_ADDR=127.0.0.1:18081 \
+          NOTIFY_DB_PATH=/tmp/notify-hub-browser-e2e/notify-hub.db \
+          NOTIFY_SECRET_KEY=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff \
+          NOTIFY_ADMIN_USERNAME=admin \
+          NOTIFY_ADMIN_PASSWORD=browser-e2e-initial-password \
+          NOTIFY_LOG_FORMAT=text \
+          NOTIFY_LOG_LEVEL=info \
+          NOTIFY_RATE_LIMIT_RPS=1000 \
+          NOTIFY_RATE_LIMIT_BURST=1000 \
+          /tmp/notify-hub-browser-e2e/notify-hub >/tmp/notify-hub-browser-e2e/server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18081/readyz >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18081/readyz >/dev/null
+          if ! NOTIFY_UI_URL=http://127.0.0.1:18081 \
+            NOTIFY_ADMIN_USERNAME=admin \
+            NOTIFY_ADMIN_PASSWORD=browser-e2e-initial-password \
+            NOTIFY_UI_SCREENSHOT_DIR="$PWD/browser-e2e-artifacts" \
+            node scripts/ui_test.mjs; then
+            mkdir -p browser-e2e-artifacts
+            cp /tmp/notify-hub-browser-e2e/server.log browser-e2e-artifacts/server.log 2>/dev/null || true
+            echo "--- notify-hub server log ---"
+            cat /tmp/notify-hub-browser-e2e/server.log
+            exit 1
+          fi
+      - name: Upload browser failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-e2e-artifacts
+          path: browser-e2e-artifacts
+          if-no-files-found: ignore
+
   publish:
-    needs: [test, e2e]
+    needs: [test, e2e, browser-e2e]
     if: >-
       github.event_name == 'release' &&
       github.event.action == 'published' &&

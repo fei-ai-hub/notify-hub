@@ -151,7 +151,8 @@ notify-hub/
 │   ├── service/           # 通知编排、密钥、发信配置、幂等与并发投递
 │   ├── session/           # Web 会话与 CSRF token（内存）
 │   └── store/             # SQLite 连接、迁移、查询与加密存储
-├── scripts/e2e_test.py    # 端到端测试
+├── scripts/e2e_test.py    # HTTP/API 与容器端到端测试
+├── scripts/ui_test.mjs    # Playwright 浏览器端到端测试
 ├── web/                   # 内嵌 Web 管理台（原生 HTML/CSS/JS）
 ├── .github/workflows/     # CI + GHCR 发布
 ├── docs/                  # API、外部接入、设计、运维文档与发布模板
@@ -355,7 +356,7 @@ make docker-build   # 本地构建镜像（开发覆盖文件）
 make deploy         # 生产：docker compose pull && up -d
 ```
 
-CI 配置位于 `.github/workflows/ci.yml`：push 和 PR 会运行 `gofmt`、`go vet`、`go test -race`、`govulncheck`，并单独运行 Docker Compose 端到端测试。默认分支 push 只运行测试；本项目未启用 `:main` 开发镜像。发布非 draft、非 prerelease 的 GitHub Release（tag `vX.Y.Z`）后，才会在测试和 E2E 通过后调用组织 reusable workflow 发布 `ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z` 与 `latest` 多架构镜像并校验 Public 可见性；单纯推送 `v*` tag 不发布镜像。
+CI 配置位于 `.github/workflows/ci.yml`：push 和 PR 会运行 `gofmt`、`go vet`、`go test -race`、`govulncheck`，并单独运行 Docker Compose 端到端测试（`e2e`）与 Playwright 真实浏览器端到端测试（`browser-e2e`）。默认分支 push 只运行测试；本项目未启用 `:main` 开发镜像。发布非 draft、非 prerelease 的 GitHub Release（tag `vX.Y.Z`）后，才会在测试、E2E 与浏览器 E2E 通过后调用组织 reusable workflow 发布 `ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z` 与 `latest` 多架构镜像并校验 Public 可见性；单纯推送 `v*` tag 不发布镜像。
 
 ### 端到端测试
 
@@ -374,6 +375,23 @@ python3 scripts/e2e_test.py --keep # 排查问题时保留容器、数据目录�
 ```
 
 镜像不存在时脚本会自动构建。`--build` 会把当前 shell 的 `http_proxy`、`https_proxy`、`no_proxy` 作为 build args 传给 BuildKit，需要代理时先在当前 shell 设置好。当前邮件测试使用本地 Mock SMTP 的 `tls_mode=none` 模式；真实 SMTP 的 STARTTLS、implicit TLS 和认证仍需单独验证。
+
+### 浏览器端到端测试
+
+`scripts/ui_test.mjs` 使用 Playwright 驱动真实 Chromium，CI 的 `browser-e2e` job 会在干净的临时数据库上启动服务并执行，验证登录/强制改密与会话 Cookie、渠道创建与编辑、应用启停与发送密钥轮换/删除旧密钥、通知发送/筛选/导出下载/尝试历史/失败重试/删除、退出与重新登录等关键 UI 路径。
+
+本地运行需要 Node.js 20+：
+
+```bash
+(cd scripts && npm ci && npx playwright install chromium)
+# 另开终端启动一个使用全新数据库的 notify-hub（默认初始账号 admin / notify-hub）
+NOTIFY_UI_URL=http://127.0.0.1:8080 \
+NOTIFY_ADMIN_USERNAME=admin \
+NOTIFY_ADMIN_PASSWORD=notify-hub \
+node scripts/ui_test.mjs
+```
+
+脚本会修改初始密码并在数据库中创建测试数据，请使用全新数据库或重启前重置密码；不要在生产实例上运行。CI 在失败时会上传 `browser-e2e-artifacts`（失败截图、错误文本与服务日志）。
 
 ## 部署、监控与备份
 

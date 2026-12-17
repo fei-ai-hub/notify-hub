@@ -24,6 +24,7 @@ make test-e2e-build # 从当前源码构建后运行 E2E
 ```
 
 - Go 版本固定为 `go.mod` 中的 `1.27.5`。
+- 浏览器端到端测试：`scripts/ui_test.mjs`（Playwright，CI `browser-e2e` job）在全新数据库实例上运行，覆盖登录/强制改密、渠道、应用启停与密钥轮换、通知筛选/导出/重试/删除等关键 UI 路径；修改 `web/app.js` 后应同步维护并验证。
 - 修复 bug 时先补能复现问题的测试。
 - 不提交 `.env`、`data/`、`bin/`、SQLite 文件或测试生成的 `__pycache__`。
 

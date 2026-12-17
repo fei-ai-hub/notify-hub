@@ -209,7 +209,7 @@ curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
 
 1. 确认已收到用户/维护者明确的发布指令，并按 8.1 判断应发版本号；纯文档、测试、CI 或无行为变化的内部重构不发版。
 2. 在默认分支准备发布提交：显式修改 `Dockerfile`、`compose.yaml`、`compose.dev.yaml`、`compose.e2e.yaml`、`Makefile`、`README.md`、`AGENTS.md` 等文件中的版本号（如适用），提交并推送。
-3. 等待默认分支 CI 全部通过（格式、vet、race、govulncheck、E2E）。默认分支 push 只运行测试；本项目未启用 `:main` 开发镜像，不发布镜像。
+3. 等待默认分支 CI 全部通过（格式、vet、race、govulncheck、E2E、browser-e2e）。默认分支 push 只运行测试；本项目未启用 `:main` 开发镜像，不发布镜像。
 4. 通过 CI 后，在对应提交上创建并推送 annotated tag：
 
    ```bash
@@ -219,7 +219,7 @@ curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
 
    单纯推送 `v*` tag 不发布镜像。
 5. 按 [`release-notes-template.md`](release-notes-template.md) 编写 Release notes：标题 `<repo> vX.Y.Z`，正文以 `## notify-hub vX.Y.Z` 开头；按变更类型分 `### 新增`、`### 修复与安全加固`、`### 工程与部署`（无内容的小节不写）；提交记录列出上一个 Release/tag 到当前 tag 的全部 commit（7 位短 SHA）、完整 compare 链接和镜像地址。
-6. 创建并发布 GitHub Release（非 draft、非 prerelease）。Release 的 `published` 事件触发 `.github/workflows/ci.yml` 中的 `publish` job；该 job 依赖 `test` 和 `e2e`，调用组织 reusable workflow `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main` 发布 `ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z` 和 `latest` 多架构镜像，并校验 package 可公共访问。
+6. 创建并发布 GitHub Release（非 draft、非 prerelease）。Release 的 `published` 事件触发 `.github/workflows/ci.yml` 中的 `publish` job；该 job 依赖 `test`、`e2e` 和 `browser-e2e`，调用组织 reusable workflow `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main` 发布 `ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z` 和 `latest` 多架构镜像，并校验 package 可公共访问。
 7. 确认 Release workflow 成功。在未登录 GHCR 的环境验证匿名拉取：
 
    ```bash
