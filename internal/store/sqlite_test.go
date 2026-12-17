@@ -399,11 +399,11 @@ func TestNotificationLifecycle(t *testing.T) {
 	}
 
 	finishedAt := now.Add(time.Second)
-	if err := st.UpdateDeliveryResult(ctx, "dlv_1", model.DeliveryStatusSuccess, "", finishedAt); err != nil {
-		t.Fatalf("UpdateDeliveryResult() error = %v", err)
+	if err := st.RecordDeliveryAttempt(ctx, "dlv_1", model.DeliveryStatusSuccess, "", now, finishedAt); err != nil {
+		t.Fatalf("RecordDeliveryAttempt(dlv_1) error = %v", err)
 	}
-	if err := st.UpdateDeliveryResult(ctx, "dlv_2", model.DeliveryStatusFailed, "boom", finishedAt); err != nil {
-		t.Fatalf("UpdateDeliveryResult() error = %v", err)
+	if err := st.RecordDeliveryAttempt(ctx, "dlv_2", model.DeliveryStatusFailed, "boom", now, finishedAt); err != nil {
+		t.Fatalf("RecordDeliveryAttempt(dlv_2) error = %v", err)
 	}
 	if err := st.UpdateNotificationResult(ctx, "ntf_1", model.StatusPartial, finishedAt); err != nil {
 		t.Fatalf("UpdateNotificationResult() error = %v", err)
@@ -619,13 +619,13 @@ func TestRecoverInterruptedNotifications(t *testing.T) {
 	insert("ntf_done", model.DeliveryStatusSuccess)
 	insert("ntf_inconsistent", model.DeliveryStatusPending, model.DeliveryStatusPending)
 
-	if err := st.UpdateDeliveryResult(ctx, "ntf_partial-d0", model.DeliveryStatusSuccess, "", createdAt.Add(time.Second)); err != nil {
+	if err := st.RecordDeliveryAttempt(ctx, "ntf_partial-d0", model.DeliveryStatusSuccess, "", createdAt, createdAt.Add(time.Second)); err != nil {
 		t.Fatalf("complete partial delivery: %v", err)
 	}
-	if err := st.UpdateDeliveryResult(ctx, "ntf_success-d0", model.DeliveryStatusSuccess, "", createdAt.Add(time.Second)); err != nil {
+	if err := st.RecordDeliveryAttempt(ctx, "ntf_success-d0", model.DeliveryStatusSuccess, "", createdAt, createdAt.Add(time.Second)); err != nil {
 		t.Fatalf("complete successful delivery: %v", err)
 	}
-	if err := st.UpdateDeliveryResult(ctx, "ntf_inconsistent-d0", model.DeliveryStatusSuccess, "", createdAt.Add(time.Second)); err != nil {
+	if err := st.RecordDeliveryAttempt(ctx, "ntf_inconsistent-d0", model.DeliveryStatusSuccess, "", createdAt, createdAt.Add(time.Second)); err != nil {
 		t.Fatalf("complete inconsistent delivery: %v", err)
 	}
 	completedAt := createdAt.Add(2 * time.Second)
@@ -689,6 +689,13 @@ func TestRecoverInterruptedNotifications(t *testing.T) {
 		if delivery.Error != recoverInterruptedError {
 			t.Fatalf("recovery error = %q, want %q", delivery.Error, recoverInterruptedError)
 		}
+		if len(delivery.Attempts) == 0 {
+			t.Fatalf("recovered delivery %s has no attempts", delivery.ID)
+		}
+		lastAttempt := delivery.Attempts[len(delivery.Attempts)-1]
+		if lastAttempt.Status != model.DeliveryStatusFailed || lastAttempt.Error != recoverInterruptedError {
+			t.Fatalf("recovered delivery %s last attempt = %+v", delivery.ID, lastAttempt)
+		}
 	}
 
 	count, err = st.RecoverInterrupted(ctx, recoveredAt.Add(time.Second))
@@ -697,5 +704,251 @@ func TestRecoverInterruptedNotifications(t *testing.T) {
 	}
 	if count != 0 {
 		t.Fatalf("second recovered = %d, want 0", count)
+	}
+}
+
+func TestNotificationIdempotencyScope(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	for _, app := range []*model.Application{
+		{ID: "app_a", Name: "A 应用", Enabled: true, CreatedAt: now, UpdatedAt: now},
+		{ID: "app_b", Name: "B 应用", Enabled: true, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := st.CreateApplication(ctx, app); err != nil {
+			t.Fatalf("CreateApplication(%s): %v", app.ID, err)
+		}
+	}
+	insert := func(id, appID, key string) error {
+		return st.CreateNotification(ctx, &model.Notification{
+			ID: id, ApplicationID: appID, Title: id, Content: "body",
+			Severity: model.SeverityInfo, Metadata: json.RawMessage(`{}`),
+			Status: model.StatusSuccess, IdempotencyKey: key, CreatedAt: now,
+		}, []model.Delivery{})
+	}
+	if err := insert("ntf_a", "app_a", "shared-key"); err != nil {
+		t.Fatalf("insert app_a: %v", err)
+	}
+	if err := insert("ntf_b", "app_b", "shared-key"); err != nil {
+		t.Fatalf("insert app_b same key: %v", err)
+	}
+	if err := insert("ntf_admin", "", "shared-key"); err != nil {
+		t.Fatalf("insert admin scope same key: %v", err)
+	}
+	if err := insert("ntf_a_dup", "app_a", "shared-key"); err == nil {
+		t.Fatal("duplicate idempotency key in same scope succeeded, want error")
+	}
+	for _, tc := range []struct{ appID, wantID string }{
+		{"app_a", "ntf_a"},
+		{"app_b", "ntf_b"},
+		{"", "ntf_admin"},
+	} {
+		got, err := st.GetNotificationByIdempotencyKey(ctx, tc.appID, "shared-key")
+		if err != nil {
+			t.Fatalf("GetNotificationByIdempotencyKey(%q) error = %v", tc.appID, err)
+		}
+		if got.ID != tc.wantID {
+			t.Fatalf("GetNotificationByIdempotencyKey(%q) ID = %q, want %q", tc.appID, got.ID, tc.wantID)
+		}
+	}
+	if _, err := st.GetNotificationByIdempotencyKey(ctx, "missing-app", "shared-key"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing scope error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestNotificationSearchExportDelete(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	base := time.Date(2026, 12, 17, 8, 0, 0, 0, time.UTC)
+
+	for _, app := range []*model.Application{
+		{ID: "app_a", Name: "A 应用", Enabled: true, CreatedAt: base, UpdatedAt: base},
+		{ID: "app_b", Name: "B 应用", Enabled: true, CreatedAt: base, UpdatedAt: base},
+	} {
+		if err := st.CreateApplication(ctx, app); err != nil {
+			t.Fatalf("CreateApplication(%s): %v", app.ID, err)
+		}
+	}
+	create := func(id, appID, title, content string, createdAt time.Time, status model.NotificationStatus, delivs []model.Delivery) {
+		t.Helper()
+		if err := st.CreateNotification(ctx, &model.Notification{
+			ID: id, ApplicationID: appID, Title: title, Content: content,
+			Severity: model.SeverityInfo, Metadata: json.RawMessage(`{}`),
+			Status: status, CreatedAt: createdAt,
+		}, delivs); err != nil {
+			t.Fatalf("CreateNotification(%s): %v", id, err)
+		}
+	}
+	delivery := func(id, notificationID, channelID, channelName string) model.Delivery {
+		return model.Delivery{
+			ID: id, NotificationID: notificationID, ChannelID: channelID,
+			ChannelName: channelName, ChannelType: model.ChannelTypeLog,
+			Status: model.DeliveryStatusPending, CreatedAt: base,
+		}
+	}
+	t1 := base.Add(-2 * time.Hour)
+	t2 := base.Add(-time.Hour)
+	t3 := base.Add(-30 * time.Minute)
+	create("ntf_ab", "app_a", "Deploy OK", "service deploy finished", t1, model.StatusPartial, []model.Delivery{
+		delivery("d_a_ok", "ntf_ab", "ch_a", "channel-a"),
+		delivery("d_b_fail", "ntf_ab", "ch_b", "channel-b"),
+	})
+	create("ntf_a_fail", "app_b", "Alert", "High CPU usage", t2, model.StatusFailed, []model.Delivery{
+		delivery("d_af", "ntf_a_fail", "ch_a", "channel-a"),
+	})
+	create("ntf_a_ok", "app_a", "Quiet", "all good", t3, model.StatusSuccess, []model.Delivery{
+		delivery("d_aok", "ntf_a_ok", "ch_a", "channel-a"),
+	})
+	attemptSetup := []struct {
+		id         string
+		status     model.DeliveryStatus
+		errMessage string
+	}{
+		{"d_a_ok", model.DeliveryStatusSuccess, ""},
+		{"d_b_fail", model.DeliveryStatusFailed, "boom"},
+		{"d_af", model.DeliveryStatusFailed, "fail"},
+		{"d_aok", model.DeliveryStatusSuccess, ""},
+	}
+	for _, item := range attemptSetup {
+		if err := st.RecordDeliveryAttempt(ctx, item.id, item.status, item.errMessage, base, base.Add(time.Second)); err != nil {
+			t.Fatalf("RecordDeliveryAttempt(%s): %v", item.id, err)
+		}
+	}
+	for id, status := range map[string]model.NotificationStatus{
+		"ntf_ab": model.StatusPartial, "ntf_a_fail": model.StatusFailed, "ntf_a_ok": model.StatusSuccess,
+	} {
+		if err := st.UpdateNotificationResult(ctx, id, status, base.Add(time.Second)); err != nil {
+			t.Fatalf("UpdateNotificationResult(%s): %v", id, err)
+		}
+	}
+
+	listIDs := func(filter model.NotificationFilter) map[string]bool {
+		t.Helper()
+		items, total, err := st.ListNotifications(ctx, filter)
+		if err != nil {
+			t.Fatalf("ListNotifications(%+v): %v", filter, err)
+		}
+		if total != len(items) {
+			t.Fatalf("ListNotifications(%+v) total=%d len=%d", filter, total, len(items))
+		}
+		ids := make(map[string]bool, len(items))
+		for _, item := range items {
+			ids[item.ID] = true
+		}
+		return ids
+	}
+	if ids := listIDs(model.NotificationFilter{From: &t1, To: &t2, Limit: 10}); len(ids) != 2 || !ids["ntf_ab"] || !ids["ntf_a_fail"] {
+		t.Fatalf("from/to filter = %+v", ids)
+	}
+	if ids := listIDs(model.NotificationFilter{Keyword: "DEPLOY", Limit: 10}); len(ids) != 1 || !ids["ntf_ab"] {
+		t.Fatalf("keyword title filter = %+v", ids)
+	}
+	if ids := listIDs(model.NotificationFilter{Keyword: "cpu", Limit: 10}); len(ids) != 1 || !ids["ntf_a_fail"] {
+		t.Fatalf("keyword content filter = %+v", ids)
+	}
+	if ids := listIDs(model.NotificationFilter{Channel: "ch_a", Limit: 10}); len(ids) != 3 {
+		t.Fatalf("channel id filter = %+v", ids)
+	}
+	if ids := listIDs(model.NotificationFilter{DeliveryStatus: model.DeliveryStatusFailed, Limit: 10}); len(ids) != 2 || !ids["ntf_ab"] || !ids["ntf_a_fail"] {
+		t.Fatalf("delivery_status filter = %+v", ids)
+	}
+	if ids := listIDs(model.NotificationFilter{Channel: "channel-a", DeliveryStatus: model.DeliveryStatusFailed, Limit: 10}); len(ids) != 1 || !ids["ntf_a_fail"] {
+		t.Fatalf("same-delivery channel+status filter = %+v, want only ntf_a_fail", ids)
+	}
+	if ids := listIDs(model.NotificationFilter{Channel: "channel-b", DeliveryStatus: model.DeliveryStatusFailed, Limit: 10}); len(ids) != 1 || !ids["ntf_ab"] {
+		t.Fatalf("channel-b failed filter = %+v, want ntf_ab", ids)
+	}
+
+	exported, err := st.ExportNotifications(ctx, model.NotificationFilter{ApplicationID: "app_a"})
+	if err != nil {
+		t.Fatalf("ExportNotifications() error = %v", err)
+	}
+	if len(exported) != 2 {
+		t.Fatalf("ExportNotifications(app_a) len = %d, want 2", len(exported))
+	}
+	foundAttempt := false
+	for _, item := range exported {
+		for _, delivery := range item.Deliveries {
+			if len(delivery.Attempts) > 0 {
+				foundAttempt = true
+			}
+		}
+	}
+	if !foundAttempt {
+		t.Fatalf("ExportNotifications() did not include attempts: %+v", exported)
+	}
+
+	if err := st.DeleteNotification(ctx, "ntf_ab"); err != nil {
+		t.Fatalf("DeleteNotification() error = %v", err)
+	}
+	if _, err := st.GetNotification(ctx, "ntf_ab"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetNotification(deleted) error = %v, want ErrNotFound", err)
+	}
+	var deliveries, attempts int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM deliveries WHERE notification_id = 'ntf_ab'`).Scan(&deliveries); err != nil {
+		t.Fatalf("count deliveries: %v", err)
+	}
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM delivery_attempts WHERE delivery_id IN ('d_a_ok', 'd_b_fail')`).Scan(&attempts); err != nil {
+		t.Fatalf("count attempts: %v", err)
+	}
+	if deliveries != 0 || attempts != 0 {
+		t.Fatalf("delete notification left deliveries=%d attempts=%d, want 0", deliveries, attempts)
+	}
+	if err := st.DeleteNotification(ctx, "ntf_ab"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second DeleteNotification() error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestDeliveryAttemptsAndRetryStorage(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	notification := &model.Notification{
+		ID: "ntf_attempt", Title: "attempts", Content: "body",
+		Severity: model.SeverityInfo, Metadata: json.RawMessage(`{}`),
+		Status: model.StatusProcessing, CreatedAt: now,
+	}
+	delivery := model.Delivery{
+		ID: "dlv_attempt", NotificationID: "ntf_attempt", ChannelID: "ch_1",
+		ChannelName: "log", ChannelType: model.ChannelTypeLog,
+		Status: model.DeliveryStatusPending, CreatedAt: now,
+	}
+	if err := st.CreateNotification(ctx, notification, []model.Delivery{delivery}); err != nil {
+		t.Fatalf("CreateNotification(): %v", err)
+	}
+	started1, finished1 := now.Add(time.Second), now.Add(2*time.Second)
+	if err := st.RecordDeliveryAttempt(ctx, delivery.ID, model.DeliveryStatusFailed, "first failure", started1, finished1); err != nil {
+		t.Fatalf("RecordDeliveryAttempt(1): %v", err)
+	}
+	started2, finished2 := now.Add(3*time.Second), now.Add(4*time.Second)
+	if err := st.RecordDeliveryAttempt(ctx, delivery.ID, model.DeliveryStatusSuccess, "", started2, finished2); err != nil {
+		t.Fatalf("RecordDeliveryAttempt(2): %v", err)
+	}
+	if err := st.RecordDeliveryAttempt(ctx, "missing", model.DeliveryStatusSuccess, "", started2, finished2); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("RecordDeliveryAttempt(missing) error = %v, want ErrNotFound", err)
+	}
+	got, err := st.GetNotification(ctx, "ntf_attempt")
+	if err != nil {
+		t.Fatalf("GetNotification(): %v", err)
+	}
+	if len(got.Deliveries) != 1 {
+		t.Fatalf("deliveries = %+v", got.Deliveries)
+	}
+	d := got.Deliveries[0]
+	if d.Status != model.DeliveryStatusSuccess || d.Error != "" || d.FinishedAt == nil || !d.FinishedAt.Equal(finished2) {
+		t.Fatalf("delivery = %+v", d)
+	}
+	if len(d.Attempts) != 2 {
+		t.Fatalf("attempts = %+v, want 2", d.Attempts)
+	}
+	a1, a2 := d.Attempts[0], d.Attempts[1]
+	if a1.Attempt != 1 || a1.Status != model.DeliveryStatusFailed || a1.Error != "first failure" ||
+		!a1.StartedAt.Equal(started1) || a1.FinishedAt == nil || !a1.FinishedAt.Equal(finished1) {
+		t.Fatalf("attempt 1 = %+v", a1)
+	}
+	if a2.Attempt != 2 || a2.Status != model.DeliveryStatusSuccess || a2.Error != "" ||
+		!a2.StartedAt.Equal(started2) || a2.FinishedAt == nil || !a2.FinishedAt.Equal(finished2) {
+		t.Fatalf("attempt 2 = %+v", a2)
 	}
 }

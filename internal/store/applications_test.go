@@ -17,6 +17,7 @@ func TestApplicationStoreLifecycle(t *testing.T) {
 	app := &model.Application{
 		ID:        "app_1",
 		Name:      "支付系统",
+		Enabled:   true,
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
@@ -33,7 +34,7 @@ func TestApplicationStoreLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetApplication() error = %v", err)
 	}
-	if found.ID != "app_1" || found.Name != "支付系统" || !found.CreatedAt.Equal(now) || !found.UpdatedAt.Equal(now) {
+	if found.ID != "app_1" || found.Name != "支付系统" || !found.Enabled || !found.CreatedAt.Equal(now) || !found.UpdatedAt.Equal(now) {
 		t.Fatalf("GetApplication() = %+v", found)
 	}
 	if _, err := st.GetApplication(ctx, "missing"); !errors.Is(err, ErrNotFound) {
@@ -43,6 +44,7 @@ func TestApplicationStoreLifecycle(t *testing.T) {
 	other := &model.Application{
 		ID:        "app_0",
 		Name:      "告警系统",
+		Enabled:   true,
 		CreatedAt: now.Add(-time.Minute),
 		UpdatedAt: now.Add(-time.Minute),
 	}
@@ -59,6 +61,7 @@ func TestApplicationStoreLifecycle(t *testing.T) {
 
 	updatedAt := now.Add(time.Hour)
 	app.Name = "支付系统-新"
+	app.Enabled = false
 	app.UpdatedAt = updatedAt
 	if err := st.UpdateApplication(ctx, app); err != nil {
 		t.Fatalf("UpdateApplication() error = %v", err)
@@ -67,7 +70,7 @@ func TestApplicationStoreLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetApplication(renamed) error = %v", err)
 	}
-	if renamed.Name != "支付系统-新" || !renamed.UpdatedAt.Equal(updatedAt) {
+	if renamed.Name != "支付系统-新" || renamed.Enabled || !renamed.UpdatedAt.Equal(updatedAt) {
 		t.Fatalf("renamed application = %+v", renamed)
 	}
 

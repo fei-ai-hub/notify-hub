@@ -42,6 +42,7 @@ type Store interface {
 	GetSendKeyByHash(ctx context.Context, hash string) (*model.SendKey, error)
 	GetSendKeyByID(ctx context.Context, id string) (*model.SendKey, error)
 	ListSendKeys(ctx context.Context) ([]model.SendKey, error)
+	TouchSendKeyUsage(ctx context.Context, id string, usedAt time.Time) error
 	DeleteSendKey(ctx context.Context, id string) error
 
 	CreateAdminKey(ctx context.Context, key *model.AdminKey) error
@@ -51,9 +52,11 @@ type Store interface {
 
 	CreateNotification(ctx context.Context, notification *model.Notification, deliveries []model.Delivery) error
 	GetNotification(ctx context.Context, id string) (*model.Notification, error)
-	GetNotificationByIdempotencyKey(ctx context.Context, key string) (*model.Notification, error)
+	GetNotificationByIdempotencyKey(ctx context.Context, applicationID, key string) (*model.Notification, error)
 	ListNotifications(ctx context.Context, filter model.NotificationFilter) ([]model.Notification, int, error)
-	UpdateDeliveryResult(ctx context.Context, deliveryID string, status model.DeliveryStatus, errMessage string, finishedAt time.Time) error
+	ExportNotifications(ctx context.Context, filter model.NotificationFilter) ([]model.Notification, error)
+	DeleteNotification(ctx context.Context, id string) error
+	RecordDeliveryAttempt(ctx context.Context, deliveryID string, status model.DeliveryStatus, errMessage string, startedAt, finishedAt time.Time) error
 	UpdateNotificationResult(ctx context.Context, id string, status model.NotificationStatus, finishedAt time.Time) error
 	RecoverInterrupted(ctx context.Context, finishedAt time.Time) (int, error)
 	PurgeNotificationsBefore(ctx context.Context, cutoff time.Time) (int64, error)

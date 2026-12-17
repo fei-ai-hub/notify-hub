@@ -83,10 +83,21 @@ const (
 	DeliveryStatusFailed  DeliveryStatus = "failed"
 )
 
+// Valid reports whether the delivery status is known.
+func (s DeliveryStatus) Valid() bool {
+	switch s {
+	case DeliveryStatusPending, DeliveryStatusSuccess, DeliveryStatusFailed:
+		return true
+	default:
+		return false
+	}
+}
+
 // Application is a stable caller identity that owns one or more send keys.
 type Application struct {
 	ID        string    `json:"id"`
 	Name      string    `json:"name"`
+	Enabled   bool      `json:"enabled"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -108,18 +119,28 @@ type Notification struct {
 	Deliveries             []Delivery         `json:"deliveries,omitempty"`
 }
 
+// DeliveryAttempt records one outbound attempt for a delivery.
+type DeliveryAttempt struct {
+	Attempt    int            `json:"attempt"`
+	Status     DeliveryStatus `json:"status"`
+	Error      string         `json:"error,omitempty"`
+	StartedAt  time.Time      `json:"started_at"`
+	FinishedAt *time.Time     `json:"finished_at,omitempty"`
+}
+
 // Delivery records an attempt to deliver a notification to one channel.
 type Delivery struct {
-	ID             string          `json:"id"`
-	NotificationID string          `json:"notification_id"`
-	ChannelID      string          `json:"channel_id"`
-	ChannelName    string          `json:"channel_name"`
-	ChannelType    ChannelType     `json:"channel_type"`
-	ChannelConfig  json.RawMessage `json:"channel_config,omitempty"`
-	Status         DeliveryStatus  `json:"status"`
-	Error          string          `json:"error,omitempty"`
-	CreatedAt      time.Time       `json:"created_at"`
-	FinishedAt     *time.Time      `json:"finished_at,omitempty"`
+	ID             string            `json:"id"`
+	NotificationID string            `json:"notification_id"`
+	ChannelID      string            `json:"channel_id"`
+	ChannelName    string            `json:"channel_name"`
+	ChannelType    ChannelType       `json:"channel_type"`
+	ChannelConfig  json.RawMessage   `json:"channel_config,omitempty"`
+	Status         DeliveryStatus    `json:"status"`
+	Error          string            `json:"error,omitempty"`
+	CreatedAt      time.Time         `json:"created_at"`
+	FinishedAt     *time.Time        `json:"finished_at,omitempty"`
+	Attempts       []DeliveryAttempt `json:"attempts,omitempty"`
 }
 
 // Sender is a reusable outbound email sender configuration shared by multiple
@@ -144,6 +165,8 @@ type SendKey struct {
 	KeyHint         string     `json:"key_hint"`
 	AllowedChannels []string   `json:"allowed_channels"`
 	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
+	LastUsedAt      *time.Time `json:"last_used_at"`
+	UseCount        int64      `json:"use_count"`
 	CreatedAt       time.Time  `json:"created_at"`
 }
 
@@ -173,9 +196,14 @@ type User struct {
 
 // NotificationFilter narrows notification list queries.
 type NotificationFilter struct {
-	Status        NotificationStatus
-	Severity      Severity
-	ApplicationID string
-	Limit         int
-	Offset        int
+	Status         NotificationStatus
+	Severity       Severity
+	ApplicationID  string
+	Keyword        string
+	Channel        string
+	DeliveryStatus DeliveryStatus
+	From           *time.Time
+	To             *time.Time
+	Limit          int
+	Offset         int
 }

@@ -16,8 +16,8 @@ func TestSendKeyStoreLifecycle(t *testing.T) {
 	expiresAt := now.Add(24 * time.Hour)
 
 	for _, app := range []*model.Application{
-		{ID: "app_a", Name: "A 应用", CreatedAt: now, UpdatedAt: now},
-		{ID: "app_b", Name: "B 应用", CreatedAt: now, UpdatedAt: now},
+		{ID: "app_a", Name: "A 应用", Enabled: true, CreatedAt: now, UpdatedAt: now},
+		{ID: "app_b", Name: "B 应用", Enabled: true, CreatedAt: now, UpdatedAt: now},
 	} {
 		if err := st.CreateApplication(ctx, app); err != nil {
 			t.Fatalf("CreateApplication(%s) error = %v", app.ID, err)
@@ -63,11 +63,49 @@ func TestSendKeyStoreLifecycle(t *testing.T) {
 	}
 	if found.ID != key.ID || found.ApplicationID != "app_a" || found.ApplicationName != "A 应用" ||
 		found.Name != "billing" || len(found.AllowedChannels) != 2 ||
-		found.ExpiresAt == nil || !found.ExpiresAt.Equal(expiresAt) {
+		found.ExpiresAt == nil || !found.ExpiresAt.Equal(expiresAt) ||
+		found.LastUsedAt != nil || found.UseCount != 0 {
 		t.Fatalf("GetSendKeyByHash() = %+v", found)
 	}
 	if _, err := st.GetSendKeyByHash(ctx, "missing"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetSendKeyByHash(missing) error = %v, want ErrNotFound", err)
+	}
+	usedAt := now.Add(time.Minute)
+	if err := st.TouchSendKeyUsage(ctx, key.ID, usedAt); err != nil {
+		t.Fatalf("TouchSendKeyUsage() error = %v", err)
+	}
+	if err := st.TouchSendKeyUsage(ctx, key.ID, usedAt.Add(time.Minute)); err != nil {
+		t.Fatalf("TouchSendKeyUsage(second) error = %v", err)
+	}
+	if err := st.TouchSendKeyUsage(ctx, "missing", usedAt); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("TouchSendKeyUsage(missing) error = %v, want ErrNotFound", err)
+	}
+	usedKey, err := st.GetSendKeyByID(ctx, key.ID)
+	if err != nil {
+		t.Fatalf("GetSendKeyByID() error = %v", err)
+	}
+	if usedKey.UseCount != 2 || usedKey.LastUsedAt == nil || !usedKey.LastUsedAt.Equal(usedAt.Add(time.Minute)) {
+		t.Fatalf("used send key = %+v", usedKey)
+	}
+	disabledAt := now.Add(2 * time.Minute)
+	if err := st.UpdateApplication(ctx, &model.Application{
+		ID: "app_a", Name: "A 应用", Enabled: false, CreatedAt: now, UpdatedAt: disabledAt,
+	}); err != nil {
+		t.Fatalf("UpdateApplication(disable) error = %v", err)
+	}
+	if _, err := st.GetSendKeyByHash(ctx, "hash-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetSendKeyByHash(disabled app) error = %v, want ErrNotFound", err)
+	}
+	if got, err := st.GetSendKeyByID(ctx, key.ID); err != nil || got.ID != key.ID {
+		t.Fatalf("GetSendKeyByID(disabled app) = %+v, %v", got, err)
+	}
+	if err := st.UpdateApplication(ctx, &model.Application{
+		ID: "app_a", Name: "A 应用", Enabled: true, CreatedAt: now, UpdatedAt: disabledAt.Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("UpdateApplication(enable) error = %v", err)
+	}
+	if _, err := st.GetSendKeyByHash(ctx, "hash-1"); err != nil {
+		t.Fatalf("GetSendKeyByHash(re-enabled app) error = %v", err)
 	}
 
 	items, err := st.ListSendKeys(ctx)

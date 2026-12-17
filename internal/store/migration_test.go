@@ -396,7 +396,7 @@ func TestMigrationUpgradesInitialSchema(t *testing.T) {
 		t.Fatalf("legacy delivery channel_config = %s, want {}", got.Deliveries[0].ChannelConfig)
 	}
 
-	if _, err := st.GetNotificationByIdempotencyKey(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+	if _, err := st.GetNotificationByIdempotencyKey(ctx, "", "missing"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("idempotency lookup on upgraded database = %v, want ErrNotFound", err)
 	}
 
@@ -477,5 +477,198 @@ func TestMigrationUpgradesInitialSchema(t *testing.T) {
 	}
 	if markerCount != 1 {
 		t.Fatalf("cleanup marker count = %d, want 1", markerCount)
+	}
+}
+
+func createLegacyDatabaseBefore(t *testing.T, path, beforeVersion string) *sql.DB {
+	t.Helper()
+	ctx := context.Background()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open legacy database: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE schema_migrations (
+			version    TEXT PRIMARY KEY,
+			applied_at TEXT NOT NULL
+		)`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	entries, err := fs.ReadDir(migrationFS, "migrations")
+	if err != nil {
+		t.Fatalf("read migrations: %v", err)
+	}
+	for _, entry := range entries {
+		version := entry.Name()
+		if version >= beforeVersion {
+			continue
+		}
+		script, err := migrationFS.ReadFile("migrations/" + version)
+		if err != nil {
+			t.Fatalf("read migration %s: %v", version, err)
+		}
+		if _, err := db.ExecContext(ctx, string(script)); err != nil {
+			t.Fatalf("apply migration %s: %v", version, err)
+		}
+		if _, err := db.ExecContext(ctx,
+			`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
+			version, "2026-12-17T00:00:00.000000000Z"); err != nil {
+			t.Fatalf("record migration %s: %v", version, err)
+		}
+	}
+	return db
+}
+
+func TestMigration012ApplicationControlsAndKeyUsage(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "migration012.db")
+	db := createLegacyDatabaseBefore(t, path, "012_application_disable_key_usage.sql")
+	createdAt := "2026-12-17T00:00:00.123456789Z"
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO applications (id, name, created_at, updated_at)
+		VALUES ('app_legacy', 'Legacy', ?, ?)`, createdAt, createdAt); err != nil {
+		t.Fatalf("insert legacy application: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO send_keys (id, application_id, name, key_hash, key_hint, allowed_channels, expires_at, created_at)
+		VALUES ('snd_legacy', 'app_legacy', 'legacy-key', 'legacy-hash', 'nh_send_…abcd', '[]', NULL, ?)`,
+		createdAt); err != nil {
+		t.Fatalf("insert legacy send key: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+	st, err := Open(ctx, path, testStoreKey)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	app, err := st.GetApplication(ctx, "app_legacy")
+	if err != nil || !app.Enabled {
+		t.Fatalf("migrated application = %+v, %v, want enabled", app, err)
+	}
+	key, err := st.GetSendKeyByID(ctx, "snd_legacy")
+	if err != nil {
+		t.Fatalf("GetSendKeyByID() error = %v", err)
+	}
+	if key.LastUsedAt != nil || key.UseCount != 0 {
+		t.Fatalf("legacy key usage = %+v", key)
+	}
+	var count int
+	if err := st.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM schema_migrations WHERE version = '012_application_disable_key_usage.sql'`).Scan(&count); err != nil {
+		t.Fatalf("check migration 012: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("migration 012 count = %d, want 1", count)
+	}
+}
+
+func TestMigration013ScopesIdempotencyKeys(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "migration013.db")
+	db := createLegacyDatabaseBefore(t, path, "013_idempotency_scope.sql")
+	if err := db.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+	st, err := Open(ctx, path, testStoreKey)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	var count int
+	if err := st.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM schema_migrations WHERE version = '013_idempotency_scope.sql'`).Scan(&count); err != nil {
+		t.Fatalf("check migration 013: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("migration 013 count = %d, want 1", count)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	for _, app := range []*model.Application{
+		{ID: "app_a", Name: "A 应用", Enabled: true, CreatedAt: now, UpdatedAt: now},
+		{ID: "app_b", Name: "B 应用", Enabled: true, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := st.CreateApplication(ctx, app); err != nil {
+			t.Fatalf("CreateApplication(%s): %v", app.ID, err)
+		}
+	}
+	insert := func(id, appID string) error {
+		return st.CreateNotification(ctx, &model.Notification{
+			ID: id, ApplicationID: appID, Title: id, Content: "body",
+			Severity: model.SeverityInfo, Metadata: json.RawMessage(`{}`),
+			Status: model.StatusSuccess, IdempotencyKey: "same-key", CreatedAt: now,
+		}, []model.Delivery{})
+	}
+	if err := insert("ntf_a", "app_a"); err != nil {
+		t.Fatalf("insert app_a: %v", err)
+	}
+	if err := insert("ntf_b", "app_b"); err != nil {
+		t.Fatalf("insert app_b: %v", err)
+	}
+	if err := insert("ntf_a_dup", "app_a"); err == nil {
+		t.Fatal("duplicate idempotency key in same scope succeeded, want error")
+	}
+	got, err := st.GetNotificationByIdempotencyKey(ctx, "app_a", "same-key")
+	if err != nil || got.ID != "ntf_a" {
+		t.Fatalf("GetNotificationByIdempotencyKey(app_a) = %+v, %v", got, err)
+	}
+}
+
+func TestMigration014BackfillsDeliveryAttempts(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "migration014.db")
+	db := createLegacyDatabaseBefore(t, path, "014_delivery_attempts.sql")
+	createdAt := "2026-12-17T01:00:00.000000000Z"
+	finishedAt := "2026-12-17T01:00:02.000000000Z"
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO notifications (id, title, content, severity, metadata, status, created_at, finished_at)
+		VALUES ('ntf_attempts', 'legacy', 'body', 'info', '{}', 'partial', ?, ?)`,
+		createdAt, finishedAt); err != nil {
+		t.Fatalf("insert legacy notification: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO deliveries (id, notification_id, channel_id, channel_name, channel_type, channel_config, status, error, created_at, finished_at)
+		VALUES ('dlv_ok', 'ntf_attempts', 'ch_1', 'log', 'log', '{}', 'success', '', ?, ?),
+		       ('dlv_fail', 'ntf_attempts', 'ch_2', 'mail', 'email', '{}', 'failed', 'boom', ?, ?)`,
+		createdAt, finishedAt, createdAt, finishedAt); err != nil {
+		t.Fatalf("insert legacy deliveries: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+	st, err := Open(ctx, path, testStoreKey)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	var count int
+	if err := st.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM schema_migrations WHERE version = '014_delivery_attempts.sql'`).Scan(&count); err != nil {
+		t.Fatalf("check migration 014: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("migration 014 count = %d, want 1", count)
+	}
+	notification, err := st.GetNotification(ctx, "ntf_attempts")
+	if err != nil {
+		t.Fatalf("GetNotification() error = %v", err)
+	}
+	if len(notification.Deliveries) != 2 {
+		t.Fatalf("deliveries = %+v", notification.Deliveries)
+	}
+	for _, delivery := range notification.Deliveries {
+		if len(delivery.Attempts) != 1 {
+			t.Fatalf("delivery %s attempts = %+v, want 1", delivery.ID, delivery.Attempts)
+		}
+		attempt := delivery.Attempts[0]
+		if attempt.Attempt != 1 || attempt.Status != delivery.Status || attempt.Error != delivery.Error ||
+			!attempt.StartedAt.Equal(delivery.CreatedAt) {
+			t.Fatalf("delivery %s attempt = %+v, delivery = %+v", delivery.ID, attempt, delivery)
+		}
+		if delivery.FinishedAt == nil || attempt.FinishedAt == nil || !attempt.FinishedAt.Equal(*delivery.FinishedAt) {
+			t.Fatalf("delivery %s finished_at mismatch: attempt=%v delivery=%v", delivery.ID, attempt.FinishedAt, delivery.FinishedAt)
+		}
 	}
 }

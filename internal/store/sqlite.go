@@ -386,7 +386,7 @@ func (s *SQLiteStore) CreateNotification(ctx context.Context, notification *mode
 	return nil
 }
 
-// GetNotification fetches a notification with its deliveries.
+// GetNotification fetches a notification with its deliveries and attempts.
 func (s *SQLiteStore) GetNotification(ctx context.Context, id string) (*model.Notification, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT n.id, COALESCE(n.application_id, ''), COALESCE(a.name, ''), n.title, n.content, n.severity, n.metadata, n.status, n.created_at, n.finished_at
@@ -400,36 +400,23 @@ func (s *SQLiteStore) GetNotification(ctx context.Context, id string) (*model.No
 	if err != nil {
 		return nil, fmt.Errorf("get notification: %w", err)
 	}
-
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, notification_id, channel_id, channel_name, channel_type, channel_config, status, error, created_at, finished_at
-		FROM deliveries WHERE notification_id = ? ORDER BY created_at, id`, id)
-	if err != nil {
-		return nil, fmt.Errorf("list deliveries: %w", err)
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		delivery, err := scanDelivery(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan delivery: %w", err)
-		}
-		notification.Deliveries = append(notification.Deliveries, *delivery)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list deliveries: %w", err)
+	if err := s.loadNotificationDeliveries(ctx, "n.id = ?", []any{id}, []*model.Notification{notification}); err != nil {
+		return nil, err
 	}
 	return notification, nil
 }
 
-// GetNotificationByIdempotencyKey finds a notification by its idempotency key.
-func (s *SQLiteStore) GetNotificationByIdempotencyKey(ctx context.Context, key string) (*model.Notification, error) {
+// GetNotificationByIdempotencyKey finds a notification by its application
+// scope and idempotency key.
+func (s *SQLiteStore) GetNotificationByIdempotencyKey(ctx context.Context, applicationID, key string) (*model.Notification, error) {
 	var (
 		id          string
 		fingerprint string
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, COALESCE(idempotency_fingerprint, '') FROM notifications WHERE idempotency_key = ?`, key).Scan(&id, &fingerprint)
+		`SELECT id, COALESCE(idempotency_fingerprint, '') FROM notifications
+		 WHERE idempotency_key = ? AND COALESCE(application_id, '') = ?`,
+		key, applicationID).Scan(&id, &fingerprint)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -442,6 +429,48 @@ func (s *SQLiteStore) GetNotificationByIdempotencyKey(ctx context.Context, key s
 	}
 	notification.IdempotencyFingerprint = fingerprint
 	return notification, nil
+}
+
+func notificationFilterWhere(filter model.NotificationFilter) (string, []any) {
+	where := []string{"1 = 1"}
+	var args []any
+	if filter.Status != "" {
+		where = append(where, "n.status = ?")
+		args = append(args, string(filter.Status))
+	}
+	if filter.Severity != "" {
+		where = append(where, "n.severity = ?")
+		args = append(args, string(filter.Severity))
+	}
+	if filter.ApplicationID != "" {
+		where = append(where, "n.application_id = ?")
+		args = append(args, filter.ApplicationID)
+	}
+	if filter.From != nil {
+		where = append(where, "n.created_at >= ?")
+		args = append(args, formatTimestamp(*filter.From))
+	}
+	if filter.To != nil {
+		where = append(where, "n.created_at <= ?")
+		args = append(args, formatTimestamp(*filter.To))
+	}
+	if filter.Keyword != "" {
+		where = append(where, "(instr(lower(n.title), lower(?)) > 0 OR instr(lower(n.content), lower(?)) > 0)")
+		args = append(args, filter.Keyword, filter.Keyword)
+	}
+	if filter.Channel != "" || filter.DeliveryStatus != "" {
+		conditions := []string{"d.notification_id = n.id"}
+		if filter.Channel != "" {
+			conditions = append(conditions, "(d.channel_id = ? OR d.channel_name = ?)")
+			args = append(args, filter.Channel, filter.Channel)
+		}
+		if filter.DeliveryStatus != "" {
+			conditions = append(conditions, "d.status = ?")
+			args = append(args, string(filter.DeliveryStatus))
+		}
+		where = append(where, "EXISTS (SELECT 1 FROM deliveries d WHERE "+strings.Join(conditions, " AND ")+")")
+	}
+	return strings.Join(where, " AND "), args
 }
 
 // ListNotifications returns notifications matching filter plus the total count.
@@ -457,22 +486,7 @@ func (s *SQLiteStore) ListNotifications(ctx context.Context, filter model.Notifi
 	if offset < 0 {
 		offset = 0
 	}
-
-	where := []string{"1 = 1"}
-	var args []any
-	if filter.Status != "" {
-		where = append(where, "n.status = ?")
-		args = append(args, string(filter.Status))
-	}
-	if filter.Severity != "" {
-		where = append(where, "n.severity = ?")
-		args = append(args, string(filter.Severity))
-	}
-	if filter.ApplicationID != "" {
-		where = append(where, "n.application_id = ?")
-		args = append(args, filter.ApplicationID)
-	}
-	clause := strings.Join(where, " AND ")
+	clause, args := notificationFilterWhere(filter)
 
 	var total int
 	if err := s.db.QueryRowContext(ctx,
@@ -507,9 +521,155 @@ func (s *SQLiteStore) ListNotifications(ctx context.Context, filter model.Notifi
 	return notifications, total, nil
 }
 
-// UpdateDeliveryResult records the outcome of one delivery attempt.
-func (s *SQLiteStore) UpdateDeliveryResult(ctx context.Context, deliveryID string, status model.DeliveryStatus, errMessage string, finishedAt time.Time) error {
-	res, err := s.db.ExecContext(ctx, `
+// ExportNotifications returns every notification matching filter with their
+// deliveries and attempts, ordered newest first. Pagination is ignored.
+func (s *SQLiteStore) ExportNotifications(ctx context.Context, filter model.NotificationFilter) ([]model.Notification, error) {
+	clause, args := notificationFilterWhere(filter)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT n.id, COALESCE(n.application_id, ''), COALESCE(a.name, ''), n.title, n.content, n.severity, n.metadata, n.status, n.created_at, n.finished_at
+		FROM notifications n LEFT JOIN applications a ON a.id = n.application_id
+		WHERE `+clause+`
+		ORDER BY n.created_at DESC, n.id DESC`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("export notifications: %w", err)
+	}
+	defer rows.Close()
+
+	pointers := make([]*model.Notification, 0)
+	items := make([]model.Notification, 0)
+	for rows.Next() {
+		notification, err := scanNotification(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan export notification: %w", err)
+		}
+		items = append(items, *notification)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("export notifications: %w", err)
+	}
+	for i := range items {
+		pointers = append(pointers, &items[i])
+	}
+	if err := s.loadNotificationDeliveries(ctx, clause, args, pointers); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func (s *SQLiteStore) loadNotificationDeliveries(ctx context.Context, clause string, args []any, notifications []*model.Notification) error {
+	if len(notifications) == 0 {
+		return nil
+	}
+	byID := make(map[string]*model.Notification, len(notifications))
+	for _, notification := range notifications {
+		notification.Deliveries = nil
+		byID[notification.ID] = notification
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT del.id, del.notification_id, del.channel_id, del.channel_name, del.channel_type, del.channel_config, del.status, del.error, del.created_at, del.finished_at
+		FROM deliveries del JOIN notifications n ON n.id = del.notification_id
+		WHERE `+clause+`
+		ORDER BY del.notification_id, del.created_at, del.id`, args...)
+	if err != nil {
+		return fmt.Errorf("list deliveries: %w", err)
+	}
+	for rows.Next() {
+		delivery, err := scanDelivery(rows)
+		if err != nil {
+			rows.Close()
+			return fmt.Errorf("scan delivery: %w", err)
+		}
+		if notification := byID[delivery.NotificationID]; notification != nil {
+			notification.Deliveries = append(notification.Deliveries, *delivery)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("list deliveries: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close deliveries: %w", err)
+	}
+
+	deliveryByID := make(map[string]*model.Delivery)
+	for _, notification := range notifications {
+		for i := range notification.Deliveries {
+			deliveryByID[notification.Deliveries[i].ID] = &notification.Deliveries[i]
+		}
+	}
+	attemptRows, err := s.db.QueryContext(ctx, `
+		SELECT da.delivery_id, da.attempt, da.status, da.error, da.started_at, da.finished_at
+		FROM delivery_attempts da
+		JOIN deliveries del ON del.id = da.delivery_id
+		JOIN notifications n ON n.id = del.notification_id
+		WHERE `+clause+`
+		ORDER BY da.delivery_id, da.attempt`, args...)
+	if err != nil {
+		return fmt.Errorf("list delivery attempts: %w", err)
+	}
+	defer attemptRows.Close()
+	for attemptRows.Next() {
+		var (
+			deliveryID string
+			attempt    model.DeliveryAttempt
+			status     string
+			startedAt  string
+			finishedAt sql.NullString
+		)
+		if err := attemptRows.Scan(&deliveryID, &attempt.Attempt, &status, &attempt.Error, &startedAt, &finishedAt); err != nil {
+			return fmt.Errorf("scan delivery attempt: %w", err)
+		}
+		attempt.Status = model.DeliveryStatus(status)
+		attempt.StartedAt = parseTimestamp(startedAt)
+		attempt.FinishedAt = parseOptionalTimestamp(finishedAt)
+		if delivery := deliveryByID[deliveryID]; delivery != nil {
+			delivery.Attempts = append(delivery.Attempts, attempt)
+		}
+	}
+	if err := attemptRows.Err(); err != nil {
+		return fmt.Errorf("list delivery attempts: %w", err)
+	}
+	return nil
+}
+
+// DeleteNotification removes a notification and its deliveries/attempts.
+func (s *SQLiteStore) DeleteNotification(ctx context.Context, id string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin delete notification transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM deliveries WHERE notification_id = ?`, id); err != nil {
+		return fmt.Errorf("delete notification deliveries: %w", err)
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM notifications WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("delete notification: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("delete notification: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit delete notification: %w", err)
+	}
+	return nil
+}
+
+// RecordDeliveryAttempt updates the delivery's latest result and appends one
+// attempt row atomically.
+func (s *SQLiteStore) RecordDeliveryAttempt(ctx context.Context, deliveryID string, status model.DeliveryStatus, errMessage string, startedAt, finishedAt time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin delivery attempt transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `
 		UPDATE deliveries SET status = ?, error = ?, finished_at = ? WHERE id = ?`,
 		string(status), errMessage, formatTimestamp(finishedAt), deliveryID)
 	if err != nil {
@@ -521,6 +681,22 @@ func (s *SQLiteStore) UpdateDeliveryResult(ctx context.Context, deliveryID strin
 	}
 	if affected == 0 {
 		return ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO delivery_attempts (delivery_id, attempt, status, error, started_at, finished_at)
+		SELECT ?, COALESCE(MAX(attempt), 0) + 1, ?, ?, ?, ?
+		FROM delivery_attempts WHERE delivery_id = ?`,
+		deliveryID,
+		string(status),
+		errMessage,
+		formatTimestamp(startedAt),
+		formatTimestamp(finishedAt),
+		deliveryID,
+	); err != nil {
+		return fmt.Errorf("insert delivery attempt: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit delivery attempt: %w", err)
 	}
 	return nil
 }
@@ -588,6 +764,37 @@ func (s *SQLiteStore) RecoverInterrupted(ctx context.Context, finishedAt time.Ti
 	}
 
 	formattedFinishedAt := formatTimestamp(finishedAt)
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO delivery_attempts (delivery_id, attempt, status, error, started_at, finished_at)
+		SELECT d.id,
+		       COALESCE((SELECT MAX(da.attempt) FROM delivery_attempts da WHERE da.delivery_id = d.id), 0) + 1,
+		       ?, ?, d.created_at, ?
+		FROM deliveries d
+		WHERE d.status = ?
+		  AND NOT EXISTS (
+		      SELECT 1 FROM delivery_attempts da
+		      WHERE da.delivery_id = d.id AND da.status = ?
+		  )`,
+		string(model.DeliveryStatusFailed),
+		recoverInterruptedError,
+		formattedFinishedAt,
+		string(model.DeliveryStatusPending),
+		string(model.DeliveryStatusPending),
+	); err != nil {
+		return 0, fmt.Errorf("record interrupted delivery attempts: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE delivery_attempts
+		SET status = ?, error = CASE WHEN error = '' THEN ? ELSE error END, finished_at = ?
+		WHERE status = ? AND delivery_id IN (SELECT id FROM deliveries WHERE status = ?)`,
+		string(model.DeliveryStatusFailed),
+		recoverInterruptedError,
+		formattedFinishedAt,
+		string(model.DeliveryStatusPending),
+		string(model.DeliveryStatusPending),
+	); err != nil {
+		return 0, fmt.Errorf("fail interrupted delivery attempts: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE deliveries
 		SET status = ?, error = CASE WHEN error = '' THEN ? ELSE error END, finished_at = ?
