@@ -25,6 +25,7 @@ type Store interface {
 	GetChannelByName(ctx context.Context, name string) (*model.Channel, error)
 	ListChannels(ctx context.Context) ([]model.Channel, error)
 	UpdateChannel(ctx context.Context, channel *model.Channel) error
+	ChannelHasActiveNotifications(ctx context.Context, channelID string) (bool, error)
 	DeleteChannel(ctx context.Context, id string) error
 
 	CreateSender(ctx context.Context, sender *model.Sender) error

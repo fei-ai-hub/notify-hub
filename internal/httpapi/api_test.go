@@ -652,6 +652,67 @@ func TestDeleteChannelRemovesAssociatedNotifications(t *testing.T) {
 	}
 }
 
+func TestDeleteChannelRejectsProcessingAndPending(t *testing.T) {
+	api := newTestAPI(t)
+	channelID := createTestChannelID(t, api, "guarded-delete-log", "log", map[string]any{"level": "info"})
+	channelName := "guarded-delete-log"
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	seed := func(id string, status model.NotificationStatus, deliveryStatus model.DeliveryStatus) string {
+		t.Helper()
+		deliveryID := id + "-d"
+		if err := api.st.CreateNotification(t.Context(), &model.Notification{
+			ID: id, Title: id, Content: "body", Severity: model.SeverityInfo,
+			Metadata: json.RawMessage(`{}`), Status: status, CreatedAt: now,
+		}, []model.Delivery{{
+			ID: deliveryID, NotificationID: id, ChannelID: channelID, ChannelName: channelName,
+			ChannelType: model.ChannelTypeLog, Status: deliveryStatus, CreatedAt: now,
+		}}); err != nil {
+			t.Fatalf("seed %s: %v", id, err)
+		}
+		return deliveryID
+	}
+	deliveries := map[string]string{
+		"ntf_channel_processing": seed("ntf_channel_processing", model.StatusProcessing, model.DeliveryStatusPending),
+		"ntf_channel_pending":    seed("ntf_channel_pending", model.StatusPartial, model.DeliveryStatusPending),
+	}
+	for id := range deliveries {
+		resp, data := api.do(http.MethodDelete, "/api/v1/channels/"+channelID, nil)
+		if resp.StatusCode != http.StatusConflict || errorCode(t, data) != "notification_processing" {
+			t.Fatalf("delete channel with %s = %d %s, want 409 notification_processing", id, resp.StatusCode, data)
+		}
+		resp, data = api.do(http.MethodGet, "/api/v1/channels/"+channelID, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("channel after rejected delete = %d %s, want 200", resp.StatusCode, data)
+		}
+		resp, data = api.do(http.MethodGet, "/api/v1/notifications/"+id, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("notification %s after rejected delete = %d %s, want 200", id, resp.StatusCode, data)
+		}
+	}
+	for id, deliveryID := range deliveries {
+		if err := api.st.RecordDeliveryAttempt(t.Context(), deliveryID, model.DeliveryStatusSuccess, "", now, now.Add(time.Second)); err != nil {
+			t.Fatalf("RecordDeliveryAttempt(%s): %v", deliveryID, err)
+		}
+		if err := api.st.UpdateNotificationResult(t.Context(), id, model.StatusSuccess, now.Add(time.Second)); err != nil {
+			t.Fatalf("UpdateNotificationResult(%s): %v", id, err)
+		}
+	}
+	resp, data := api.do(http.MethodDelete, "/api/v1/channels/"+channelID, nil)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete completed channel = %d %s, want 204", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodGet, "/api/v1/channels/"+channelID, nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("deleted channel = %d %s, want 404", resp.StatusCode, data)
+	}
+	for id := range deliveries {
+		resp, data = api.do(http.MethodGet, "/api/v1/notifications/"+id, nil)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("notification %s after channel delete = %d %s, want 404", id, resp.StatusCode, data)
+		}
+	}
+}
+
 func TestUnknownJSONFieldsAreRejected(t *testing.T) {
 	api := newTestAPI(t)
 

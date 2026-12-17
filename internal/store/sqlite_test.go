@@ -969,6 +969,53 @@ func TestStreamExportNotificationsYieldsAndStopsEarly(t *testing.T) {
 	}
 }
 
+func TestStreamExportNotificationsConcurrentDoesNotDeadlock(t *testing.T) {
+	st := newTestStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	now := time.Now().UTC()
+	for i := 0; i < 4; i++ {
+		id := fmt.Sprintf("ntf_export_concurrent_%d", i)
+		deliveryID := "d_" + id
+		if err := st.CreateNotification(ctx, &model.Notification{
+			ID: id, Title: id, Content: "body", Severity: model.SeverityInfo,
+			Metadata: json.RawMessage(`{}`), Status: model.StatusSuccess,
+			CreatedAt: now.Add(time.Duration(i) * time.Second),
+		}, []model.Delivery{{
+			ID: deliveryID, NotificationID: id, ChannelID: "ch_concurrent",
+			ChannelName: "log", ChannelType: model.ChannelTypeLog,
+			Status: model.DeliveryStatusSuccess, CreatedAt: now,
+		}}); err != nil {
+			t.Fatalf("CreateNotification(%s): %v", id, err)
+		}
+		if err := st.RecordDeliveryAttempt(ctx, deliveryID, model.DeliveryStatusSuccess, "", now, now); err != nil {
+			t.Fatalf("RecordDeliveryAttempt(%s): %v", deliveryID, err)
+		}
+	}
+
+	const workers = 8
+	done := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			done <- st.StreamExportNotifications(ctx, model.NotificationFilter{}, func(*model.Notification) error {
+				return nil
+			})
+		}()
+	}
+	deadline := time.After(2 * time.Second)
+	for i := 0; i < workers; i++ {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("StreamExportNotifications() error = %v", err)
+			}
+		case <-deadline:
+			cancel()
+			t.Fatal("concurrent stream exports deadlocked or exceeded 2s")
+		}
+	}
+}
+
 func TestDeliveryAttemptsAndRetryStorage(t *testing.T) {
 	st := newTestStore(t)
 	ctx := context.Background()

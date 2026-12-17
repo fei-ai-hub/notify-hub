@@ -71,8 +71,8 @@ pending -> success
 
 - `GET /notifications` 在状态、严重级别、`application_id` 之外支持 `from`/`to`（RFC 3339 闭区间）、`q`（标题/内容 ASCII 大小写不敏感子串，最长 100 字符）、`channel`（渠道 ID 或名称）与 `delivery_status`（`pending`/`success`/`failed`）。
 - 所有筛选以 AND 组合，`channel` 与 `delivery_status` 同时提供时在同一个 `EXISTS` 子查询中校验同一条投递记录，避免跨投递记录误匹配。
-- `GET /notifications/export` 仅管理员可用，复用全部筛选并忽略分页，`format=csv`（默认）或 `json`，返回 `Content-Disposition` 附件；CSV 使用固定列 `id,application_id,application_name,title,content,severity,status,created_at,finished_at,delivery_count,success_count,failed_count,pending_count,channels`；JSON 返回 `{"items":[...]}` 含投递与尝试。两种格式均不导出 `channel_config` 快照。导出通过 `StreamExportNotifications` 按通知逐条加载投递/尝试并流式写出，不在内存中物化整个结果集；CSV 对公式起始字符（`=`、`+`、`-`、`@`，含前导空白及制表符/回车开头）加单引号 `'` 前缀，JSON 保留原始文本。
-- `DELETE /notifications/{id}` 仅管理员可用，与手动重试互斥串行；通知 `processing` 或含 `pending` 投递时返回 `409 notification_processing`。删除在同一事务中级联删除通知、投递与尝试并释放该作用域幂等键；删除渠道仍保持原有语义，级联删除包含该渠道投递的所有通知及其全部投递和尝试。
+- `GET /notifications/export` 仅管理员可用，复用全部筛选并忽略分页，`format=csv`（默认）或 `json`，返回 `Content-Disposition` 附件；CSV 使用固定列 `id,application_id,application_name,title,content,severity,status,created_at,finished_at,delivery_count,success_count,failed_count,pending_count,channels`；JSON 返回 `{"items":[...]}` 含投递与尝试。两种格式均不导出 `channel_config` 快照。导出通过 `StreamExportNotifications` 按 keyset 小批次读取通知，每批关闭行集后再加载该批投递/尝试并流式写出，不在内存中物化整个结果集，也避免并发导出时外层行集占用连接等待内层查询造成连接池死锁；CSV 对公式起始字符（`=`、`+`、`-`、`@`，含前导空白及制表符/回车开头）加单引号 `'` 前缀，JSON 保留原始文本。
+- `DELETE /notifications/{id}` 与 `DELETE /channels/{id}` 均仅管理员可用，并与手动重试互斥串行：删除通知在通知 `processing` 或含 `pending` 投递时返回 `409 notification_processing`；删除渠道在任一关联通知仍 `processing` 或存在 `pending` 投递时返回 `409 notification_processing`，避免删除正在进行投递/重试的通知并提前释放幂等键。删除通知在同一事务中级联删除通知、投递与尝试并释放该作用域幂等键；删除渠道在通过检查后级联删除包含该渠道投递的所有通知及其全部投递/尝试并释放对应幂等键。
 
 ## 5.2 投递尝试与手动重试
 
@@ -92,7 +92,7 @@ pending -> success
 - 发送授权：`POST /notifications` 的 `channels` 必填且必须显式指定至少一个渠道，不会隐式广播；`GET /send/channels` 只返回当前密钥可投递的启用渠道（`id`/`name`/`type`，不含配置），发送密钥受各自的 `allowed_channels` 限制。
 - 代理：只有配置 `NOTIFY_TRUSTED_PROXIES` 时才信任 `X-Forwarded-For`。
 - SSRF：Webhook 默认只允许公网目标。配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 后，只允许列表中的主机、域名、IP 或 CIDR，并允许这些目标访问内网。未配置白名单时，DNS 解析和拨号阶段都会拒绝私网、CGNAT、回环、链路本地、文档/基准测试/保留和组播地址，拨号直接使用校验后的 IP，降低 DNS rebinding 风险。
-- 渠道删除：删除渠道时在同一事务中删除所有包含该渠道投递记录的通知，并级联删除这些通知的全部投递记录；不涉及该渠道的通知保留，相关幂等键随通知记录释放。
+- 渠道删除：与手动重试互斥串行；任一关联通知处于 `processing` 或存在 `pending` 投递时拒绝删除（`409 notification_processing`）。通过检查后在同一事务中删除所有包含该渠道投递记录的通知，并级联删除这些通知的全部投递/尝试记录；不涉及该渠道的通知保留，相关幂等键随通知记录释放。
 - 渠道密钥：API 响应中隐藏发信配置密码和 Webhook 头值；数据库中的发信配置与渠道配置使用 AES-256-GCM 加密存储，密钥来自 `NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE`。旧版本遗留的明文渠道配置在启动时自动加密迁移，旧内联 SMTP 邮件渠道自动迁移为共享发信配置（相同 SMTP 配置去重），仍被渠道引用的发信配置禁止删除；启动时还会校验现有密文与当前密钥匹配。通知导出（CSV/JSON）不包含 `channel_config` 快照，尝试记录也不包含密钥或配置密文。
 - 迁移清理：SQLite 启用 `secure_delete`；首次加密迁移或清理标记缺失时执行 `VACUUM` 与 `PRAGMA wal_checkpoint(TRUNCATE)`，清除主库、空闲页和 WAL 中的旧明文残留，并在 `storage_meta` 记录一次性清理标记。
 

@@ -305,6 +305,32 @@ func (s *SQLiteStore) UpdateChannel(ctx context.Context, channel *model.Channel)
 	return nil
 }
 
+// ChannelHasActiveNotifications reports whether any notification that would be
+// removed by deleting the channel is still processing or has a pending
+// delivery (including pending deliveries to other channels of that notification).
+func (s *SQLiteStore) ChannelHasActiveNotifications(ctx context.Context, channelID string) (bool, error) {
+	var active int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM notifications n
+			WHERE EXISTS (
+				SELECT 1 FROM deliveries d
+				WHERE d.notification_id = n.id AND d.channel_id = ?
+			)
+			AND (
+				n.status = ?
+				OR EXISTS (
+					SELECT 1 FROM deliveries p
+					WHERE p.notification_id = n.id AND p.status = ?
+				)
+			)
+		)`, channelID, string(model.StatusProcessing), string(model.DeliveryStatusPending)).Scan(&active)
+	if err != nil {
+		return false, fmt.Errorf("check active notifications for channel %s: %w", channelID, err)
+	}
+	return active != 0, nil
+}
+
 // DeleteChannel removes a channel by ID together with every notification that
 // has at least one delivery to that channel. Deleting the notification rows
 // cascades to all their deliveries (including deliveries to other channels).
@@ -535,42 +561,110 @@ func (s *SQLiteStore) ExportNotifications(ctx context.Context, filter model.Noti
 	return items, nil
 }
 
+const exportNotificationBatchSize = 50
+
 // StreamExportNotifications yields every notification matching filter with its
-// deliveries and attempts, ordered newest first. Only one notification (and its
-// deliveries/attempts) is held in memory at a time so unbounded exports do not
-// materialize the entire result set. The callback may return an error to stop
-// early; that error is returned to the caller.
+// deliveries and attempts, ordered newest first. Notifications are read in
+// small keyset batches; all statement row sets are closed before loading the
+// next batch's deliveries/attempts, so concurrent exports cannot each hold an
+// outer connection while waiting for another connection from the pool. Memory
+// is bounded by one batch, and the callback may return an error to stop early.
 func (s *SQLiteStore) StreamExportNotifications(ctx context.Context, filter model.NotificationFilter, yield func(*model.Notification) error) error {
 	if yield == nil {
 		return errors.New("export yield callback is required")
 	}
 	clause, args := notificationFilterWhere(filter)
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT n.id, COALESCE(n.application_id, ''), COALESCE(a.name, ''), n.title, n.content, n.severity, n.metadata, n.status, n.created_at, n.finished_at
-		FROM notifications n LEFT JOIN applications a ON a.id = n.application_id
-		WHERE `+clause+`
-		ORDER BY n.created_at DESC, n.id DESC`, args...)
-	if err != nil {
-		return fmt.Errorf("export notifications: %w", err)
-	}
-	defer rows.Close()
+	var cursorCreatedAt, cursorID string
+	for {
+		batchClause := clause
+		batchArgs := append([]any(nil), args...)
+		if cursorID != "" {
+			batchClause += " AND (n.created_at < ? OR (n.created_at = ? AND n.id < ?))"
+			batchArgs = append(batchArgs, cursorCreatedAt, cursorCreatedAt, cursorID)
+		}
 
-	for rows.Next() {
-		notification, err := scanNotification(rows)
+		idRows, err := s.db.QueryContext(ctx, `
+			SELECT n.id, n.created_at
+			FROM notifications n
+			WHERE `+batchClause+`
+			ORDER BY n.created_at DESC, n.id DESC
+			LIMIT ?`, append(batchArgs, exportNotificationBatchSize)...)
 		if err != nil {
-			return fmt.Errorf("scan export notification: %w", err)
+			return fmt.Errorf("export notifications: %w", err)
 		}
-		if err := s.loadNotificationDeliveries(ctx, "n.id = ?", []any{notification.ID}, []*model.Notification{notification}); err != nil {
+		ids := make([]string, 0, exportNotificationBatchSize)
+		lastCreatedAt := ""
+		for idRows.Next() {
+			var id, createdAt string
+			if err := idRows.Scan(&id, &createdAt); err != nil {
+				idRows.Close()
+				return fmt.Errorf("scan export notification id: %w", err)
+			}
+			ids = append(ids, id)
+			lastCreatedAt = createdAt
+		}
+		if err := idRows.Err(); err != nil {
+			idRows.Close()
+			return fmt.Errorf("export notifications: %w", err)
+		}
+		if err := idRows.Close(); err != nil {
+			return fmt.Errorf("close export notification ids: %w", err)
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+
+		placeholders := make([]string, len(ids))
+		loadArgs := make([]any, len(ids))
+		for i, id := range ids {
+			placeholders[i] = "?"
+			loadArgs[i] = id
+		}
+		idClause := "n.id IN (" + strings.Join(placeholders, ",") + ")"
+
+		rows, err := s.db.QueryContext(ctx, `
+			SELECT n.id, COALESCE(n.application_id, ''), COALESCE(a.name, ''), n.title, n.content, n.severity, n.metadata, n.status, n.created_at, n.finished_at
+			FROM notifications n LEFT JOIN applications a ON a.id = n.application_id
+			WHERE `+idClause+`
+			ORDER BY n.created_at DESC, n.id DESC`, loadArgs...)
+		if err != nil {
+			return fmt.Errorf("export notifications batch: %w", err)
+		}
+		items := make([]model.Notification, 0, len(ids))
+		for rows.Next() {
+			notification, err := scanNotification(rows)
+			if err != nil {
+				rows.Close()
+				return fmt.Errorf("scan export notification: %w", err)
+			}
+			items = append(items, *notification)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return fmt.Errorf("export notifications batch: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close export notifications batch: %w", err)
+		}
+		pointers := make([]*model.Notification, len(items))
+		for i := range items {
+			pointers[i] = &items[i]
+		}
+		if err := s.loadNotificationDeliveries(ctx, idClause, loadArgs, pointers); err != nil {
 			return err
 		}
-		if err := yield(notification); err != nil {
-			return err
+		for i := range items {
+			if err := yield(&items[i]); err != nil {
+				return err
+			}
+		}
+
+		cursorCreatedAt = lastCreatedAt
+		cursorID = ids[len(ids)-1]
+		if len(ids) < exportNotificationBatchSize {
+			return nil
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("export notifications: %w", err)
-	}
-	return nil
 }
 
 func (s *SQLiteStore) loadNotificationDeliveries(ctx context.Context, clause string, args []any, notifications []*model.Notification) error {

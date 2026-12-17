@@ -155,8 +155,21 @@ func (s *Service) UpdateChannel(ctx context.Context, id string, patch ChannelPat
 }
 
 // DeleteChannel removes a channel together with all notifications that have a
-// delivery to it (and all deliveries of those notifications).
+// delivery to it (and all deliveries of those notifications). Deletion is
+// serialized with manual retry and rejected while any affected notification is
+// still processing or has a pending delivery, so an in-flight delivery cannot
+// race with cascade deletion and idempotency-key release.
 func (s *Service) DeleteChannel(ctx context.Context, id string) error {
+	s.retryMu.Lock()
+	defer s.retryMu.Unlock()
+
+	active, err := s.store.ChannelHasActiveNotifications(ctx, id)
+	if err != nil {
+		return fmt.Errorf("check active notifications for channel %q: %w", id, err)
+	}
+	if active {
+		return ErrNotificationProcessing
+	}
 	return s.store.DeleteChannel(ctx, id)
 }
 
