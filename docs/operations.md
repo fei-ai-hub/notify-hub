@@ -36,7 +36,7 @@ curl http://127.0.0.1:8080/readyz
 镜像 tag 写在 `compose.yaml` 中，例如：
 
 ```yaml
-image: ghcr.io/fei-ai-hub/notify-hub:v0.9.0
+image: ghcr.io/fei-ai-hub/notify-hub:v0.9.1
 ```
 
 不要使用 `latest`，也不要省略 tag。
@@ -119,7 +119,7 @@ NOTIFY_ADMIN_USERNAME=admin
 # 1. 备份数据目录
 sudo tar -C /srv/notify-hub -czf /srv/notify-hub/backup-$(date +%Y%m%d-%H%M%S).tar.gz data
 
-# 2. 修改 compose.yaml 中的固定 tag，例如 v0.9.0 -> v0.9.1
+# 2. 修改 compose.yaml 中的固定 tag，例如 v0.9.1 -> v0.9.2
 # 3. 拉取并滚动重建
 docker compose pull
 docker compose up -d

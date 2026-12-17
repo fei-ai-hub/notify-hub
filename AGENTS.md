@@ -11,7 +11,7 @@
 
 - 统一通知网关：HTTP API 接收通知，投递到 Webhook、SMTP 邮件或本地日志渠道，SQLite 记录通知与投递结果；应用作为稳定调用方主体归属发送密钥和通知历史。
 - 入口：`cmd/notify-hub`；业务代码：`internal/`；API 文档：`docs/api.md`；设计说明：`docs/design.md`；部署运维：`docs/operations.md`。
-- 版本：`v0.9.0`。版本号由 `Makefile` / Compose build arg `VERSION` 注入。
+- 版本：`v0.9.1`。版本号由 `Makefile` / Compose build arg `VERSION` 注入。
 
 ## 开发命令
 
