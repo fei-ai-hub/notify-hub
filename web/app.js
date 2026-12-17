@@ -35,7 +35,7 @@
     total: 0,
     limit: 20,
     offset: 0,
-    filters: { status: '', severity: '', applicationId: '' },
+    filters: { status: '', severity: '', applicationId: '', channel: '', deliveryStatus: '', from: '', to: '', q: '' },
     loading: false,
     error: '',
   });
@@ -411,6 +411,39 @@
     }
   }
 
+  function localDateTimeToISO(raw) {
+    const value = String(raw || '').trim();
+    if (!value) return '';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return '';
+    return date.toISOString();
+  }
+
+  function buildNotificationParams(includePagination) {
+    const n = state.notifications;
+    const params = new URLSearchParams();
+    if (includePagination) {
+      params.set('limit', String(n.limit));
+      params.set('offset', String(n.offset));
+    }
+    const f = n.filters;
+    if (f.status) params.set('status', f.status);
+    if (f.severity) params.set('severity', f.severity);
+    if (f.applicationId) params.set('application_id', f.applicationId);
+    if (f.channel) params.set('channel', f.channel);
+    if (f.deliveryStatus) params.set('delivery_status', f.deliveryStatus);
+    if (f.from) {
+      const from = localDateTimeToISO(f.from);
+      if (from) params.set('from', from);
+    }
+    if (f.to) {
+      const to = localDateTimeToISO(f.to);
+      if (to) params.set('to', to);
+    }
+    if (f.q) params.set('q', f.q);
+    return params;
+  }
+
   async function loadNotifications() {
     if (!state.authenticated) return;
     const seq = ++notificationsSeq;
@@ -418,22 +451,20 @@
     state.notifications.error = '';
     if (state.route === 'notifications') render();
 
-    const params = new URLSearchParams();
-    params.set('limit', String(state.notifications.limit));
-    params.set('offset', String(state.notifications.offset));
-    if (state.notifications.filters.status) params.set('status', state.notifications.filters.status);
-    if (state.notifications.filters.severity) params.set('severity', state.notifications.filters.severity);
-    if (state.notifications.filters.applicationId) params.set('application_id', state.notifications.filters.applicationId);
-
+    const params = buildNotificationParams(true);
     try {
-      const [data, appData] = await Promise.all([
+      const [data, appData, channelData] = await Promise.all([
         apiRequest('/notifications?' + params.toString()),
         apiRequest('/applications'),
+        apiRequest('/channels'),
       ]);
       if (seq !== notificationsSeq) return;
       state.applications = (appData && appData.items) || [];
       state.applicationsError = '';
       state.applicationsLoaded = true;
+      state.channels = (channelData && channelData.items) || [];
+      state.channelsError = '';
+      state.channelsLoaded = true;
       state.notifications.items = (data && Array.isArray(data.items)) ? data.items : [];
       state.notifications.total = Number(data && data.total) || 0;
       state.notifications.limit = Number(data && data.limit) || state.notifications.limit;
@@ -516,7 +547,7 @@
     });
   }
 
-  function openSendKeyEditor(applicationId) {
+  function openSendKeyEditor(applicationId, sourceKey) {
     const targetApplicationId = (applicationId || '').trim();
     if (!targetApplicationId) return;
     state.detail = { id: null, loading: false, data: null, error: '' };
@@ -526,7 +557,13 @@
     state.adminKeyEditor = null;
     state.newAdminKey = null;
     state.applicationEditor = null;
-    state.sendKeyEditor = { applicationId: targetApplicationId, error: '' };
+    state.sendKeyEditor = {
+      applicationId: targetApplicationId,
+      sourceKeyId: sourceKey ? sourceKey.id : '',
+      sourceKeyName: sourceKey ? sourceKey.name : '',
+      prefillAllowedChannels: Array.isArray(sourceKey && sourceKey.allowed_channels) ? sourceKey.allowed_channels.slice() : [],
+      error: '',
+    };
     renderModal();
     window.requestAnimationFrame(() => {
       const name = byId('send-key-name');
@@ -534,7 +571,7 @@
     });
   }
 
-  function openNewSendKey(created) {
+  function openNewSendKey(created, rotationSource) {
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.channelEditor = null;
     state.senderEditor = null;
@@ -542,7 +579,10 @@
     state.adminKeyEditor = null;
     state.newAdminKey = null;
     state.applicationEditor = null;
-    state.newSendKey = created;
+    state.newSendKey = Object.assign({}, created, rotationSource ? {
+      rotateFromId: rotationSource.id || '',
+      rotateFromName: rotationSource.name || '',
+    } : {});
     renderModal();
   }
 
@@ -1055,6 +1095,34 @@
               </select>
             </div>
             <div class="field">
+              <label for="filter-channel">渠道</label>
+              <select id="filter-channel">
+                ${option('', '全部渠道', n.filters.channel)}
+                ${(state.channels || []).map((channel) => option(channel.id, channel.name, n.filters.channel)).join('')}
+              </select>
+            </div>
+            <div class="field">
+              <label for="filter-delivery-status">投递状态</label>
+              <select id="filter-delivery-status">
+                ${option('', '全部投递结果', n.filters.deliveryStatus)}
+                ${option('pending', '存在等待中投递', n.filters.deliveryStatus)}
+                ${option('success', '存在成功投递', n.filters.deliveryStatus)}
+                ${option('failed', '存在失败投递', n.filters.deliveryStatus)}
+              </select>
+            </div>
+            <div class="field">
+              <label for="filter-from">开始时间</label>
+              <input id="filter-from" type="datetime-local" value="${esc(n.filters.from)}">
+            </div>
+            <div class="field">
+              <label for="filter-to">结束时间</label>
+              <input id="filter-to" type="datetime-local" value="${esc(n.filters.to)}">
+            </div>
+            <div class="field filter-field-wide">
+              <label for="filter-q">关键词</label>
+              <input id="filter-q" type="text" maxlength="100" value="${esc(n.filters.q)}" placeholder="搜索标题或内容">
+            </div>
+            <div class="field">
               <label for="filter-limit">每页</label>
               <select id="filter-limit">
                 ${option('10', '10 条', n.limit)}
@@ -1076,7 +1144,18 @@
               <h2>发送记录</h2>
               <p class="muted small">共 ${n.total} 条</p>
             </div>
-            <button class="btn btn-ghost" type="button" data-action="refresh-notifications" ${n.loading ? 'disabled' : ''}>刷新</button>
+            ${(() => {
+              const exportParams = buildNotificationParams(false);
+              const csvParams = new URLSearchParams(exportParams);
+              csvParams.set('format', 'csv');
+              const jsonParams = new URLSearchParams(exportParams);
+              jsonParams.set('format', 'json');
+              return `<div class="toolbar-actions">
+                <a class="btn btn-ghost" href="/api/v1/notifications/export?${esc(csvParams.toString())}" download>导出 CSV</a>
+                <a class="btn btn-ghost" href="/api/v1/notifications/export?${esc(jsonParams.toString())}" download>导出 JSON</a>
+                <button class="btn btn-ghost" type="button" data-action="refresh-notifications" ${n.loading ? 'disabled' : ''}>刷新</button>
+              </div>`;
+            })()}
           </div>
           ${body}
         </div>
@@ -1244,7 +1323,12 @@
   }
 
   function renderApplicationKeysPanel(app, keys) {
-    const rows = keys.map((key) => `
+    const appEnabled = app.enabled !== false;
+    const rows = keys.map((key) => {
+      const lastUsed = key.last_used_at
+        ? `${formatTime(key.last_used_at)} · ${Number(key.use_count) || 0} 次`
+        : '从未使用';
+      return `
       <tr>
         <td>
           <div class="cell-title">${esc(key.name)}</div>
@@ -1253,12 +1337,15 @@
         <td><code class="key-hint">${esc(key.key_hint || '—')}</code></td>
         <td><div class="config-summary">${esc(summarizeAllowedChannels(key.allowed_channels))}</div></td>
         <td class="nowrap">${expiryBadge(key.expires_at)}</td>
+        <td class="nowrap">${esc(lastUsed)}</td>
         <td class="nowrap">${esc(formatTime(key.created_at))}</td>
         <td class="cell-actions">
+          <button class="btn btn-sm btn-ghost" type="button" data-action="rotate-send-key" data-id="${esc(key.id)}" ${state.applicationsLoading || !appEnabled ? 'disabled' : ''}>轮换</button>
           <button class="btn btn-sm btn-danger-ghost" type="button" data-action="delete-send-key" data-id="${esc(key.id)}" ${state.applicationsLoading ? 'disabled' : ''}>删除</button>
         </td>
       </tr>
-    `).join('');
+    `;
+    }).join('');
     return `
       <div class="app-keys-panel">
         <div class="app-keys-panel-head">
@@ -1276,6 +1363,7 @@
                     <th>密钥提示</th>
                     <th>允许渠道</th>
                     <th>有效期</th>
+                    <th>最近使用</th>
                     <th>创建时间</th>
                     <th></th>
                   </tr>
@@ -1299,13 +1387,14 @@
       body = renderEmpty('还没有应用', '创建应用后，可在应用下创建和轮换多个发送密钥，历史通知会归属于应用。');
     } else {
       const rows = applications.map((app) => {
+        const appEnabled = app.enabled !== false;
         const appKeys = (state.sendKeys || []).filter((key) => key.application_id === app.id);
         const keyCount = appKeys.length;
         const expanded = Boolean(state.expandedApplications && state.expandedApplications[app.id]);
         const appRow = `
           <tr>
             <td>
-              <div class="cell-title">${esc(app.name)}</div>
+              <div class="cell-title">${esc(app.name)} <span class="badge ${appEnabled ? 'badge-success' : 'badge-muted'}">${appEnabled ? '已启用' : '已禁用'}</span></div>
               <div class="cell-sub mono">${esc(truncate(app.id, 18))}</div>
             </td>
             <td><span class="mono">${esc(app.id)}</span></td>
@@ -1314,8 +1403,9 @@
             <td class="nowrap">${esc(formatTime(app.updated_at))}</td>
             <td class="cell-actions">
               <button class="btn btn-sm btn-ghost" type="button" data-action="toggle-application-keys" data-id="${esc(app.id)}" aria-expanded="${expanded}">${expanded ? '收起密钥' : '查看密钥'}（${keyCount}）${expanded ? ' ▴' : ' ▾'}</button>
-              <button class="btn btn-sm btn-ghost" type="button" data-action="new-application-key" data-id="${esc(app.id)}" ${state.applicationsLoading ? 'disabled' : ''}>新建密钥</button>
+              <button class="btn btn-sm btn-ghost" type="button" data-action="new-application-key" data-id="${esc(app.id)}" ${state.applicationsLoading || !appEnabled ? 'disabled' : ''}>新建密钥</button>
               <button class="btn btn-sm btn-ghost" type="button" data-action="rename-application" data-id="${esc(app.id)}" ${state.applicationsLoading ? 'disabled' : ''}>重命名</button>
+              <button class="btn btn-sm ${appEnabled ? 'btn-danger-ghost' : 'btn-ghost'}" type="button" data-action="toggle-application" data-id="${esc(app.id)}" ${state.applicationsLoading ? 'disabled' : ''}>${appEnabled ? '禁用' : '启用'}</button>
             </td>
           </tr>
         `;
@@ -1484,6 +1574,23 @@
     const config = includeConfig && delivery.channel_config
       ? `<details class="config-details"><summary>渠道配置快照</summary><pre class="code-block">${esc(prettyJSON(delivery.channel_config))}</pre></details>`
       : '';
+    const attempts = Array.isArray(delivery.attempts) ? delivery.attempts : [];
+    const attemptItems = attempts.map((attempt) => `
+      <div class="attempt-item">
+        <div class="attempt-head">
+          <span>第 ${esc(attempt.attempt)} 次</span>
+          ${statusBadge(attempt.status)}
+        </div>
+        <div class="muted small">开始：${esc(formatTime(attempt.started_at))}${attempt.finished_at ? ' · 结束：' + esc(formatTime(attempt.finished_at)) : ''}</div>
+        ${attempt.error ? `<div class="delivery-error">${esc(attempt.error)}</div>` : ''}
+      </div>
+    `).join('');
+    const attemptsHtml = attempts.length
+      ? `<details class="attempt-details" ${delivery.status === 'failed' ? 'open' : ''}>
+          <summary>尝试记录（${attempts.length}）</summary>
+          <div class="attempt-list">${attemptItems}</div>
+        </details>`
+      : '';
     return `
       <div class="delivery-item">
         <div class="delivery-head">
@@ -1494,6 +1601,7 @@
           ${statusBadge(delivery.status)}
         </div>
         ${error}
+        ${attemptsHtml}
         ${config}
       </div>
     `;
@@ -1524,6 +1632,7 @@
 
   function renderNotificationDetail(notification) {
     const deliveries = Array.isArray(notification.deliveries) ? notification.deliveries : [];
+    const failedCount = deliveries.filter((delivery) => delivery.status === 'failed').length;
     return `
       <div class="detail-head">
         <div>
@@ -1535,6 +1644,10 @@
             <span class="meta-item"><span class="meta-label">创建</span>${esc(formatTime(notification.created_at))}</span>
             ${notification.finished_at ? `<span class="meta-item"><span class="meta-label">完成</span>${esc(formatTime(notification.finished_at))}</span>` : ''}
           </div>
+        </div>
+        <div class="detail-head-actions">
+          ${failedCount ? `<button class="btn btn-sm btn-primary" type="button" data-action="retry-notification" data-id="${esc(notification.id)}">重试失败渠道（${failedCount}）</button>` : ''}
+          <button class="btn btn-sm btn-danger-ghost" type="button" data-action="delete-notification" data-id="${esc(notification.id)}">删除通知</button>
         </div>
       </div>
       <div class="detail-section">
@@ -1691,23 +1804,28 @@
   function renderSendKeyEditorModal() {
     const editor = state.sendKeyEditor;
     const application = (state.applications || []).find((app) => app.id === editor.applicationId) || null;
+    const prefill = Array.isArray(editor.prefillAllowedChannels) ? editor.prefillAllowedChannels : [];
     const channels = state.channels || [];
     const channelOptions = channels.length
-      ? channels.map((channel) => `
+      ? channels.map((channel) => {
+          const checked = prefill.includes(channel.id) || prefill.includes(channel.name);
+          return `
           <label class="channel-option">
-            <input type="checkbox" name="send-key-channel" value="${esc(channel.id)}">
+            <input type="checkbox" name="send-key-channel" value="${esc(channel.id)}" ${checked ? 'checked' : ''}>
             <span class="channel-option-main">
               <span class="channel-option-name">${esc(channel.name)}</span>
               <span class="muted small">${esc(CHANNEL_TYPE_LABELS[channel.type] || channel.type)}${channel.enabled ? '' : ' · 已禁用，启用后才可用'}</span>
             </span>
           </label>
-        `).join('')
+        `;
+        }).join('')
       : '<div class="empty-inline">还没有渠道；不勾选允许渠道表示使用所有已启用渠道。</div>';
+    const isRotation = Boolean(editor.sourceKeyName);
     return `
       <div class="modal-backdrop">
         <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="send-key-modal-title">
           <div class="modal-header">
-            <h2 id="send-key-modal-title">新建发送密钥</h2>
+            <h2 id="send-key-modal-title">${isRotation ? '轮换发送密钥' : '新建发送密钥'}</h2>
             <button class="icon-btn" type="button" data-action="close-modal" aria-label="关闭">×</button>
           </div>
           <form data-form="send-key" class="modal-body form-stack" novalidate>
@@ -1716,9 +1834,10 @@
               <div class="cell-title">${esc(application ? application.name : '—')}</div>
               <p class="hint">发送密钥将归属此应用；同一应用内名称唯一，可用于多密钥轮换。</p>
             </div>
+            ${isRotation ? `<div class="notice">正在轮换密钥「${esc(editor.sourceKeyName)}」：已带入允许渠道。旧密钥不会自动删除，请先切换调用方，再在创建结果中删除旧密钥。</div>` : ''}
             <div class="field">
               <label for="send-key-name">名称</label>
-              <input id="send-key-name" type="text" maxlength="100" placeholder="例如：primary" required>
+              <input id="send-key-name" type="text" maxlength="100" placeholder="${esc(isRotation ? editor.sourceKeyName + '-rotated' : '例如：primary')}" required>
               <p class="hint">同一应用内名称唯一，不能重复。</p>
             </div>
             <div class="field">
@@ -1753,6 +1872,7 @@
           </div>
           <div class="modal-body form-stack">
             <div class="notice">请立即复制并妥善保存此密钥。关闭此窗口后，将无法再次查看完整密钥；服务端只保存其 SHA-256 摘要。</div>
+            ${created.rotateFromName ? `<div class="notice">${created.rotateFromDeleted ? `旧密钥「${esc(created.rotateFromName)}」已删除。` : `新密钥已创建；旧密钥「${esc(created.rotateFromName)}」仍然有效。请先切换调用方，再删除旧密钥。`}</div>` : ''}
             <div class="field">
               <label>名称</label>
               <div class="cell-title">${esc(created.name)}</div>
@@ -1767,6 +1887,7 @@
               <p class="hint">允许的渠道：${esc(summarizeAllowedChannels(created.allowed_channels))} · 有效期：${created.expires_at ? esc(formatTime(created.expires_at)) : '永不过期'}</p>
             </div>
             <div class="form-actions">
+              ${created.rotateFromId && !created.rotateFromDeleted ? `<button class="btn btn-danger-ghost" type="button" data-action="delete-rotated-source-key" data-id="${esc(created.rotateFromId)}">删除旧密钥</button>` : ''}
               <button class="btn btn-ghost" type="button" data-action="close-modal">我已保存，关闭</button>
               <button class="btn btn-primary" type="button" data-action="copy-send-key">复制密钥</button>
             </div>
@@ -2117,6 +2238,50 @@
     }
   }
 
+  async function toggleApplication(button) {
+    const application = (state.applications || []).find((item) => item.id === button.dataset.id);
+    if (!application) return;
+    const nextEnabled = application.enabled === false;
+    const actionLabel = nextEnabled ? '启用' : '禁用';
+    const message = nextEnabled
+      ? `确定启用应用「${application.name}」吗？启用后其未过期发送密钥将恢复调用。`
+      : `确定禁用应用「${application.name}」吗？禁用后该应用所有发送密钥将立即无法调用接口；历史通知和密钥会保留。`;
+    if (!window.confirm(message)) return;
+    setButtonLoading(button, true, '处理中…');
+    try {
+      await apiRequest('/applications/' + encodeURIComponent(application.id), {
+        method: 'PATCH',
+        body: { enabled: nextEnabled },
+      });
+      showToast(`应用已${actionLabel}`, 'success');
+      await loadApplications();
+    } catch (err) {
+      setButtonLoading(button, false);
+      if (handleUnauthorized(err)) return;
+      showToast(err.message, 'error');
+      render();
+    }
+  }
+
+  async function deleteRotatedSourceKey(button) {
+    const created = state.newSendKey;
+    if (!created || !created.rotateFromId) return;
+    const sourceName = created.rotateFromName || created.rotateFromId;
+    if (!window.confirm(`确认已完成调用方切换并删除旧密钥「${sourceName}」吗？删除后旧密钥立即可失效。`)) return;
+    setButtonLoading(button, true, '删除中…');
+    try {
+      await apiRequest('/send-keys/' + encodeURIComponent(created.rotateFromId), { method: 'DELETE' });
+      state.newSendKey = Object.assign({}, created, { rotateFromId: '', rotateFromDeleted: true });
+      renderModal();
+      showToast('旧密钥已删除', 'success');
+      await loadApplications();
+    } catch (err) {
+      setButtonLoading(button, false);
+      if (handleUnauthorized(err)) return;
+      showToast(err.message, 'error');
+    }
+  }
+
   async function handleSendKeySubmit(form) {
     const editor = state.sendKeyEditor;
     if (!editor) return;
@@ -2148,7 +2313,8 @@
         body,
       });
       state.expandedApplications[applicationId] = true;
-      openNewSendKey(created);
+      const rotationSource = editor.sourceKeyId ? { id: editor.sourceKeyId, name: editor.sourceKeyName } : null;
+      openNewSendKey(created, rotationSource);
       showToast('发送密钥已创建，请立即复制保存', 'success');
       await loadApplications();
     } catch (err) {
@@ -2396,11 +2562,66 @@
     }
   }
 
+  async function retryNotification(button) {
+    const id = button.dataset.id;
+    if (!id) return;
+    setButtonLoading(button, true, '重试中…');
+    try {
+      const updated = await apiRequest('/notifications/' + encodeURIComponent(id) + '/retry', { method: 'POST' });
+      if (state.detail.id === id) {
+        state.detail = { id, loading: false, data: updated, error: '' };
+        renderModal();
+      }
+      const label = updated.status === 'success' ? '全部成功' : updated.status === 'partial' ? '部分成功' : '全部失败';
+      showToast(`重试完成：${label}`, updated.status === 'success' ? 'success' : 'info');
+      await loadNotifications();
+    } catch (err) {
+      setButtonLoading(button, false);
+      if (handleUnauthorized(err)) return;
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function deleteNotification(button) {
+    const id = button.dataset.id;
+    if (!id) return;
+    if (!window.confirm('确定删除这条通知记录吗？删除后不可恢复，关联投递与尝试记录将一并删除，对应幂等键也会释放。')) return;
+    setButtonLoading(button, true, '删除中…');
+    try {
+      await apiRequest('/notifications/' + encodeURIComponent(id), { method: 'DELETE' });
+      state.detail = { id: null, loading: false, data: null, error: '' };
+      renderModal();
+      showToast('通知已删除', 'success');
+      await loadNotifications();
+    } catch (err) {
+      setButtonLoading(button, false);
+      if (handleUnauthorized(err)) return;
+      showToast(err.message, 'error');
+    }
+  }
+
   function handleFilterSubmit(form) {
+    const fromRaw = valueOf('filter-from').trim();
+    const toRaw = valueOf('filter-to').trim();
+    const fromIso = localDateTimeToISO(fromRaw);
+    const toIso = localDateTimeToISO(toRaw);
+    if ((fromRaw && !fromIso) || (toRaw && !toIso)) {
+      showToast('筛选时间格式无效', 'error');
+      return;
+    }
+    if (fromIso && toIso && fromIso > toIso) {
+      showToast('开始时间不能晚于结束时间', 'error');
+      return;
+    }
     state.notifications.filters = {
       status: valueOf('filter-status'),
       severity: valueOf('filter-severity'),
       applicationId: valueOf('filter-application'),
+      channel: valueOf('filter-channel'),
+      deliveryStatus: valueOf('filter-delivery-status'),
+      from: fromRaw,
+      to: toRaw,
+      q: valueOf('filter-q').trim(),
     };
     state.notifications.limit = Number(valueOf('filter-limit')) || 20;
     state.notifications.offset = 0;
@@ -2510,7 +2731,9 @@
         }
         break;
       case 'reset-filters':
-        state.notifications.filters = { status: '', severity: '', applicationId: '' };
+        state.notifications.filters = {
+          status: '', severity: '', applicationId: '', channel: '', deliveryStatus: '', from: '', to: '', q: '',
+        };
         state.notifications.limit = 20;
         state.notifications.offset = 0;
         loadNotifications();
@@ -2568,6 +2791,23 @@
         }
         break;
       }
+      case 'toggle-application':
+        toggleApplication(element);
+        break;
+      case 'rotate-send-key': {
+        const key = (state.sendKeys || []).find((item) => item.id === element.dataset.id);
+        if (key) openSendKeyEditor(key.application_id, key);
+        break;
+      }
+      case 'delete-rotated-source-key':
+        deleteRotatedSourceKey(element);
+        break;
+      case 'retry-notification':
+        retryNotification(element);
+        break;
+      case 'delete-notification':
+        deleteNotification(element);
+        break;
       case 'rename-application': {
         const application = (state.applications || []).find((item) => item.id === element.dataset.id);
         if (application) openApplicationEditor(application);

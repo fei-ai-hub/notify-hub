@@ -691,14 +691,20 @@ textarea:disabled {
 
 .filter-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr)) auto;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
   align-items: end;
 }
 
+.filter-field-wide {
+  grid-column: span 2;
+}
+
 .filter-actions {
   display: flex;
+  justify-content: flex-end;
   gap: 8px;
+  grid-column: 1 / -1;
 }
 
 .table-card {
@@ -1107,6 +1113,53 @@ textarea:disabled {
   gap: 12px;
 }
 
+.detail-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.detail-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.attempt-details {
+  margin-top: 8px;
+}
+
+.attempt-details summary {
+  color: var(--primary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.attempt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.attempt-item {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-soft);
+}
+
+.attempt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
 .delivery-name {
   font-size: 13px;
   font-weight: 600;
@@ -1337,6 +1390,10 @@ body.modal-open {
 
   .filter-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .filter-field-wide {
+    grid-column: 1 / -1;
   }
 
   .filter-actions {
