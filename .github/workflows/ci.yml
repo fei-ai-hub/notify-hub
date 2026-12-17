@@ -4,8 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-  release:
-    types: [published]
 
 permissions:
   contents: read
@@ -103,19 +101,3 @@ jobs:
           name: browser-e2e-artifacts
           path: browser-e2e-artifacts
           if-no-files-found: ignore
-
-  publish:
-    needs: [test, e2e, browser-e2e]
-    if: >-
-      github.event_name == 'release' &&
-      github.event.action == 'published' &&
-      github.event.release.draft == false &&
-      github.event.release.prerelease == false &&
-      startsWith(github.event.release.tag_name, 'v')
-    permissions:
-      contents: read
-      packages: write
-    uses: fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main
-    with:
-      image_name: notify-hub
-      visibility: public

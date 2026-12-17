@@ -1,0 +1,186 @@
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Stable release version tag (vMAJOR.MINOR.PATCH)"
+        required: true
+        type: string
+      release_notes:
+        description: "Optional Release notes markdown starting with '## notify-hub <version>'; leave empty to auto-generate from commits"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  verify-ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      sha: ${{ steps.verify.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Verify target commit and CI gate
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version must be a stable semver tag vMAJOR.MINOR.PATCH, got: $VERSION"
+            exit 1
+          fi
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::release workflow must be dispatched on main, got ref: $GITHUB_REF"
+            exit 1
+          fi
+          git fetch --no-tags origin main
+          main_sha=$(git rev-parse origin/main)
+          if [ "$GITHUB_SHA" != "$main_sha" ]; then
+            echo "::error::GITHUB_SHA ($GITHUB_SHA) is not current origin/main ($main_sha); re-run after main CI is up to date"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then
+            echo "::error::tag $VERSION already exists"
+            exit 1
+          fi
+          if [ -n "$(git ls-remote --tags origin "refs/tags/$VERSION")" ]; then
+            echo "::error::tag $VERSION already exists on origin"
+            exit 1
+          fi
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "::error::GitHub Release $VERSION already exists"
+            exit 1
+          fi
+          python3 scripts/verify_release_ci.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --sha "$GITHUB_SHA" \
+            --branch main \
+            --workflow .github/workflows/ci.yml \
+            --required-jobs test,e2e,browser-e2e
+          {
+            echo "### Release CI gate passed"
+            echo ""
+            echo "- Version: \`$VERSION\`"
+            echo "- Commit: \`$GITHUB_SHA\`"
+            echo "- Required jobs: \`test\`, \`e2e\`, \`browser-e2e\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: verify-ci
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    permissions:
+      actions: write
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.verify-ci.outputs.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Create annotated tag and GitHub Release
+        env:
+          VERSION: ${{ inputs.version }}
+          TARGET_SHA: ${{ needs.verify-ci.outputs.sha }}
+          RELEASE_NOTES_INPUT: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -n "$RELEASE_NOTES_INPUT" ]; then
+            printf '%s\n' "$RELEASE_NOTES_INPUT" > /tmp/release-notes.md
+          else
+            python3 scripts/generate_release_notes.py \
+              --repo "$GITHUB_REPOSITORY" \
+              --version "$VERSION" \
+              --commit "$TARGET_SHA" \
+              --output /tmp/release-notes.md
+          fi
+          first_line=$(head -n 1 /tmp/release-notes.md)
+          if [ "$first_line" != "## notify-hub ${VERSION}" ]; then
+            echo "::error::Release notes must start with: ## notify-hub ${VERSION}"
+            exit 1
+          fi
+          if [ -n "$(git ls-remote --tags origin "refs/tags/$VERSION")" ]; then
+            echo "::error::tag $VERSION already exists on origin"
+            exit 1
+          fi
+          git tag -a "$VERSION" "$TARGET_SHA" -m "notify-hub $VERSION"
+          git push origin "refs/tags/$VERSION"
+          if ! gh release create "$VERSION" \
+            --title "notify-hub $VERSION" \
+            --notes-file /tmp/release-notes.md \
+            --verify-tag \
+            --latest; then
+            if ! gh release view "$VERSION" >/dev/null 2>&1; then
+              echo "::warning::Release creation failed; removing unreleased tag $VERSION"
+              git push --delete origin "refs/tags/$VERSION" || true
+            fi
+            exit 1
+          fi
+          gh release view "$VERSION" --json url --jq '"Release: " + .url' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Dispatch and verify image publish
+        env:
+          VERSION: ${{ inputs.version }}
+          TARGET_SHA: ${{ needs.verify-ci.outputs.sha }}
+        run: |
+          set -euo pipefail
+          before_runs=$(mktemp)
+          after_runs=$(mktemp)
+          gh run list --workflow=publish.yml --event=workflow_dispatch --commit "$TARGET_SHA" --limit 100 --json databaseId --jq '.[].databaseId' | sort > "$before_runs" || true
+          gh workflow run publish.yml --ref "$VERSION"
+          run_id=""
+          for i in $(seq 1 30); do
+            gh run list --workflow=publish.yml --event=workflow_dispatch --commit "$TARGET_SHA" --limit 100 --json databaseId --jq '.[].databaseId' | sort > "$after_runs" || true
+            run_id=$(comm -13 "$before_runs" "$after_runs" | tail -n 1)
+            if [ -n "$run_id" ]; then
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$run_id" ]; then
+            echo "::error::publish workflow dispatch did not create a new run"
+            exit 1
+          fi
+          echo "Publish workflow run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${run_id}"
+          deadline=$(( $(date +%s) + 1800 ))
+          while :; do
+            run_json=$(gh run view "$run_id" --json status,conclusion)
+            run_status=$(printf '%s' "$run_json" | jq -r '.status')
+            run_conclusion=$(printf '%s' "$run_json" | jq -r '.conclusion')
+            if [ "$run_status" = "completed" ]; then
+              echo "Publish workflow run $run_id completed with conclusion=$run_conclusion"
+              if [ "$run_conclusion" != "success" ]; then
+                echo "::error::publish workflow run $run_id failed"
+                exit 1
+              fi
+              break
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::timed out waiting for publish workflow run $run_id"
+              exit 1
+            fi
+            sleep 10
+          done
+          rm -f "$before_runs" "$after_runs"

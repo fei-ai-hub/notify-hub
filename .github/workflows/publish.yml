@@ -1,0 +1,54 @@
+name: publish
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Verify release tag and CI gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" != "tag" ] || [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::publish workflow must be dispatched on a stable release tag vMAJOR.MINOR.PATCH, got $GITHUB_REF"
+            exit 1
+          fi
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::tag commit $GITHUB_SHA is not on main"
+            exit 1
+          fi
+          python3 scripts/verify_release_ci.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --sha "$GITHUB_SHA" \
+            --branch main \
+            --workflow .github/workflows/ci.yml \
+            --required-jobs test,e2e,browser-e2e
+
+  publish:
+    needs: verify
+    permissions:
+      contents: read
+      packages: write
+    uses: fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main
+    with:
+      image_name: notify-hub
+      visibility: public

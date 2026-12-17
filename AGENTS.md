@@ -36,10 +36,10 @@ make test-e2e-build # 从当前源码构建后运行 E2E
 - 持久化数据必须 bind mount 到宿主机目录，默认 `/srv/notify-hub/data`，通过 `NOTIFY_DATA_DIR` 覆盖。禁止命名卷和匿名卷。
 - 数据目录属主为容器用户 `10001:10001`。
 - 升级默认必须保留现有数据库和数据目录内容；只有用户明确指示“不保留数据”时，才可重建、清空或丢弃现有数据。
-- 发布使用组织 reusable workflow `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main`。默认分支 push 只运行 CI 测试（本项目未启用 `:main` 开发镜像，不发布镜像）；发布非 draft、非 prerelease 的 GitHub Release（tag `vX.Y.Z`）后才发布 `vX.Y.Z` + `latest` 多架构镜像并校验 package Public；单纯推送 `v*` tag 不发布镜像。
+- 发布使用组织 reusable workflow `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main`。默认分支 push/PR 只运行 CI 测试（`test`/`e2e`/`browser-e2e`，本项目未启用 `:main` 开发镜像，不发布镜像）；稳定版发布必须由维护者在 `main` 上显式触发 `release` workflow（`workflow_dispatch`，输入 `vX.Y.Z`），先由 `scripts/verify_release_ci.py` 验证当前 `main` HEAD 的 `ci.yml` push 运行中 `test`/`e2e`/`browser-e2e` 全部成功，才创建 annotated tag 和非 draft、非 prerelease 的 GitHub Release，并以 tag ref 触发 `publish` workflow 再次验证 tag 提交属于 `main` 且 CI 通过后调用组织 reusable workflow 发布 `vX.Y.Z` + `latest` 多架构镜像并校验 package Public。手动推 `v*` tag、手动创建 Release 或直接 dispatch `publish` 均不能绕过校验。
 - **禁止自动发布 Release**：未收到用户/维护者明确发布指令前，不得创建或推送 `vX.Y.Z` tag，不得创建或发布 GitHub Release，也不得自动执行发布版本号升级提交；完成开发/修复后应停在默认分支并等待指令。
 - 版本号和发布节奏遵循组织发布规约：使用语义化版本 `vMAJOR.MINOR.PATCH`（0.x 阶段 bug/安全/依赖修复为 PATCH，新功能/API/配置为 MINOR，行为变化、DB migration 或配置/API 不兼容为 MINOR）；纯文档、测试、CI 或无行为变化的内部重构不发版。预发布使用 `vX.Y.Z-rc.N` 并标记 prerelease，不更新 `latest`、不部署生产；已发布 tag 不可移动、删除或重打，发错版本用下一个 PATCH 修正。
-- tag 必须打在通过 CI 的默认分支提交上，且必须经过用户明确发布指令后再打 annotated tag 并创建 Release。Release notes 按 `docs/release-notes-template.md` 编写：标题 `<repo> vX.Y.Z`、分类小节、上一个 Release/tag 到当前 tag 的全部 commit（7 位短 SHA）、完整对比链接和镜像地址。
+- tag 必须打在通过 CI 的默认分支提交上，且必须经过用户明确发布指令后再触发 `release` workflow 创建 annotated tag 与 Release。Release notes 按 `docs/release-notes-template.md` 编写：标题 `<repo> vX.Y.Z`、分类小节、上一个 Release/tag 到当前 tag 的全部 commit（7 位短 SHA）、完整对比链接和镜像地址；未提供自定义 `release_notes` 时由 `scripts/generate_release_notes.py` 自动生成。`release` job 使用 `release` GitHub Environment 便于管理员配置 required reviewers。
 
 ## 安全约定
 

@@ -200,9 +200,9 @@ curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
 | 行为变化、DB migration、配置/API 不兼容 | MINOR | MAJOR |
 | 纯文档、测试、CI、注释、无行为变化的内部重构 | 不发版 | 不发版 |
 
-- 预发布使用 `vX.Y.Z-rc.N`，GitHub Release 标记 prerelease；不更新 `latest`，生产不部署预发布。
+- 预发布使用 `vX.Y.Z-rc.N`，GitHub Release 标记 prerelease；不更新 `latest`，生产不部署预发布。当前自动化 `release`/`publish` workflow 只接受稳定版 `vX.Y.Z`，不接受预发布 tag。
 - tag 一旦发布视为不可变，不要移动、删除或重打已发布 tag；发布有误时发下一个 PATCH 版本修正。
-- tag 必须打在已通过 CI 的默认分支提交上；修改发布 workflow 时，先合并且确认默认分支 CI 通过，再打 tag。
+- tag 必须打在已通过 CI 的默认分支提交上；发布必须通过 `release` workflow 门禁（校验当前 `main` HEAD 的 `ci.yml` push 运行中 `test`/`e2e`/`browser-e2e` 全部成功），不得手动推 tag、手动创建 Release 或直接 dispatch `publish` 绕过；修改发布 workflow 时，先合并且确认默认分支 CI 通过，再发布下一个版本。
 - 版本号必须与 `README.md`、镜像 tag、Release notes 保持一致。
 
 ### 8.2 版本发布步骤
@@ -210,17 +210,18 @@ curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
 1. 确认已收到用户/维护者明确的发布指令，并按 8.1 判断应发版本号；纯文档、测试、CI 或无行为变化的内部重构不发版。
 2. 在默认分支准备发布提交：显式修改 `Dockerfile`、`compose.yaml`、`compose.dev.yaml`、`compose.e2e.yaml`、`Makefile`、`README.md`、`AGENTS.md` 等文件中的版本号（如适用），提交并推送。
 3. 等待默认分支 CI 全部通过（格式、vet、race、govulncheck、E2E、browser-e2e）。默认分支 push 只运行测试；本项目未启用 `:main` 开发镜像，不发布镜像。
-4. 通过 CI 后，在对应提交上创建并推送 annotated tag：
+4. 准备 Release notes（可选）：按 [`release-notes-template.md`](release-notes-template.md) 编辑；若省略，`release` workflow 会用 `scripts/generate_release_notes.py` 按 conventional commit 自动生成包含分类小节、全部 commit、compare 链接和镜像地址的基础稿。自定义稿首行必须为 `## notify-hub vX.Y.Z`。
+5. 在 `main` 上显式触发 `release` workflow（必须由维护者操作，禁止自动触发）：
 
    ```bash
-   git tag -a vX.Y.Z -m "notify-hub vX.Y.Z"
-   git push origin vX.Y.Z
+   gh workflow run release.yml --ref main -f version=vX.Y.Z
+   # 可选传入人工润色后的 notes：
+   # gh workflow run release.yml --ref main -f version=vX.Y.Z -f release_notes="$(cat release-notes.md)"
    ```
 
-   单纯推送 `v*` tag 不发布镜像。
-5. 按 [`release-notes-template.md`](release-notes-template.md) 编写 Release notes：标题 `<repo> vX.Y.Z`，正文以 `## notify-hub vX.Y.Z` 开头；按变更类型分 `### 新增`、`### 修复与安全加固`、`### 工程与部署`（无内容的小节不写）；提交记录列出上一个 Release/tag 到当前 tag 的全部 commit（7 位短 SHA）、完整 compare 链接和镜像地址。
-6. 创建并发布 GitHub Release（非 draft、非 prerelease）。Release 的 `published` 事件触发 `.github/workflows/ci.yml` 中的 `publish` job；该 job 依赖 `test`、`e2e` 和 `browser-e2e`，调用组织 reusable workflow `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main` 发布 `ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z` 和 `latest` 多架构镜像，并校验 package 可公共访问。
-7. 确认 Release workflow 成功。在未登录 GHCR 的环境验证匿名拉取：
+   也可在 GitHub Actions 页面选择 `release` workflow 的 `Run workflow`。workflow 的 `verify-ci` job 会确认：运行于 `main`、`GITHUB_SHA` 等于当前 `origin/main` HEAD、tag 和 Release 尚不存在，并通过 `scripts/verify_release_ci.py` 校验该提交最新 `ci.yml` push 运行已完成且 `test`、`e2e`、`browser-e2e` 全部 success。校验失败时不会创建 tag/Release。
+6. `release` workflow 的 `release` job（使用 `release` GitHub Environment，管理员可配置 required reviewers）随后创建 annotated tag `vX.Y.Z` 并创建非 draft、非 prerelease 的 GitHub Release，再以 tag ref 触发 `publish` workflow，并等待其完成。`publish` workflow 会再次校验 tag 为稳定版 `vX.Y.Z`、tag 提交属于 `main` 且 CI 门禁通过，然后调用组织 reusable workflow `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main` 发布 `ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z` 和 `latest` 多架构镜像并校验 package 可公共访问。
+7. 确认 `release` workflow 成功（包含其触发并等待的 `publish` workflow）。在未登录 GHCR 的环境验证匿名拉取：
 
    ```bash
    DOCKER_CONFIG=$(mktemp -d) docker pull ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z
@@ -231,12 +232,18 @@ curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
 8. 生产部署只引用固定版本 tag（`ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z`），不部署 `latest`；部署节点只执行 `docker compose pull && docker compose up -d`，禁止本地构建。
 9. 升级默认保留现有数据库和数据目录；只有用户明确指示不保留数据时才可重建或清空。部署完成后更新节点部署手册的记录。
 
+> **仓库管理员可选的额外加固**：
+> - 在 Settings → Environments 配置 `release` 环境的 Required reviewers；workflow 首次运行若环境不存在会自动创建同名无保护规则环境。配置后 `release` job 需人工批准才会创建 tag/Release。
+> - 在 Settings → Rules 配置 `main` 分支规则（要求 PR 与 `test`/`e2e`/`browser-e2e` 检查通过），并配置 `v*` tag 规则限制创建/更新/删除、禁止绕过。GitHub 原生规则集不能强制 tag 创建前运行 CI，发布门禁由 `release`/`publish` workflow 完成。
+
 ## 9. 常见故障
 
 | 现象 | 排查 |
 | --- | --- |
 | `docker compose pull` 返回 401/403 | 检查 GHCR 包可见性和部署节点登录凭据；不要改为本地构建 |
-| tag 不存在 | 检查是否已发布非 draft、非 prerelease 的 GitHub Release，且 tag 以 `v` 开头；单纯推送 tag 不发布镜像 |
+| tag 不存在 | 检查是否已在 `main` 上成功运行 `release` workflow 并创建非 draft、非 prerelease 的 GitHub Release；必须通过 workflow 发布，不能手动推 tag 或手动建 Release；镜像由 `publish` workflow 以 tag ref 发布 |
+| `release` workflow 报 CI gate 失败 | 确认在 `main` 上触发、`GITHUB_SHA` 等于当前 `origin/main` HEAD、tag/Release 尚不存在，且该提交最新 `ci.yml` push 运行已完成并让 `test`、`e2e`、`browser-e2e` 全部成功；等待 CI 通过或修复后重新触发 |
+| 手动创建 Release 后镜像没有更新 | 新流程不再由 `release: published` 触发发布；必须通过 `release` workflow，使 `publish` workflow 在 tag ref 上运行并校验 CI |
 | 容器启动即退出 | 查看日志；通常是 `NOTIFY_SECRET_KEY` 缺失或格式错误，或密钥文件不可读 |
 | 管理 API 返回 401 | 确认已在 Web 管理台「管理员密钥」创建管理员密钥且未删除、未过期；默认不存在管理员密钥 |
 | 发送密钥请求返回 401 | 检查密钥是否错误、过期、已删除，或所属应用已被停用（管理员在「应用」页面重新启用后未过期密钥恢复可用）；停用期间无法新建密钥，返回 400 |
