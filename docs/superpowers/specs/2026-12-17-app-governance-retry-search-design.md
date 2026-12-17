@@ -131,6 +131,7 @@ SELECT id, 1, status, error, created_at, finished_at FROM deliveries;
 | `delivery_status` | `pending`、`success` 或 `failed`；匹配存在该状态投递记录的通知；其他值返回 `400` |
 
 - 所有条件以 AND 组合，列表总数和分页同步应用相同条件。
+- `channel` 与 `delivery_status` 同时提供时，两者必须匹配**同一条投递记录**（单个 `EXISTS` 条件同时校验渠道与状态）；例如通知对渠道 A 成功、对渠道 B 失败时，`channel=A&delivery_status=failed` 不匹配。
 - `model.NotificationFilter` 增加 `From/To *time.Time`、`Keyword`、`Channel`、`DeliveryStatus`。
 
 ### 5.3 导出
@@ -170,12 +171,14 @@ SELECT id, 1, status, error, created_at, finished_at FROM deliveries;
 - 新接口 `POST /api/v1/notifications/{id}/retry`，仅管理员密钥或管理员会话可访问。
 - 行为：
   1. 读取通知及投递；不存在返回 `404`。
-  2. 取 `status=failed` 的投递；没有失败投递返回 `409 no_failed_deliveries`。
-  3. 使用当前渠道配置重试所有失败渠道：按 `deliveries.channel_id` 读取当前渠道并解析共享发信配置；渠道已删除、已禁用或邮件发信配置不可用时，该渠道记录一次失败尝试及明确错误，不发起投递。
-  4. 复用当前 `NOTIFY_DISPATCH_TIMEOUT`、并发槽位 `deliverySlots` 和整体超时语义；每个渠道尝试成功后更新该投递并追加尝试记录，投递快照/渠道名称保持原记录，`sent_at` 使用通知原创建时间。
-  5. 重试结束后按全部投递最新状态汇总通知状态：全部成功 `success`、有成功有失败 `partial`、无成功 `failed`，更新通知 `finished_at`，返回最新通知对象（含投递和尝试）。
-- 使用 Service 级互斥锁串行化重试操作，避免同一通知被并发重试造成重复尝试；普通发送不受影响。
+  2. 若通知状态为 `processing` 或存在任意 `pending` 投递，返回 `409 notification_processing`（避免与仍在进行的初次发送竞争；服务层面同时检查以防外部可见的中间状态）。
+  3. 取 `status=failed` 的投递；没有失败投递返回 `409 no_failed_deliveries`。
+  4. 使用当前渠道配置重试所有失败渠道：按 `deliveries.channel_id` 读取当前渠道并解析共享发信配置；渠道已删除、已禁用或邮件发信配置不可用时，该渠道记录一次失败尝试及明确错误，不发起投递。
+  5. 复用当前 `NOTIFY_DISPATCH_TIMEOUT`、并发槽位 `deliverySlots` 和整体超时语义；每个渠道尝试成功后更新该投递并追加尝试记录，投递快照/渠道名称保持原记录，`sent_at` 使用通知原创建时间。
+  6. 重试结束后按全部投递最新状态汇总通知状态：全部成功 `success`、有成功有失败 `partial`、无成功 `failed`，更新通知 `finished_at`，返回最新通知对象（含投递和尝试）。
+- 使用 Service 级互斥锁串行化重试操作，避免同一通知被并发重试造成重复尝试；普通发送不受影响。获取锁后重新读取通知并执行上述 `processing`/`pending` 检查。
 - 重试失败仍返回 `200` 和更新后的通知状态，不返回 5xx；仅请求本身错误/冲突返回 400/404/409。
+- 指标：重试中的每个渠道尝试计入 `notify_hub_deliveries_total{type,status}` 与 `notify_hub_deliveries_in_flight`；重试完成新增 `notify_hub_notification_retries_total{status}` 计数；**不重复增加** `notify_hub_notifications_total`（该指标仍只统计首次创建通知的最终状态）。
 - 不自动重试、不新增异步队列；后续可在尝试表基础上演进后台 worker。
 
 ### 6.3 Web 管理台
@@ -195,6 +198,6 @@ SELECT id, 1, status, error, created_at, finished_at FROM deliveries;
 
 - Store：迁移 012/013/014 从旧库升级并回填；应用启停与更新；密钥使用计数；分作用域幂等查询；筛选/导出/单删；尝试记录与级联删除；通知读取带尝试。
 - Service：停用应用密钥鉴权失败、启用恢复、停用应用拒绝新密钥；轮换配置预填逻辑由前端验证；不同应用幂等隔离；列表筛选组合；失败渠道重试成功/部分/全部失败、无失败冲突、渠道不可用记录尝试。
-- HTTP：PATCH 应用部分更新/鉴权 401/400/409；密钥使用统计响应；通知筛选参数与错误；导出 CSV/JSON 头与内容、不泄露 `channel_config`；删通知级联与幂等释放；重试接口权限/404/409/200。
+- HTTP：PATCH 应用部分更新/鉴权 401/400/409；密钥使用统计响应；通知筛选参数与错误（含同一条投递记录匹配的 `channel`+`delivery_status` 组合）；导出 CSV/JSON 头与内容、不泄露 `channel_config`；删通知级联与幂等释放；重试接口权限/404/409（`notification_processing`、`no_failed_deliveries`）/200，验证重试指标不增加 `notifications_total` 而增加重试/投递指标。
 - E2E：应用停用/恢复、密钥轮换、应用作用域幂等、通知筛选/导出/删除、失败投递重试全链路。
 - Web 控制台 JSDOM 冒烟：应用启停/轮换带出渠道/删除旧密钥、通知筛选/导出/删除、尝试历史/重试按钮。
