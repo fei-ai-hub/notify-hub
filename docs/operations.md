@@ -87,7 +87,7 @@ NOTIFY_SECRET_KEY=<64 位十六进制密钥>
 - 删除后立即吊销，到期后自动拒绝鉴权，使用该密钥的请求返回 `401`；过期密钥记录仍保留在列表中，可由管理员手动删除，且不会删除历史通知记录，历史通知仍通过 `application_id` 归属原应用。
 - 使用发送密钥创建的通知保存 `application_id`，通知列表/详情返回当前 `application_name` 并支持 `GET /api/v1/notifications?application_id=<id>` 筛选；管理员密钥、Web 会话和升级前旧通知不归属应用。应用重命名即时反映在历史通知展示中。
 - 幂等键按 `(application_id, idempotency_key)` 作用域隔离：发送密钥作用域为其应用，管理员/Web 会话共享空作用域；不同应用可独立使用同一幂等键，同一作用域内相同内容重放、不同内容返回 `409`。
-- 管理员可在通知记录中按时间范围、关键词、渠道与投递状态筛选（`channel` 与 `delivery_status` 同时提供时必须匹配同一条投递记录）；`GET /api/v1/notifications/export?format=csv|json` 复用筛选条件、忽略分页，导出不包含 `channel_config` 快照；`DELETE /api/v1/notifications/{id}` 级联删除投递与尝试记录并释放对应幂等键。
+- 管理员可在通知记录中按时间范围、关键词、渠道与投递状态筛选（`channel` 与 `delivery_status` 同时提供时必须匹配同一条投递记录）；`GET /api/v1/notifications/export?format=csv|json` 复用筛选条件、忽略分页，流式导出且不包含 `channel_config` 快照；CSV 对公式起始字符加单引号前缀以防表格公式注入。`DELETE /api/v1/notifications/{id}` 与手动重试串行，通知 `processing` 或存在 `pending` 投递时返回 `409 notification_processing`；删除成功时级联删除投递与尝试记录并释放对应幂等键。
 - 投递记录保存尝试历史（`attempts`）；管理员可在通知详情中查看并调用 `POST /api/v1/notifications/{id}/retry` 同步手动重试全部 `failed` 投递，使用当前渠道配置，失败渠道追加尝试并重算通知状态。通知 `processing` 或存在 `pending` 投递时返回 `409 notification_processing`，无失败投递返回 `409 no_failed_deliveries`。手动重试增加投递/重试指标，不重复增加通知创建指标。
 - 升级提示：发送密钥和管理员密钥不再从环境变量读取。升级到该版本后，请先在管理台创建应用、发送密钥并分配给业务系统，再清理旧 `.env` 中的相关配置；旧环境变量会被忽略，不会继续生效。
 
@@ -242,6 +242,7 @@ curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
 | 发送密钥请求返回 401 | 检查密钥是否错误、过期、已删除，或所属应用已被停用（管理员在「应用」页面重新启用后未过期密钥恢复可用）；停用期间无法新建密钥，返回 400 |
 | 通知重试返回 409 `notification_processing` | 通知仍处于 `processing` 或存在 `pending` 投递，等待初次发送完成后再试 |
 | 通知重试返回 409 `no_failed_deliveries` | 当前没有 `failed` 投递可重试；已成功渠道不会被重复投递 |
+| 删除通知返回 409 `notification_processing` | 通知仍处于 `processing` 或存在 `pending` 投递（包括初次发送或手动重试进行中），等待完成后再删除 |
 | 通知导出缺少配置信息 | 导出 CSV/JSON 按设计不包含 `channel_config` 配置快照；需要配置详情请查看通知详情（管理员会话/管理员密钥） |
 | `/readyz` 返回 503 | 检查数据目录权限是否为 `10001:10001` 且可写 |
 | 容器无法写数据库 | bind mount 目录属主/权限错误；不要改成命名卷绕过 |

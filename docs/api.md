@@ -627,7 +627,7 @@ CSV 表头固定为：
 id,application_id,application_name,title,content,severity,status,created_at,finished_at,delivery_count,success_count,failed_count,pending_count,channels
 ```
 
-其中 `channels` 以 `渠道名:状态` 用 `;` 连接；通知未完成时 `finished_at` 为空。
+其中 `channels` 以 `渠道名:状态` 用 `;` 连接；通知未完成时 `finished_at` 为空。为避免表格软件公式注入，CSV 单元格若以 `=`、`+`、`-`、`@`（允许前导空白）或制表符/回车开头，会在输出值前加一个单引号 `'`；JSON 导出保留原始文本。导出采用流式读取与写出，逐条加载对应投递与尝试，避免一次性将全部结果集载入内存。
 
 JSON 响应结构：
 
@@ -679,6 +679,8 @@ CSV 与 JSON 导出均不包含投递的 `channel_config` 配置快照，避免�
 ### `DELETE /notifications/{id}`
 
 仅管理员密钥或管理员会话可用；发送密钥访问返回 `403`。成功返回 `204 No Content`；不存在返回 `404 not_found`。
+
+通知状态为 `processing` 或仍存在 `pending` 投递时（包括初次发送或手动重试进行中）返回 `409 notification_processing`，避免与正在进行的投递竞争；删除请求与手动重试串行执行。
 
 删除在同一事务中级联删除通知的全部投递记录与投递尝试记录，并释放该通知在对应作用域（应用或空作用域）的幂等键，之后可使用同一 `Idempotency-Key` 重新创建通知。
 

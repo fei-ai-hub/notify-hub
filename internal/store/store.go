@@ -55,6 +55,7 @@ type Store interface {
 	GetNotificationByIdempotencyKey(ctx context.Context, applicationID, key string) (*model.Notification, error)
 	ListNotifications(ctx context.Context, filter model.NotificationFilter) ([]model.Notification, int, error)
 	ExportNotifications(ctx context.Context, filter model.NotificationFilter) ([]model.Notification, error)
+	StreamExportNotifications(ctx context.Context, filter model.NotificationFilter, yield func(*model.Notification) error) error
 	DeleteNotification(ctx context.Context, id string) error
 	RecordDeliveryAttempt(ctx context.Context, deliveryID string, status model.DeliveryStatus, errMessage string, startedAt, finishedAt time.Time) error
 	UpdateNotificationResult(ctx context.Context, id string, status model.NotificationStatus, finishedAt time.Time) error

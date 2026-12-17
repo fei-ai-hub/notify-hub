@@ -357,8 +357,31 @@ func (s *Service) ExportNotifications(ctx context.Context, filter model.Notifica
 	return s.store.ExportNotifications(ctx, filter)
 }
 
+// StreamExportNotifications yields matching notifications one at a time.
+func (s *Service) StreamExportNotifications(ctx context.Context, filter model.NotificationFilter, yield func(*model.Notification) error) error {
+	return s.store.StreamExportNotifications(ctx, filter, yield)
+}
+
 // DeleteNotification removes a notification and its deliveries/attempts.
+// Deleting while the initial send or a manual retry is still in flight is
+// rejected so outbound deliveries cannot continue against a deleted record or
+// race with a newly released idempotency key.
 func (s *Service) DeleteNotification(ctx context.Context, id string) error {
+	s.retryMu.Lock()
+	defer s.retryMu.Unlock()
+
+	notification, err := s.store.GetNotification(ctx, id)
+	if err != nil {
+		return err
+	}
+	if notification.Status == model.StatusProcessing {
+		return ErrNotificationProcessing
+	}
+	for i := range notification.Deliveries {
+		if notification.Deliveries[i].Status == model.DeliveryStatusPending {
+			return ErrNotificationProcessing
+		}
+	}
 	return s.store.DeleteNotification(ctx, id)
 }
 

@@ -71,8 +71,8 @@ pending -> success
 
 - `GET /notifications` 在状态、严重级别、`application_id` 之外支持 `from`/`to`（RFC 3339 闭区间）、`q`（标题/内容 ASCII 大小写不敏感子串，最长 100 字符）、`channel`（渠道 ID 或名称）与 `delivery_status`（`pending`/`success`/`failed`）。
 - 所有筛选以 AND 组合，`channel` 与 `delivery_status` 同时提供时在同一个 `EXISTS` 子查询中校验同一条投递记录，避免跨投递记录误匹配。
-- `GET /notifications/export` 仅管理员可用，复用全部筛选并忽略分页，`format=csv`（默认）或 `json`，返回 `Content-Disposition` 附件；CSV 使用固定列 `id,application_id,application_name,title,content,severity,status,created_at,finished_at,delivery_count,success_count,failed_count,pending_count,channels`；JSON 返回 `{"items":[...]}` 含投递与尝试。两种格式均不导出 `channel_config` 快照。
-- `DELETE /notifications/{id}` 仅管理员可用，在同一事务中级联删除通知、投递与尝试并释放该作用域幂等键；删除渠道仍保持原有语义，级联删除包含该渠道投递的所有通知及其全部投递和尝试。
+- `GET /notifications/export` 仅管理员可用，复用全部筛选并忽略分页，`format=csv`（默认）或 `json`，返回 `Content-Disposition` 附件；CSV 使用固定列 `id,application_id,application_name,title,content,severity,status,created_at,finished_at,delivery_count,success_count,failed_count,pending_count,channels`；JSON 返回 `{"items":[...]}` 含投递与尝试。两种格式均不导出 `channel_config` 快照。导出通过 `StreamExportNotifications` 按通知逐条加载投递/尝试并流式写出，不在内存中物化整个结果集；CSV 对公式起始字符（`=`、`+`、`-`、`@`，含前导空白及制表符/回车开头）加单引号 `'` 前缀，JSON 保留原始文本。
+- `DELETE /notifications/{id}` 仅管理员可用，与手动重试互斥串行；通知 `processing` 或含 `pending` 投递时返回 `409 notification_processing`。删除在同一事务中级联删除通知、投递与尝试并释放该作用域幂等键；删除渠道仍保持原有语义，级联删除包含该渠道投递的所有通知及其全部投递和尝试。
 
 ## 5.2 投递尝试与手动重试
 

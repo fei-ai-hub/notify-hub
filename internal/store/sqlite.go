@@ -524,6 +524,26 @@ func (s *SQLiteStore) ListNotifications(ctx context.Context, filter model.Notifi
 // ExportNotifications returns every notification matching filter with their
 // deliveries and attempts, ordered newest first. Pagination is ignored.
 func (s *SQLiteStore) ExportNotifications(ctx context.Context, filter model.NotificationFilter) ([]model.Notification, error) {
+	items := make([]model.Notification, 0)
+	err := s.StreamExportNotifications(ctx, filter, func(notification *model.Notification) error {
+		items = append(items, *notification)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+// StreamExportNotifications yields every notification matching filter with its
+// deliveries and attempts, ordered newest first. Only one notification (and its
+// deliveries/attempts) is held in memory at a time so unbounded exports do not
+// materialize the entire result set. The callback may return an error to stop
+// early; that error is returned to the caller.
+func (s *SQLiteStore) StreamExportNotifications(ctx context.Context, filter model.NotificationFilter, yield func(*model.Notification) error) error {
+	if yield == nil {
+		return errors.New("export yield callback is required")
+	}
 	clause, args := notificationFilterWhere(filter)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT n.id, COALESCE(n.application_id, ''), COALESCE(a.name, ''), n.title, n.content, n.severity, n.metadata, n.status, n.created_at, n.finished_at
@@ -531,29 +551,26 @@ func (s *SQLiteStore) ExportNotifications(ctx context.Context, filter model.Noti
 		WHERE `+clause+`
 		ORDER BY n.created_at DESC, n.id DESC`, args...)
 	if err != nil {
-		return nil, fmt.Errorf("export notifications: %w", err)
+		return fmt.Errorf("export notifications: %w", err)
 	}
 	defer rows.Close()
 
-	pointers := make([]*model.Notification, 0)
-	items := make([]model.Notification, 0)
 	for rows.Next() {
 		notification, err := scanNotification(rows)
 		if err != nil {
-			return nil, fmt.Errorf("scan export notification: %w", err)
+			return fmt.Errorf("scan export notification: %w", err)
 		}
-		items = append(items, *notification)
+		if err := s.loadNotificationDeliveries(ctx, "n.id = ?", []any{notification.ID}, []*model.Notification{notification}); err != nil {
+			return err
+		}
+		if err := yield(notification); err != nil {
+			return err
+		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("export notifications: %w", err)
+		return fmt.Errorf("export notifications: %w", err)
 	}
-	for i := range items {
-		pointers = append(pointers, &items[i])
-	}
-	if err := s.loadNotificationDeliveries(ctx, clause, args, pointers); err != nil {
-		return nil, err
-	}
-	return items, nil
+	return nil
 }
 
 func (s *SQLiteStore) loadNotificationDeliveries(ctx context.Context, clause string, args []any, notifications []*model.Notification) error {

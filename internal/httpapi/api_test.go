@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -2328,6 +2329,94 @@ func TestNotificationSearchExportAndDeleteAPI(t *testing.T) {
 	resp, data = api.do(http.MethodDelete, "/api/v1/notifications/missing", nil)
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("delete missing notification status = %d, body = %s, want 404", resp.StatusCode, data)
+	}
+}
+
+func TestNotificationExportCSVNeutralizesFormulaCells(t *testing.T) {
+	api := newTestAPI(t)
+	appID := createTestApplication(t, api, "+恶意应用")
+	_, sendKey := createTestSendKey(t, api, appID, "formula-sender", nil)
+	channelID := createTestChannelID(t, api, "=公式渠道", "log", map[string]any{"level": "info"})
+	for _, body := range []map[string]any{
+		{"title": "=1+1", "content": "  @SUM(A1:A2)", "channels": []string{channelID}},
+		{"title": "-2+3", "content": "+cmd|' /C calc'!A0", "channels": []string{channelID}},
+	} {
+		resp, data := api.doWithKey(http.MethodPost, "/api/v1/notifications", body, sendKey)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("send notification status = %d, body = %s", resp.StatusCode, data)
+		}
+	}
+
+	resp, data := api.do(http.MethodGet, "/api/v1/notifications/export?format=csv", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("export CSV status = %d, body = %s", resp.StatusCode, data)
+	}
+	records, err := csv.NewReader(bytes.NewReader(data)).ReadAll()
+	if err != nil {
+		t.Fatalf("parse export CSV: %v\n%s", err, data)
+	}
+	if len(records) != 3 {
+		t.Fatalf("export CSV rows = %d, want header + 2 notifications\n%s", len(records), data)
+	}
+	col := make(map[string]int)
+	for i, name := range records[0] {
+		col[name] = i
+	}
+	byTitle := make(map[string][]string)
+	for _, row := range records[1:] {
+		if len(row) != len(records[0]) {
+			t.Fatalf("export CSV row has %d columns, want %d: %v", len(row), len(records[0]), row)
+		}
+		byTitle[row[col["title"]]] = row
+	}
+	first, ok := byTitle["'=1+1"]
+	if !ok {
+		t.Fatalf("formula title was not neutralized: %v", byTitle)
+	}
+	if got := first[col["application_name"]]; got != "'+恶意应用" {
+		t.Fatalf("application_name = %q, want formula-neutralized value", got)
+	}
+	if got := first[col["content"]]; got != "'  @SUM(A1:A2)" {
+		t.Fatalf("content = %q, want leading-whitespace formula-neutralized value", got)
+	}
+	if got := first[col["channels"]]; got != "'=公式渠道:success" {
+		t.Fatalf("channels = %q, want formula-neutralized value", got)
+	}
+	second, ok := byTitle["'-2+3"]
+	if !ok {
+		t.Fatalf("minus-prefixed title was not neutralized: %v", byTitle)
+	}
+	if got := second[col["content"]]; got != "'+cmd|' /C calc'!A0" {
+		t.Fatalf("plus-prefixed content = %q, want formula-neutralized value", got)
+	}
+}
+
+func TestDeleteNotificationRejectsProcessingAndPending(t *testing.T) {
+	api := newTestAPI(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	seed := func(id string, status model.NotificationStatus, deliveryStatus model.DeliveryStatus) {
+		t.Helper()
+		if err := api.st.CreateNotification(t.Context(), &model.Notification{
+			ID: id, Title: id, Content: "body", Severity: model.SeverityInfo,
+			Metadata: json.RawMessage(`{}`), Status: status, CreatedAt: now,
+		}, []model.Delivery{{
+			ID: id + "-d", NotificationID: id, ChannelID: "ch_1", ChannelName: "log",
+			ChannelType: model.ChannelTypeLog, Status: deliveryStatus, CreatedAt: now,
+		}}); err != nil {
+			t.Fatalf("seed %s: %v", id, err)
+		}
+	}
+	seed("ntf_delete_processing", model.StatusProcessing, model.DeliveryStatusPending)
+	seed("ntf_delete_pending", model.StatusPartial, model.DeliveryStatusPending)
+	for _, id := range []string{"ntf_delete_processing", "ntf_delete_pending"} {
+		resp, data := api.do(http.MethodDelete, "/api/v1/notifications/"+id, nil)
+		if resp.StatusCode != http.StatusConflict || errorCode(t, data) != "notification_processing" {
+			t.Fatalf("delete %s = %d %s, want 409 notification_processing", id, resp.StatusCode, data)
+		}
+		resp, data = api.do(http.MethodGet, "/api/v1/notifications/"+id, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("get %s after rejected delete = %d %s, want still present", id, resp.StatusCode, data)
+		}
 	}
 }
 

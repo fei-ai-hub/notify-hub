@@ -900,6 +900,75 @@ func TestNotificationSearchExportDelete(t *testing.T) {
 	}
 }
 
+func TestStreamExportNotificationsYieldsAndStopsEarly(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	base := time.Date(2026, 12, 17, 8, 0, 0, 0, time.UTC)
+	for _, app := range []*model.Application{
+		{ID: "app_export", Name: "导出应用", Enabled: true, CreatedAt: base, UpdatedAt: base},
+		{ID: "app_other", Name: "其他应用", Enabled: true, CreatedAt: base, UpdatedAt: base},
+	} {
+		if err := st.CreateApplication(ctx, app); err != nil {
+			t.Fatalf("CreateApplication(%s): %v", app.ID, err)
+		}
+	}
+	seed := func(id, appID string, createdAt time.Time) {
+		t.Helper()
+		deliveryID := "d_" + id
+		if err := st.CreateNotification(ctx, &model.Notification{
+			ID: id, ApplicationID: appID, Title: id, Content: "body",
+			Severity: model.SeverityInfo, Metadata: json.RawMessage(`{}`),
+			Status: model.StatusSuccess, CreatedAt: createdAt,
+		}, []model.Delivery{{
+			ID: deliveryID, NotificationID: id, ChannelID: "ch_export", ChannelName: "log",
+			ChannelType: model.ChannelTypeLog, ChannelConfig: json.RawMessage(`{"level":"info"}`),
+			Status: model.DeliveryStatusPending, CreatedAt: createdAt,
+		}}); err != nil {
+			t.Fatalf("CreateNotification(%s): %v", id, err)
+		}
+		if err := st.RecordDeliveryAttempt(ctx, deliveryID, model.DeliveryStatusSuccess, "", createdAt, createdAt.Add(time.Second)); err != nil {
+			t.Fatalf("RecordDeliveryAttempt(%s): %v", deliveryID, err)
+		}
+	}
+	seed("ntf_export_old", "app_export", base)
+	seed("ntf_export_mid", "app_export", base.Add(time.Minute))
+	seed("ntf_export_new", "app_export", base.Add(2*time.Minute))
+	seed("ntf_export_other", "app_other", base.Add(3*time.Minute))
+
+	stop := errors.New("stop early")
+	seen := 0
+	err := st.StreamExportNotifications(ctx, model.NotificationFilter{ApplicationID: "app_export"}, func(item *model.Notification) error {
+		seen++
+		if seen == 1 && item.ID != "ntf_export_new" {
+			t.Fatalf("first streamed item = %q, want newest ntf_export_new", item.ID)
+		}
+		if len(item.Deliveries) != 1 || len(item.Deliveries[0].Attempts) != 1 {
+			t.Fatalf("streamed item %s missing deliveries/attempts: %+v", item.ID, item)
+		}
+		return stop
+	})
+	if !errors.Is(err, stop) || seen != 1 {
+		t.Fatalf("StreamExportNotifications early stop error=%v seen=%d, want stop sentinel after 1 item", err, seen)
+	}
+
+	var ids []string
+	if err := st.StreamExportNotifications(ctx, model.NotificationFilter{ApplicationID: "app_export"}, func(item *model.Notification) error {
+		ids = append(ids, item.ID)
+		return nil
+	}); err != nil {
+		t.Fatalf("StreamExportNotifications(): %v", err)
+	}
+	want := []string{"ntf_export_new", "ntf_export_mid", "ntf_export_old"}
+	if len(ids) != len(want) {
+		t.Fatalf("streamed ids = %v, want %v", ids, want)
+	}
+	for i := range want {
+		if ids[i] != want[i] {
+			t.Fatalf("streamed ids = %v, want %v", ids, want)
+		}
+	}
+}
+
 func TestDeliveryAttemptsAndRetryStorage(t *testing.T) {
 	st := newTestStore(t)
 	ctx := context.Background()

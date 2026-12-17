@@ -184,6 +184,29 @@ func (h *Handlers) listNotifications(c *gin.Context) {
 	})
 }
 
+// neutralizeCSVFormula prefixes cells that spreadsheet applications could
+// interpret as formulas with a single quote. Notification content and names can
+// originate outside the administrator trust boundary, so exported CSV must not
+// execute as formulas when opened in Excel or similar tools.
+func neutralizeCSVFormula(value string) string {
+	if value == "" {
+		return value
+	}
+	switch value[0] {
+	case '\t', '\r', '\n':
+		return "'" + value
+	}
+	trimmed := strings.TrimLeft(value, " \t\r\n")
+	if trimmed == "" {
+		return value
+	}
+	switch trimmed[0] {
+	case '=', '+', '-', '@':
+		return "'" + value
+	}
+	return value
+}
+
 func (h *Handlers) exportNotifications(c *gin.Context) {
 	filter, err := parseNotificationFilter(c)
 	if err != nil {
@@ -198,20 +221,44 @@ func (h *Handlers) exportNotifications(c *gin.Context) {
 		badRequest(c, "format must be csv or json")
 		return
 	}
-	items, err := h.service.ExportNotifications(c.Request.Context(), filter)
-	if err != nil {
-		h.serviceError(c, err)
-		return
-	}
 	filename := fmt.Sprintf("notifications-%s.%s", time.Now().UTC().Format("20060102-150405"), format)
 	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	ctx := c.Request.Context()
+
 	if format == "json" {
-		for i := range items {
-			for j := range items[i].Deliveries {
-				items[i].Deliveries[j].ChannelConfig = nil
-			}
+		c.Header("Content-Type", "application/json; charset=utf-8")
+		c.Status(http.StatusOK)
+		if _, err := c.Writer.Write([]byte(`{"items":[`)); err != nil {
+			h.logger.Error("write export json prefix failed", "error", err)
+			return
 		}
-		c.JSON(http.StatusOK, gin.H{"items": items})
+		wroteItem := false
+		err := h.service.StreamExportNotifications(ctx, filter, func(notification *model.Notification) error {
+			for i := range notification.Deliveries {
+				notification.Deliveries[i].ChannelConfig = nil
+			}
+			payload, err := json.Marshal(notification)
+			if err != nil {
+				return fmt.Errorf("marshal export notification %s: %w", notification.ID, err)
+			}
+			if wroteItem {
+				if _, err := c.Writer.Write([]byte(`,`)); err != nil {
+					return err
+				}
+			}
+			if _, err := c.Writer.Write(payload); err != nil {
+				return err
+			}
+			wroteItem = true
+			return nil
+		})
+		if err != nil {
+			h.logger.Error("stream export json failed", "error", err)
+			return
+		}
+		if _, err := c.Writer.Write([]byte("]}\n")); err != nil {
+			h.logger.Error("write export json suffix failed", "error", err)
+		}
 		return
 	}
 
@@ -225,7 +272,7 @@ func (h *Handlers) exportNotifications(c *gin.Context) {
 		h.logger.Error("write export csv header failed", "error", err)
 		return
 	}
-	for _, notification := range items {
+	err = h.service.StreamExportNotifications(ctx, filter, func(notification *model.Notification) error {
 		successes, failed, pending := 0, 0, 0
 		channels := make([]string, 0, len(notification.Deliveries))
 		for _, delivery := range notification.Deliveries {
@@ -259,10 +306,13 @@ func (h *Handlers) exportNotifications(c *gin.Context) {
 			strconv.Itoa(pending),
 			strings.Join(channels, ";"),
 		}
-		if err := writer.Write(row); err != nil {
-			h.logger.Error("write export csv row failed", "notification_id", notification.ID, "error", err)
-			return
+		for i := range row {
+			row[i] = neutralizeCSVFormula(row[i])
 		}
+		return writer.Write(row)
+	})
+	if err != nil {
+		h.logger.Error("stream export csv failed", "error", err)
 	}
 	writer.Flush()
 	if err := writer.Error(); err != nil {
