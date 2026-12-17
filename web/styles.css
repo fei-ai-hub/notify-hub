@@ -772,6 +772,36 @@ textarea:disabled {
   overflow-wrap: anywhere;
 }
 
+.app-keys-row > td {
+  padding: 0 12px 14px;
+  border-bottom: 1px solid var(--border);
+  background: #f8fafc;
+}
+
+.data-table tbody tr.app-keys-row:hover {
+  background: transparent;
+}
+
+.app-keys-panel {
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.app-keys-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.app-keys-table {
+  margin: 0;
+  padding: 0;
+}
+
 .pagination {
   display: flex;
   align-items: center;
