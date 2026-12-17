@@ -2,7 +2,7 @@
 
 参考 `tickd` 的 Release 页面格式，并遵循组织版本发布规约。发布前先确认已收到用户/维护者明确发布指令；纯文档、测试、CI 或没有行为变化的内部重构不发版。
 
-把占位内容替换为实际内容；首次发布使用初始提交到当前 tag 的 compare。通过 `release` workflow 发布时，可省略 `release_notes` 输入由 `scripts/generate_release_notes.py` 按 conventional commit 自动生成基础稿；传入自定义 `release_notes` 时首行必须为 `## notify-hub vX.Y.Z`。
+把占位内容替换为实际内容；首次发布使用初始提交到当前 tag 的 compare。tag push 触发的 `release` workflow 默认用 `scripts/generate_release_notes.py` 按 conventional commit 自动生成基础稿；已有 GitHub Release 不会被覆盖。如需自定义稿，可在 Release 尚未创建时运行 `gh workflow run release.yml --ref vX.Y.Z -f release_notes="$(cat release-notes.md)"`，自定义稿首行必须为 `## notify-hub vX.Y.Z`。
 
 ```markdown
 ## <repo> vX.Y.Z

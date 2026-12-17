@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -51,6 +52,18 @@ def main():
         "--api-url",
         default=os.environ.get("GITHUB_API_URL", "https://api.github.com"),
     )
+    parser.add_argument(
+        "--wait-seconds",
+        type=int,
+        default=0,
+        help="wait up to this many seconds for the CI run to appear and complete",
+    )
+    parser.add_argument(
+        "--poll-seconds",
+        type=int,
+        default=10,
+        help="polling interval while waiting for CI",
+    )
     args = parser.parse_args()
 
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
@@ -74,26 +87,53 @@ def main():
             "per_page": "100",
         }
     )
-    runs = api_get(f"{api_base}/repos/{args.repo}/actions/runs?{query}", token)
-    matches = [
-        run
-        for run in runs.get("workflow_runs", [])
-        if run.get("path") == args.workflow
-        and run.get("head_sha") == args.sha
-        and run.get("event") == "push"
-        and run.get("head_branch") == args.branch
-    ]
-    if not matches:
-        print(
-            f"CI gate failed: no push run of {args.workflow} found on {args.branch} "
-            f"for commit {args.sha}",
-            file=sys.stderr,
-        )
-        return 1
+    poll_seconds = max(args.poll_seconds, 1)
+    deadline = time.monotonic() + max(args.wait_seconds, 0)
+    last_state = "no matching workflow run yet"
+    run = None
+    while True:
+        runs = api_get(f"{api_base}/repos/{args.repo}/actions/runs?{query}", token)
+        matches = [
+            item
+            for item in runs.get("workflow_runs", [])
+            if item.get("path") == args.workflow
+            and item.get("head_sha") == args.sha
+            and item.get("event") == "push"
+            and item.get("head_branch") == args.branch
+        ]
+        if matches:
+            run = max(
+                matches,
+                key=lambda item: (item.get("created_at", ""), item.get("id", 0)),
+            )
+            last_state = (
+                f"run {run.get('id')} status={run.get('status')} "
+                f"conclusion={run.get('conclusion')}"
+            )
+            if run.get("status") == "completed":
+                break
 
-    run = max(matches, key=lambda item: (item.get("created_at", ""), item.get("id", 0)))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if run is None:
+                print(
+                    f"CI gate failed: no push run of {args.workflow} found on "
+                    f"{args.branch} for commit {args.sha} ({last_state})",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"CI gate failed: latest {args.workflow} push run {run.get('id')} "
+                    f"on {args.branch} for {args.sha} did not complete with success "
+                    f"({last_state})",
+                    file=sys.stderr,
+                )
+            return 1
+        print(f"waiting for CI: {last_state}; {int(remaining)}s remaining", file=sys.stderr)
+        time.sleep(min(poll_seconds, remaining))
+
     run_id = run.get("id")
-    if run.get("status") != "completed" or run.get("conclusion") != "success":
+    if run.get("conclusion") != "success":
         print(
             f"CI gate failed: latest {args.workflow} push run {run_id} on {args.branch} "
             f"for {args.sha} is status={run.get('status')} conclusion={run.get('conclusion')}",

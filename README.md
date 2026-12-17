@@ -153,6 +153,7 @@ notify-hub/
 │   └── store/             # SQLite 连接、迁移、查询与加密存储
 ├── scripts/e2e_test.py    # HTTP/API 与容器端到端测试
 ├── scripts/ui_test.mjs    # Playwright 浏览器端到端测试
+├── scripts/check_release_version.py # tag 与仓库版本声明一致性校验
 ├── scripts/verify_release_ci.py   # 发布前 CI 门禁校验
 ├── scripts/generate_release_notes.py # 默认 Release notes 生成
 ├── web/                   # 内嵌 Web 管理台（原生 HTML/CSS/JS）
@@ -358,7 +359,7 @@ make docker-build   # 本地构建镜像（开发覆盖文件）
 make deploy         # 生产：docker compose pull && up -d
 ```
 
-CI 配置位于 `.github/workflows/ci.yml`：push 和 PR 会运行 `gofmt`、`go vet`、`go test -race`、`govulncheck`，并单独运行 Docker Compose 端到端测试（`e2e`）与 Playwright 真实浏览器端到端测试（`browser-e2e`）。默认分支 push 只运行测试；本项目未启用 `:main` 开发镜像。稳定版发布通过 `release` workflow（`.github/workflows/release.yml` 的 `workflow_dispatch`）执行：先校验当前 `main` HEAD 的 push CI 中 `test`/`e2e`/`browser-e2e` 全部通过，再创建 annotated tag、GitHub Release 并触发 `publish` workflow；`publish` workflow 再次校验 tag 提交属于 `main` 且 CI 通过后调用组织 reusable workflow 发布 `ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z` 与 `latest` 多架构镜像并校验 Public 可见性。手动推送 `v*` tag 或手动创建 Release 不会发布镜像。
+CI 配置位于 `.github/workflows/ci.yml`：push 和 PR 会运行 `gofmt`、`go vet`、`go test -race`、`govulncheck`，并单独运行 Docker Compose 端到端测试（`e2e`）与 Playwright 真实浏览器端到端测试（`browser-e2e`）。默认分支 push/PR 只运行测试；本项目未启用 `:main` 开发镜像。稳定版发布采用 tag 驱动：版本号提交推送 `main` 并通过 CI 后，创建并推送 annotated tag `vX.Y.Z`；tag 触发 `.github/workflows/release.yml`，校验 tag 存在且为稳定版 annotated tag、tag 提交属于 `main`、仓库版本号声明与 tag 一致，以及该提交的 `test`/`e2e`/`browser-e2e` push CI 成功（未完成时等待，最长 30 分钟）。校验通过后才确保非 draft、非 prerelease 的 GitHub Release 存在，并以 tag ref 调用组织 reusable workflow 发布 `ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z` 与 `latest` 多架构镜像并校验 Public 可见性；仅校验 tag 存在不足以发布，手动创建 Release 不会触发镜像发布。
 
 ### 端到端测试
 
