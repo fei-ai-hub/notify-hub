@@ -2,7 +2,7 @@
 
 统一通知网关。业务系统只需调用一个 HTTP API，即可把通知并发投递到 Webhook、SMTP 邮件或本地日志渠道，并保留完整的发送审计记录。
 
-当前版本：`v0.8.0`。提供 HTTP API 和内置 Web 管理台（访问服务根路径 `/`），静态资源已编译进二进制，无需额外前端服务。
+当前版本：`v0.9.0`。提供 HTTP API 和内置 Web 管理台（访问服务根路径 `/`），静态资源已编译进二进制，无需额外前端服务。
 
 - 外部程序接入：[外部程序接入指南](docs/integration.md)
 - 接口参考：[API 文档](docs/api.md)
@@ -51,7 +51,7 @@ curl http://127.0.0.1:8080/healthz
 curl http://127.0.0.1:8080/readyz
 ```
 
-镜像在 `compose.yaml` 中固定为 `ghcr.io/fei-ai-hub/notify-hub:v0.8.0`，不要使用 `latest` 或省略 tag。升级时只修改 tag，然后执行 `docker compose pull && docker compose up -d`。
+镜像在 `compose.yaml` 中固定为 `ghcr.io/fei-ai-hub/notify-hub:v0.9.0`，不要使用 `latest` 或省略 tag。升级时只修改 tag，然后执行 `docker compose pull && docker compose up -d`。
 
 ### 3. 登录管理台并创建密钥
 
@@ -80,7 +80,7 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/notifications \
   -H 'Content-Type: application/json' \
   -d '{
     "title": "部署完成",
-    "content": "notify-hub v0.8.0 已上线",
+    "content": "notify-hub v0.9.0 已上线",
     "severity": "info",
     "metadata": {"env": "prod"},
     "channels": ["local-log"]
@@ -398,7 +398,7 @@ curl -H "X-API-Key: $API_KEY" http://127.0.0.1:8080/metrics
 | Prometheus client_golang | v1.25.0 |
 | 构建镜像 | golang:1.27.5-alpine3.25 |
 | 运行镜像 | alpine:3.25.0 |
-| 应用镜像 | ghcr.io/fei-ai-hub/notify-hub:v0.8.0 |
+| 应用镜像 | ghcr.io/fei-ai-hub/notify-hub:v0.9.0 |
 
 发布新版本前需按组织发布规约判断版本号（纯文档、测试、CI 或无行为变化的内部重构不发版），并显式修改 `Dockerfile`、`compose.yaml`、`Makefile` 等文件中的版本号，不允许使用 `latest`；Dockerfile 基础镜像版本按需单独升级。部署节点只修改固定镜像 tag，然后 `docker compose pull && docker compose up -d`，禁止 `git clone`、`docker build` 或 `docker compose up --build`。
 
