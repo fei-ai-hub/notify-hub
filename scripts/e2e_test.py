@@ -32,6 +32,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1184,6 +1185,372 @@ class Suite:
             "GET", "/api/v1/notifications/missing"
         )
         self.check("不存在的通知返回 404", status == 404, str(status))
+
+        # 8.1 Application disable/enable, key usage and scoped idempotency.
+        status, _, body = self.client.request(
+            "POST", "/api/v1/applications", {"name": f"e2e-app2-{self.suffix}"}
+        )
+        app2_id = body.get("id") if isinstance(body, dict) else None
+        self.check(
+            "创建第二个应用返回 201 且默认启用",
+            status == 201 and isinstance(app2_id, str) and body.get("enabled") is True,
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request("PATCH", f"/api/v1/applications/{app2_id}", {})
+        self.check("应用 PATCH 空请求返回 400", status == 400, f"{status} {body}")
+        status, _, body = self.client.request(
+            "PATCH", "/api/v1/applications/missing", {"enabled": False}
+        )
+        self.check(
+            "PATCH 不存在应用返回 404",
+            status == 404 and body.get("error", {}).get("code") == "application_not_found",
+            f"{status} {body}",
+        )
+
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/send-keys",
+            {"application_id": app_id, "name": f"scope-a-{self.suffix}"},
+        )
+        scope_key_a_id = body.get("id") if isinstance(body, dict) else None
+        scope_key_a_secret = body.get("api_key") if isinstance(body, dict) else None
+        self.check("创建作用域测试密钥 A 返回 201", status == 201, str(status))
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/send-keys",
+            {"application_id": app2_id, "name": f"scope-b-{self.suffix}"},
+        )
+        scope_key_b_secret = body.get("api_key") if isinstance(body, dict) else None
+        self.check("创建作用域测试密钥 B 返回 201", status == 201, str(status))
+        scope_client_a = APIClient(self.client.base_url, scope_key_a_secret)
+        scope_client_b = APIClient(self.client.base_url, scope_key_b_secret)
+
+        shared_idem = f"scope-idem-{self.suffix}"
+        status, _, body = scope_client_a.request(
+            "POST",
+            "/api/v1/notifications",
+            {
+                "title": f"scope-A-{self.suffix}",
+                "content": "payload A",
+                "channels": [log_id],
+            },
+            extra_headers={"Idempotency-Key": shared_idem},
+        )
+        scope_notif_a = body.get("id") if isinstance(body, dict) else None
+        self.check(
+            "应用 A 发送带幂等键通知返回 201",
+            status == 201 and isinstance(scope_notif_a, str),
+            f"{status}",
+        )
+        status, _, body = scope_client_b.request(
+            "POST",
+            "/api/v1/notifications",
+            {
+                "title": f"scope-B-{self.suffix}",
+                "content": "payload B",
+                "channels": [log_id],
+            },
+            extra_headers={"Idempotency-Key": shared_idem},
+        )
+        scope_notif_b = body.get("id") if isinstance(body, dict) else None
+        self.check(
+            "应用 B 使用相同幂等键不同内容仍返回 201",
+            status == 201 and isinstance(scope_notif_b, str) and scope_notif_b != scope_notif_a,
+            f"{status}",
+        )
+        status, _, body = scope_client_a.request(
+            "POST",
+            "/api/v1/notifications",
+            {
+                "title": f"scope-A-{self.suffix}",
+                "content": "payload A changed",
+                "channels": [log_id],
+            },
+            extra_headers={"Idempotency-Key": shared_idem},
+        )
+        self.check(
+            "同应用同幂等键不同内容返回 409",
+            status == 409 and body.get("error", {}).get("code") == "idempotency_conflict",
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/notifications",
+            {
+                "title": f"scope-admin-{self.suffix}",
+                "content": "payload admin",
+                "channels": [log_id],
+            },
+            extra_headers={"Idempotency-Key": shared_idem},
+        )
+        scope_notif_admin = body.get("id") if isinstance(body, dict) else None
+        self.check(
+            "管理员作用域相同幂等键独立返回 201",
+            status == 201
+            and isinstance(scope_notif_admin, str)
+            and scope_notif_admin not in (scope_notif_a, scope_notif_b),
+            f"{status}",
+        )
+
+        status, _, body = self.client.request("GET", "/api/v1/send-keys")
+        key_items = body.get("items", []) if isinstance(body, dict) else []
+        key_a_view = next((item for item in key_items if item.get("id") == scope_key_a_id), None)
+        self.check(
+            "发送密钥使用后记录 last_used_at 和 use_count",
+            status == 200
+            and key_a_view is not None
+            and key_a_view.get("last_used_at") is not None
+            and key_a_view.get("use_count", 0) >= 1,
+            f"{status} {key_a_view}",
+        )
+
+        status, _, body = self.client.request(
+            "PATCH", f"/api/v1/applications/{app2_id}", {"enabled": False}
+        )
+        self.check(
+            "禁用应用 B 返回 200",
+            status == 200 and body.get("enabled") is False,
+            f"{status} {body}",
+        )
+        status, _, _ = scope_client_b.request("GET", "/api/v1/send/channels")
+        self.check("停用应用的发送密钥查询渠道返回 401", status == 401, str(status))
+        status, _, _ = scope_client_b.request(
+            "POST",
+            "/api/v1/notifications",
+            {"title": "blocked", "content": "blocked", "channels": [log_id]},
+        )
+        self.check("停用应用的发送密钥发送返回 401", status == 401, str(status))
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/send-keys",
+            {"application_id": app2_id, "name": f"blocked-{self.suffix}"},
+        )
+        self.check(
+            "停用应用创建发送密钥返回 400",
+            status == 400 and body.get("error", {}).get("code") == "invalid_request",
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request("GET", f"/api/v1/notifications/{scope_notif_b}")
+        self.check(
+            "停用应用后管理员仍可读取历史通知",
+            status == 200 and body.get("application_id") == app2_id,
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "PATCH", f"/api/v1/applications/{app2_id}", {"enabled": True}
+        )
+        self.check(
+            "重新启用应用 B 返回 200",
+            status == 200 and body.get("enabled") is True,
+            f"{status} {body}",
+        )
+        status, _, _ = scope_client_b.request("GET", "/api/v1/send/channels")
+        self.check("重新启用后发送密钥恢复可用", status == 200, str(status))
+
+        # 8.2 Notification filters, export, delete and retry.
+        wide_from = urllib.parse.quote("2020-01-01T00:00:00Z")
+        wide_to = urllib.parse.quote("2099-01-01T00:00:00Z")
+        status, _, body = self.client.request(
+            "GET",
+            f"/api/v1/notifications?from={wide_from}&to={wide_to}&delivery_status=failed&limit=10",
+        )
+        filtered_ids = {item.get("id") for item in body.get("items", [])} if isinstance(body, dict) else set()
+        self.check(
+            "通知按时间和投递状态筛选成功",
+            status == 200 and notification_id in filtered_ids,
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "GET",
+            f"/api/v1/notifications?channel={webhook_fail_id}&delivery_status=failed&limit=10",
+        )
+        same_row_ids = {item.get("id") for item in body.get("items", [])} if isinstance(body, dict) else set()
+        self.check(
+            "通知按渠道与失败投递同记录匹配",
+            status == 200 and notification_id in same_row_ids,
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "GET", f"/api/v1/notifications?channel={log_id}&delivery_status=failed&limit=10"
+        )
+        log_failed_ids = {item.get("id") for item in body.get("items", [])} if isinstance(body, dict) else set()
+        self.check(
+            "渠道与投递状态不匹配跨投递记录",
+            status == 200 and notification_id not in log_failed_ids,
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "GET",
+            f"/api/v1/notifications?q={urllib.parse.quote(self.suffix)}&from={wide_from}&to={wide_to}&limit=10",
+        )
+        keyword_ids = {item.get("id") for item in body.get("items", [])} if isinstance(body, dict) else set()
+        self.check(
+            "通知关键词与时间范围筛选成功",
+            status == 200 and notification_id in keyword_ids,
+            f"{status} {body}",
+        )
+        for label, query in (
+            ("非法时间筛选", "from=not-a-time"),
+            ("非法投递状态筛选", "delivery_status=unknown"),
+            ("关键词超长筛选", "q=" + urllib.parse.quote("a" * 101)),
+        ):
+            status, _, body = self.client.request("GET", f"/api/v1/notifications?{query}")
+            self.check(f"{label}返回 400", status == 400, f"{status} {body}")
+
+        status, headers, body = self.client.request(
+            "GET", f"/api/v1/notifications/export?format=csv&application_id={app_id}"
+        )
+        csv_text = body if isinstance(body, str) else ""
+        self.check(
+            "通知导出 CSV 返回正确响应头和表头",
+            status == 200
+            and "text/csv" in headers.get("content-type", "")
+            and "attachment; filename=\"notifications-" in headers.get("content-disposition", "")
+            and "id,application_id,application_name,title,content,severity,status,created_at,finished_at,delivery_count,success_count,failed_count,pending_count,channels" in csv_text
+            and "channel_config" not in csv_text
+            and scope_notif_a in csv_text,
+            f"{status} headers={headers}",
+        )
+        status, _, body = self.client.request(
+            "GET", f"/api/v1/notifications/export?format=json&application_id={app_id}"
+        )
+        exported_items = body.get("items", []) if isinstance(body, dict) else []
+        attempts_exported = any(
+            delivery.get("attempts")
+            for item in exported_items
+            for delivery in item.get("deliveries", [])
+        )
+        channel_config_exported = any(
+            "channel_config" in delivery
+            for item in exported_items
+            for delivery in item.get("deliveries", [])
+        )
+        self.check(
+            "通知导出 JSON 包含尝试记录且不泄露渠道配置",
+            status == 200
+            and len(exported_items) >= 1
+            and attempts_exported
+            and not channel_config_exported,
+            f"{status} items={len(exported_items)}",
+        )
+        status, _, _ = scope_client_a.request(
+            "GET", "/api/v1/notifications/export?format=csv"
+        )
+        self.check("发送密钥访问通知导出返回 403", status == 403, str(status))
+
+        delete_idem = f"delete-scope-{self.suffix}"
+        status, _, body = scope_client_a.request(
+            "POST",
+            "/api/v1/notifications",
+            {
+                "title": f"delete-me-{self.suffix}",
+                "content": "to be deleted",
+                "channels": [log_id],
+            },
+            extra_headers={"Idempotency-Key": delete_idem},
+        )
+        delete_notification_id = body.get("id") if isinstance(body, dict) else None
+        self.check(
+            "创建待删除通知返回 201",
+            status == 201 and isinstance(delete_notification_id, str),
+            str(status),
+        )
+        status, _, _ = scope_client_a.request(
+            "DELETE", f"/api/v1/notifications/{delete_notification_id}"
+        )
+        self.check("发送密钥访问删除通知返回 403", status == 403, str(status))
+        status, _, _ = self.client.request(
+            "DELETE", f"/api/v1/notifications/{delete_notification_id}"
+        )
+        self.check("管理员删除通知返回 204", status == 204, str(status))
+        status, _, _ = self.client.request(
+            "GET", f"/api/v1/notifications/{delete_notification_id}"
+        )
+        self.check("删除后通知详情返回 404", status == 404, str(status))
+        status, _, body = scope_client_a.request(
+            "POST",
+            "/api/v1/notifications",
+            {
+                "title": f"delete-me-{self.suffix}",
+                "content": "deleted then resent",
+                "channels": [log_id],
+            },
+            extra_headers={"Idempotency-Key": delete_idem},
+        )
+        self.check(
+            "删除通知后同作用域幂等键可重新发送",
+            status == 201
+            and isinstance(body, dict)
+            and body.get("id") != delete_notification_id,
+            f"{status}",
+        )
+
+        retry_title = f"retry-{self.suffix}"
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/notifications",
+            {
+                "title": retry_title,
+                "content": "fails then retry succeeds",
+                "channels": [webhook_fail_id],
+            },
+        )
+        retry_notification_id = body.get("id") if isinstance(body, dict) else None
+        self.check(
+            "创建失败 Webhook 通知返回 201 且状态 failed",
+            status == 201
+            and body.get("status") == "failed"
+            and len(body.get("deliveries", [])) == 1
+            and len(body.get("deliveries", [{}])[0].get("attempts", [])) == 1,
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "PATCH",
+            f"/api/v1/channels/{webhook_fail_id}",
+            {
+                "config": {
+                    "url": f"http://{mock_host}:{self.mocks.http_port}/ok",
+                }
+            },
+        )
+        self.check(
+            "修复失败 Webhook 渠道 URL 返回 200",
+            status == 200,
+            f"{status} {body}",
+        )
+        status, _, _ = scope_client_a.request(
+            "POST", f"/api/v1/notifications/{retry_notification_id}/retry"
+        )
+        self.check("发送密钥访问重试接口返回 403", status == 403, str(status))
+        status, _, body = self.client.request(
+            "POST", f"/api/v1/notifications/{retry_notification_id}/retry"
+        )
+        retried_delivery = (
+            body.get("deliveries", [{}])[0] if isinstance(body, dict) else {}
+        )
+        retried_attempts = retried_delivery.get("attempts", []) if isinstance(retried_delivery, dict) else []
+        self.check(
+            "管理员手动重试失败渠道成功",
+            status == 200
+            and body.get("status") == "success"
+            and retried_delivery.get("status") == "success"
+            and len(retried_attempts) == 2
+            and retried_attempts[0].get("status") == "failed"
+            and retried_attempts[1].get("status") == "success",
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "POST", f"/api/v1/notifications/{retry_notification_id}/retry"
+        )
+        self.check(
+            "无失败投递时重试返回 409 no_failed_deliveries",
+            status == 409 and body.get("error", {}).get("code") == "no_failed_deliveries",
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "POST", "/api/v1/notifications/missing/retry"
+        )
+        self.check("重试不存在通知返回 404", status == 404, f"{status} {body}")
 
         # 9. Request size and malformed JSON.
         large = {
