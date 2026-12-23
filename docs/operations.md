@@ -193,9 +193,9 @@ curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
 
 ## 8. 发布流程
 
-> **禁止自动发布 Release**：Agent 未收到用户/维护者明确发布指令前，不得创建或推送 `vX.Y.Z` tag，不得创建或发布 GitHub Release，也不得自动执行发布版本号升级提交；完成开发/修复后停在默认分支并等待指令。
+> **禁止自动发布 Release**：Agent 未收到用户/维护者明确发布指令前，不得触发 `bump-version` workflow、不得创建或合并发布 PR、不得创建或推送 `vX.Y.Z` tag，不得创建或发布 GitHub Release，也不得自动执行发布版本号升级提交；完成开发/修复后停在 PR/默认分支并等待指令。
 
-### 8.1 版本策略
+### 8.1 版本策略与发布自动化
 
 使用语义化版本 `vMAJOR.MINOR.PATCH`，tag 使用 annotated tag；`1.0.0` 之前把 MINOR 当作大版本：
 
@@ -206,31 +206,44 @@ curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
 | 行为变化、DB migration、配置/API 不兼容 | MINOR | MAJOR |
 | 纯文档、测试、CI、注释、无行为变化的内部重构 | 不发版 | 不发版 |
 
+- 默认分支 `main` 受保护：禁止直接 push、force push 和删除，所有改动通过 PR 合入；PR 必需检查为 `test`、`e2e`、`browser-e2e`，需 1 次人工 Approve 后由维护者或授权 bot 使用 Rebase and merge 合并，Agent 不得自行批准或合并 PR。
 - 预发布使用 `vX.Y.Z-rc.N`，GitHub Release 标记 prerelease；不更新 `latest`，生产不部署预发布。当前自动化 `release` workflow 只接受稳定版 `vX.Y.Z`，不接受预发布 tag。
 - tag 一旦发布视为不可变，不要移动、删除或重打已发布 tag；发布有误时发下一个 PATCH 版本修正。
-- tag 必须打在已通过 CI 的默认分支提交上，且必须是 annotated tag；tag push（或对已有 tag 重跑 `release` workflow）会校验 tag 存在、指向 `main`、仓库版本声明一致且该提交 `ci.yml` push 运行中 `test`/`e2e`/`browser-e2e` 全部成功，通过后才允许创建 Release 和发布镜像；不得用 GitHub Release 页面轻量建 tag 或手动创建 Release 绕过校验；修改发布 workflow 时，先合并且确认默认分支 CI 通过，再发布下一个版本。
-- 版本号必须与 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose*.yaml`、镜像 tag 和 Release notes 保持一致，并由 `scripts/check_release_version.py` 在发布前复核。
+- 版本号变更必须通过特殊发布 PR 合入默认分支：PR 分支为 `release/vX.Y.Z`、标题为 `chore(release): vX.Y.Z`、带 `release` 标签。收到用户/维护者明确发布指令后手动触发 `.github/workflows/bump-version.yml`：
+
+  ```bash
+  gh workflow run bump-version.yml --ref main -f version=vX.Y.Z
+  ```
+
+  workflow 调用 `scripts/bump_version.py` 原子更新所有当前版本声明并通过 `scripts/check_release_version.py` 校验，再通过最小权限 GitHub App 创建 `release/vX.Y.Z` 分支和发布 PR 并添加 `release` 标签；它不会自动 Approve、合并或创建 tag。仓库 Actions Secrets 需配置 `RELEASE_BOT_APP_ID`、`RELEASE_BOT_PRIVATE_KEY`（GitHub App 需具备 contents、pull_requests、issues 写权限；私钥仅保存在 Actions Secrets，不写入仓库、日志或对话）。
+- 只有特殊发布 PR 合并后修改 `compose.dev.yaml` 的 `main` push 才触发 `.github/workflows/auto-tag.yml`；普通 PR 合并不修改该文件，不会产生 auto-tag 运行。`auto-tag` 通过 GitHub API 解析该提交对应的已合并 PR，校验 `release` 标签、`release/vX.Y.Z` 分支、`chore(release): vX.Y.Z` 标题、同仓库、已合并、版本声明一致，并等待该提交 `ci.yml` push 运行中 `test`/`e2e`/`browser-e2e` 全部成功（最长 30 分钟），随后创建 annotated tag `vX.Y.Z` 并显式触发 `release` workflow（`workflow_dispatch --ref vX.Y.Z`）。普通 PR/普通 push 不满足发布 PR 元数据校验时失败且不创建 tag。
+- `release` workflow 校验 tag 存在且为稳定版 annotated tag、指向 `main` 提交、仓库版本声明与 tag 一致、该提交 `ci.yml` push 运行中 `test`/`e2e`/`browser-e2e` 全部成功（未完成时最多等待 30 分钟），通过后才允许创建 Release 和发布镜像；仅校验 tag 存在不够，手动创建 Release 不构成发布依据。修改发布 workflow 时，先合并且确认默认分支 CI 通过，再发布下一个版本。
+- 版本号必须与 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose*.yaml`、`docs/operations.md`、镜像 tag 和 Release notes 保持一致，并由 `scripts/check_release_version.py` 在发布前复核；不要只改部分声明或改写历史版本记录。
 
 ### 8.2 版本发布步骤
 
 1. 确认已收到用户/维护者明确的发布指令，并按 8.1 判断应发版本号；纯文档、测试、CI 或无行为变化的内部重构不发版。
-2. 在默认分支准备版本提交：同步修改 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose.yaml`、`compose.dev.yaml`、`compose.e2e.yaml`、`docs/operations.md` 等文件中的版本号，并在提交/打 tag 前本地校验：
+2. 手动触发版本 PR workflow，输入稳定版本号：
    ```bash
-   python3 scripts/check_release_version.py --version vX.Y.Z
+   gh workflow run bump-version.yml --ref main -f version=vX.Y.Z
    ```
-3. 提交版本变更并推送 `main`，等待该提交的 CI 全部通过（格式、vet、race、govulncheck、E2E、browser-e2e）。默认分支 push 只运行测试；本项目未启用 `:main` 开发镜像，不发布镜像。
-4. 在版本提交上创建并推送 annotated tag（这是明确的发布动作）：
+   等待 workflow 完成。它会调用 `scripts/bump_version.py` 同步更新 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose.yaml`、`compose.dev.yaml`、`compose.e2e.yaml`、`docs/operations.md` 的版本声明并运行 `scripts/check_release_version.py`，然后创建 `release/vX.Y.Z` 分支和带 `release` 标签、标题为 `chore(release): vX.Y.Z` 的发布 PR；不会自动 Approve、合并或打 tag。
+3. 等待发布 PR CI（`test`、`e2e`、`browser-e2e` 以及带 `release` 标签时的发布 PR 元数据/版本校验）通过，由维护者审查、Approve 并使用 Rebase and merge 合并；合并前不得自行合并或打 tag。
+4. 发布 PR 合并后，等待合并提交的 `main` CI 通过；`.github/workflows/auto-tag.yml` 会自动校验发布 PR 元数据、版本声明和 CI，创建 annotated tag `vX.Y.Z` 并触发 `release` workflow。普通 PR 合并、普通 push 或未满足发布 PR 校验的提交不会创建 tag。
+   如自动流程失败或需要重跑，必须在发布 PR 已合并且该合并提交 `main` CI 通过后由维护者按组织发布规约人工处理：
    ```bash
-   git tag -a vX.Y.Z -m "notify-hub vX.Y.Z"
+   git fetch origin
+   git tag -a vX.Y.Z -m "notify-hub vX.Y.Z" <merged-commit-sha>
    git push origin vX.Y.Z
+   gh workflow run release.yml --ref vX.Y.Z
    ```
-   tag 必须指向已通过 CI 的 `main` 提交，不能使用 GitHub Release 页面自动创建的轻量 tag。tag push 自动触发 `.github/workflows/release.yml`。
+   tag 必须指向已通过 CI 的 `main` 提交，不能使用 GitHub Release 页面自动创建的轻量 tag。
 5. `release` workflow 的 `verify` job 会校验：
    - 运行 ref 是稳定版 `vX.Y.Z` tag，tag 在远端存在且是 annotated tag，目标提交与 `GITHUB_SHA` 一致；
    - tag 提交属于 `main`；
    - `scripts/check_release_version.py` 确认仓库版本声明全部匹配 tag；
    - `scripts/verify_release_ci.py` 找到该提交的 `ci.yml` push 运行并等待其完成（最长 30 分钟），且 `test`、`e2e`、`browser-e2e` 全部成功。
-   任一条件失败都不会创建 Release 或发布镜像：若只是 CI 尚未跑完或偶发失败，修复/重跑 CI 后可对同一 tag 重跑：
+   任一条件失败都不会创建 Release 或发布镜像；若只是 CI 尚未跑完或偶发失败，修复/重跑 CI 后可对同一 tag 重跑：
    ```bash
    gh workflow run release.yml --ref vX.Y.Z
    ```
@@ -238,7 +251,7 @@ curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
    ```bash
    gh workflow run release.yml --ref vX.Y.Z -f release_notes="$(cat release-notes.md)"
    ```
-6. `verify` 通过后，`release` job（使用 `release` GitHub Environment，管理员可配置 required reviewers）幂等确保非 draft、非 prerelease 的 GitHub Release `vX.Y.Z` 存在：不存在时创建并默认使用 `scripts/generate_release_notes.py` 自动生成 notes（或使用传入的 `release_notes`）；已存在时保留原 notes 和元数据。随后 `publish` job 直接以 tag ref 调用组织 reusable workflow `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main` 发布 `ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z` 和 `latest` 多架构镜像，并校验 package 可公共访问。
+6. `verify` 通过后，`release` job（使用 `release` GitHub Environment，管理员可配置 required reviewers）幂等确保非 draft、非 prerelease 的 GitHub Release `vX.Y.Z` 存在：不存在时创建并默认使用 `scripts/generate_release_notes.py` 自动生成 notes（从上一个 Release/tag 到当前 tag 的全部 commit，含 7 位短 SHA、完整 compare 链接和镜像地址；或使用传入的 `release_notes`）；已存在时保留原 notes 和元数据。随后 `publish` job 直接以 tag ref 调用组织 reusable workflow `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main` 发布 `ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z` 和 `latest` 多架构镜像，并校验 package 可公共访问。
 7. 确认 `release` workflow 成功。在未登录 GHCR 的环境验证匿名拉取：
 
    ```bash
@@ -251,18 +264,23 @@ curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
 9. 升级默认保留现有数据库和数据目录；只有用户明确指示不保留数据时才可重建或清空。部署完成后更新节点部署手册的记录。
 
 > **仓库管理员可选的额外加固**：
+> - 在 Settings → Branches 配置 `main` 分支保护：禁止直接 push、force push 和删除；要求 PR 通过 `test`、`e2e`、`browser-e2e` 检查并获得至少 1 次人工 Approve，只允许 Rebase and merge。
+> - 在 Settings → Secrets and variables → Actions 配置 `RELEASE_BOT_APP_ID`、`RELEASE_BOT_PRIVATE_KEY` 供 `bump-version` workflow 使用最小权限 GitHub App 创建发布分支和 PR。
 > - 在 Settings → Environments 配置 `release` 环境的 Required reviewers；workflow 首次运行若环境不存在会自动创建同名无保护规则环境。配置后 `release` job 需人工批准才会创建 Release 和发布镜像。
-> - 在 Settings → Rules 配置 `main` 分支规则（要求 PR 与 `test`/`e2e`/`browser-e2e` 检查通过），并配置 `v*` tag 规则限制创建/更新/删除、禁止绕过。GitHub 原生规则集不能强制 tag 创建前运行 CI，发布门禁由 tag 驱动的 `release` workflow 完成。
+> - 在 Settings → Rules 配置 `v*` tag 规则限制创建/更新/删除、禁止绕过；GitHub 原生规则集不能强制 tag 创建前运行 CI，发布门禁由 tag 驱动的 `release` workflow 完成。
 
 ## 9. 常见故障
 
 | 现象 | 排查 |
 | --- | --- |
 | `docker compose pull` 返回 401/403 | 检查 GHCR 包可见性和部署节点登录凭据；不要改为本地构建 |
-| tag 不存在或发布未触发 | 确认已用 `git tag -a vX.Y.Z` 创建并推送 annotated tag；GitHub Release 页面自动创建的轻量 tag 会被 `release` workflow 拒绝；也可对已有 tag 运行 `gh workflow run release.yml --ref vX.Y.Z` 重跑 |
-| `release` workflow 报 version check 失败 | 运行 `python3 scripts/check_release_version.py --version vX.Y.Z` 查看不匹配的文件，按版本策略同步 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose*.yaml`、`docs/operations.md` 后重打/重跑 |
-| `release` workflow 报 CI gate 失败 | 确认 tag 提交属于 `main`，且该提交的 `ci.yml` push 运行中 `test`、`e2e`、`browser-e2e` 全部成功；workflow 会等待最多 30 分钟，若 CI 失败需修复/重跑后再执行 `gh workflow run release.yml --ref vX.Y.Z` |
-| 手动创建 Release 后镜像没有更新 | 新流程仅由 annotated tag push（或 `release` workflow 重跑）驱动；手动创建 Release 不会发布镜像，也不会覆盖 tag 驱动的校验 |
+| `bump-version` workflow 失败 | 确认从 `main` 触发、版本为稳定 `vX.Y.Z` 且大于当前 `Makefile` 版本、tag/Release/`release/vX.Y.Z` 分支与同名开放 PR 均不存在；确认 Actions Secrets 已配置 `RELEASE_BOT_APP_ID`、`RELEASE_BOT_PRIVATE_KEY` 且 GitHub App 具有所需最小写权限 |
+| 发布 PR 校验失败 | 发布 PR 必须同仓库、目标 `main`、分支 `release/vX.Y.Z`、标题 `chore(release): vX.Y.Z`、带 `release` 标签，且 `scripts/check_release_version.py --version vX.Y.Z` 通过；在 PR 上补充/修正 `release` 标签后重新触发 CI |
+| `auto-tag` 失败或没有触发 | 确认特殊发布 PR 已合并且修改了 `compose.dev.yaml`（`auto-tag` 仅在该路径 `main` push 时触发），查看日志中发布 PR 元数据、版本声明和 `main` CI 门禁结果；普通 PR 合并不修改该文件不会触发，触发但不满足发布 PR 校验时必须失败且不创建 tag。确认合并提交 `main` CI 的 `test`/`e2e`/`browser-e2e` 已成功 |
+| tag 不存在或发布未触发 | 正常由 `auto-tag` 在发布 PR 合并和 `main` CI 通过后创建 annotated tag `vX.Y.Z` 并触发 `release` workflow；自动流程失败时，在发布 PR 已合并且该合并提交 `main` CI 通过后由维护者执行 `git tag -a vX.Y.Z -m "notify-hub vX.Y.Z" <merged-commit-sha> && git push origin vX.Y.Z` 并运行 `gh workflow run release.yml --ref vX.Y.Z`。GitHub Release 页面自动创建的轻量 tag 会被 `release` workflow 拒绝 |
+| `release` workflow 报 version check 失败 | 运行 `python3 scripts/check_release_version.py --version vX.Y.Z` 查看不匹配的文件；版本声明应由 `scripts/bump_version.py` 在发布 PR 中统一更新 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose*.yaml`、`docs/operations.md`，修正后需按发布 PR 流程重新合并，不能直接改写已发布 tag |
+| `release` workflow 报 CI gate 失败 | 确认 tag 提交属于 `main`，且该提交的 `ci.yml` push 运行中 `test`、`e2e`、`browser-e2e` 全部成功；workflow 会等待最多 30 分钟，若 CI 失败需修复/重跑 CI 后再执行 `gh workflow run release.yml --ref vX.Y.Z` |
+| 手动创建 Release 后镜像没有更新 | 新流程仅由 tag 驱动的 `release` workflow 校验通过后发布；手动创建 Release 不会发布镜像，也不会覆盖 tag 驱动的校验 |
 | 容器启动即退出 | 查看日志；通常是 `NOTIFY_SECRET_KEY` 缺失或格式错误，或密钥文件不可读 |
 | 管理 API 返回 401 | 确认已在 Web 管理台「管理员密钥」创建管理员密钥且未删除、未过期；默认不存在管理员密钥 |
 | 发送密钥请求返回 401 | 检查密钥是否错误、过期、已删除，或所属应用已被停用（管理员在「应用」页面重新启用后未过期密钥恢复可用）；停用期间无法新建密钥，返回 400 |

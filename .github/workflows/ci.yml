@@ -1,21 +1,27 @@
 name: ci
+run-name: "ci ${{ github.event_name == 'pull_request' && format('PR #{0}', github.event.pull_request.number) || format('{0}@{1}', github.ref_name, github.sha) }}"
 
 on:
   push:
+    # Tag pushes are handled by release.yml; CI runs on the default-branch commit.
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded PR runs, but let every default-branch push CI finish so a
+  # release commit cannot lose its required push run to a later merge.
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
+  lint:
+    name: lint
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-go@v7.1.0
@@ -26,14 +32,75 @@ jobs:
         run: test -z "$(gofmt -l .)"
       - name: Vet
         run: go vet ./...
+      - name: Release script tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: Validate release PR metadata
+        if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'release')
+        env:
+          EVENT_PATH: ${{ github.event_path }}
+        run: |
+          set -euo pipefail
+          python3 scripts/check_release_pr.py \
+            --event "$EVENT_PATH" \
+            --output-version /tmp/release-version
+          python3 scripts/check_release_version.py --version "$(cat /tmp/release-version)"
+
+  unit:
+    name: unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
       - name: Test with race detector
         run: go test -race -shuffle=on ./...
-      - name: Install govulncheck
-        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+
+  security:
+    name: security
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Cache govulncheck
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/go/bin/govulncheck
+          key: govulncheck-${{ runner.os }}-v1.11.0
       - name: Run govulncheck
-        run: '"$(go env GOPATH)/bin/govulncheck" ./...'
+        run: |
+          set -euo pipefail
+          govulncheck_bin="$(go env GOPATH)/bin/govulncheck"
+          if [ ! -x "$govulncheck_bin" ]; then
+            go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          fi
+          "$govulncheck_bin" ./...
+
+  docker_build:
+    name: docker-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4.4.1
+      - name: Docker build
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          push: false
+          tags: notify-hub:ci
+          cache-from: type=gha,scope=notify-hub-docker
+          cache-to: type=gha,mode=max,scope=notify-hub-docker
 
   e2e:
+    name: e2e
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -42,6 +109,7 @@ jobs:
         run: python3 scripts/e2e_test.py --build
 
   browser-e2e:
+    name: browser-e2e
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -55,11 +123,19 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: scripts/package-lock.json
+      - name: Cache Playwright browsers
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('scripts/package-lock.json') }}
+          restore-keys: |
+            playwright-${{ runner.os }}-
       - name: Install Playwright
         working-directory: scripts
         run: |
           npm ci
-          npx playwright install --with-deps chromium
+          npx playwright install-deps chromium
+          npx playwright install chromium
       - name: Browser e2e
         run: |
           set -euo pipefail
@@ -101,3 +177,26 @@ jobs:
           name: browser-e2e-artifacts
           path: browser-e2e-artifacts
           if-no-files-found: ignore
+
+  test:
+    name: test
+    needs: [lint, unit, security, docker_build]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify parallel test jobs
+        env:
+          LINT_RESULT: ${{ needs.lint.result }}
+          UNIT_RESULT: ${{ needs.unit.result }}
+          SECURITY_RESULT: ${{ needs.security.result }}
+          DOCKER_BUILD_RESULT: ${{ needs.docker_build.result }}
+        run: |
+          set -euo pipefail
+          for result in "$LINT_RESULT" "$UNIT_RESULT" "$SECURITY_RESULT" "$DOCKER_BUILD_RESULT"; do
+            if [ "$result" != "success" ]; then
+              echo "::error::parallel test job did not succeed: ${result}"
+              exit 1
+            fi
+          done
+          echo "All parallel test jobs succeeded"
