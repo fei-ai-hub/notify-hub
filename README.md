@@ -154,11 +154,13 @@ notify-hub/
 │   └── store/             # SQLite 连接、迁移、查询与加密存储
 ├── scripts/e2e_test.py    # HTTP/API 与容器端到端测试
 ├── scripts/ui_test.mjs    # Playwright 浏览器端到端测试
+├── scripts/check_release_pr.py # 发布 PR 元数据校验
+├── scripts/bump_version.py # 统一更新全部版本声明并校验
 ├── scripts/check_release_version.py # tag 与仓库版本声明一致性校验
 ├── scripts/verify_release_ci.py   # 发布前 CI 门禁校验
 ├── scripts/generate_release_notes.py # 默认 Release notes 生成
 ├── web/                   # 内嵌 Web 管理台（原生 HTML/CSS/JS）
-├── .github/workflows/     # CI + GHCR 发布
+├── .github/workflows/     # CI + 发布 PR/自动打 tag + GHCR 发布
 ├── docs/                  # API、外部接入、设计、运维文档与发布模板
 ├── compose.yaml           # 生产部署（只拉 GHCR 镜像）
 ├── compose.dev.yaml       # 本地开发覆盖（允许源码构建）
@@ -375,7 +377,9 @@ make logs
 ```bash
 make test           # 运行单元测试和 API 测试
 make test-race      # 开启 race detector（需要 gcc/CGO）
-make check          # gofmt + go vet + go test
+make scripts-test   # 运行发布脚本单元测试（bump_version/check_release_pr）
+make check          # gofmt + go vet + go test + 发布脚本测试
+make release-check  # 校验仓库版本声明与当前 VERSION 一致
 make vulncheck      # 使用 govulncheck 检查依赖漏洞
 make test-e2e       # 使用现有 notify-hub:e2e 镜像运行端到端测试
 make test-e2e-build # 重新构建镜像后运行端到端测试
@@ -384,7 +388,9 @@ make docker-build   # 本地构建镜像（开发覆盖文件）
 make deploy         # 生产：docker compose pull && up -d
 ```
 
-CI 配置位于 `.github/workflows/ci.yml`：push 和 PR 会运行 `gofmt`、`go vet`、`go test -race`、`govulncheck`，并单独运行 Docker Compose 端到端测试（`e2e`）与 Playwright 真实浏览器端到端测试（`browser-e2e`）。默认分支 push/PR 只运行测试；本项目未启用 `:main` 开发镜像。稳定版发布采用 tag 驱动：版本号提交推送 `main` 并通过 CI 后，创建并推送 annotated tag `vX.Y.Z`；tag 触发 `.github/workflows/release.yml`，校验 tag 存在且为稳定版 annotated tag、tag 提交属于 `main`、仓库版本号声明与 tag 一致，以及该提交的 `test`/`e2e`/`browser-e2e` push CI 成功（未完成时等待，最长 30 分钟）。校验通过后才确保非 draft、非 prerelease 的 GitHub Release 存在，并以 tag ref 调用组织 reusable workflow 发布 `ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z` 与 `latest` 多架构镜像并校验 Public 可见性；仅校验 tag 存在不足以发布，手动创建 Release 不会触发镜像发布。
+CI 配置位于 `.github/workflows/ci.yml`：push 和 PR 并行运行 `lint`（`gofmt`、`go vet`、发布脚本测试、发布 PR 元数据校验）、`unit`（`go test -race`）、`security`（带缓存 `govulncheck`）和 `docker-build`（Buildx GHA 缓存），并由聚合 job `test` 汇总必需结果；同时运行 Docker Compose 端到端测试（`e2e`）与 Playwright 真实浏览器端到端测试（`browser-e2e`，缓存 npm 与 Playwright 浏览器）。PR 的新推送会取消旧运行，默认分支 `main` 的 push CI 不会被后续合并取消，以保证发布提交的 CI 门禁可完成。默认分支 push/PR 只运行测试；本项目未启用 `:main` 开发镜像，不发布镜像。
+
+`main` 为受保护默认分支：所有改动通过 PR 合入，需通过必需检查 `test`、`e2e`、`browser-e2e` 并由维护者或授权 bot 审查、Approve 后使用 Rebase and merge 合并。收到用户/维护者明确发布指令后，使用 `.github/workflows/bump-version.yml` 手动输入稳定版本号 `vX.Y.Z` 自动更新全部版本声明并创建特殊发布 PR（`release` 标签、`release/vX.Y.Z` 分支、标题 `chore(release): vX.Y.Z`）；workflow 不会自动 Approve、合并或创建 tag。仓库 Actions Secrets 需配置最小权限 GitHub App 凭据 `RELEASE_BOT_APP_ID`、`RELEASE_BOT_PRIVATE_KEY`（私钥不得写入仓库或日志）。特殊发布 PR 合并且修改 `compose.dev.yaml` 后，`main` push 触发 `.github/workflows/auto-tag.yml`：它通过 GitHub API 校验该提交对应的已合并发布 PR 元数据、版本声明，并等待该提交 `ci.yml` push 运行中 `test`/`e2e`/`browser-e2e` 全部成功（最长 30 分钟），随后创建 annotated tag `vX.Y.Z` 并显式触发 `.github/workflows/release.yml`（tag ref）；普通 PR/推送不满足发布 PR 校验时失败且不创建 tag。`release` workflow 校验 tag 存在且为稳定版 annotated tag、tag 提交属于 `main`、仓库版本号声明与 tag 一致以及 CI 必需 job 成功，通过后幂等确保非 draft、非 prerelease 的 GitHub Release 存在，并直接以 tag ref 调用组织 reusable workflow 发布 `ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z` 与 `latest` 多架构镜像并校验 Public 可见性；仅校验 tag 存在不足以发布，手动创建 Release 不会触发镜像发布。自动流程失败时，在发布 PR 已合并且默认分支 CI 通过后由维护者按组织规约对同一 tag 运行 `gh workflow run release.yml --ref vX.Y.Z` 重跑。
 
 ### 端到端测试
 
@@ -446,7 +452,7 @@ curl -H "X-API-Key: $API_KEY" http://127.0.0.1:8080/metrics
 | 运行镜像 | alpine:3.25.0 |
 | 应用镜像 | ghcr.io/fei-ai-hub/notify-hub:v0.9.1 |
 
-发布新版本前需按组织发布规约判断版本号（纯文档、测试、CI 或无行为变化的内部重构不发版），并显式修改 `Dockerfile`、`compose.yaml`、`Makefile` 等文件中的版本号，不允许使用 `latest`；Dockerfile 基础镜像版本按需单独升级。部署节点只修改固定镜像 tag，然后 `docker compose pull && docker compose up -d`，禁止 `git clone`、`docker build` 或 `docker compose up --build`。
+发布新版本前需按组织发布规约判断版本号（纯文档、测试、CI 或无行为变化的内部重构不发版），并在收到明确发布指令后通过 `.github/workflows/bump-version.yml` / `scripts/bump_version.py` 统一更新 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose*.yaml`、`docs/operations.md` 等文件中的版本声明，不允许使用 `latest`；Dockerfile 基础镜像版本按需单独升级。部署节点只修改固定镜像 tag，然后 `docker compose pull && docker compose up -d`，禁止 `git clone`、`docker build` 或 `docker compose up --build`。
 
 升级默认保留现有数据库和数据目录内容；只有用户明确指示不保留数据时，才可重建或清空数据。升级到包含迁移 `012_application_disable_key_usage.sql`、`013_idempotency_scope.sql`、`014_delivery_attempts.sql` 的版本会新增应用启停/密钥使用字段、替换幂等唯一索引并新增投递尝试表（既有投递回填为第 1 次尝试）；旧版本程序不感知这些变更，完整回滚到旧版本需同时恢复升级前数据备份。
 

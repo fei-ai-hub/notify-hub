@@ -1,8 +1,8 @@
 # Release notes 模板
 
-参考 `tickd` 的 Release 页面格式，并遵循组织版本发布规约。发布前先确认已收到用户/维护者明确发布指令；纯文档、测试、CI 或没有行为变化的内部重构不发版。
+参考 `tickd` 的 Release 页面格式。发布前把占位内容替换为实际内容；首次发布使用初始提交到当前 tag 的 compare。格式要求见组织 [`release-conventions.md`](https://github.com/fei-ai-hub/ai-develop/blob/main/docs/release-conventions.md) 第 3 节。
 
-把占位内容替换为实际内容；首次发布使用初始提交到当前 tag 的 compare。tag push 触发的 `release` workflow 默认用 `scripts/generate_release_notes.py` 按 conventional commit 自动生成基础稿；已有 GitHub Release 不会被覆盖。如需自定义稿，可在 Release 尚未创建时运行 `gh workflow run release.yml --ref vX.Y.Z -f release_notes="$(cat release-notes.md)"`，自定义稿首行必须为 `## notify-hub vX.Y.Z`。
+stable tag push 触发的 `release` workflow 默认从上一个 Release/tag 到当前 tag 的 commit 自动生成基础稿（例如项目脚本 `scripts/generate_release_notes.py`）；已有 GitHub Release 不会被重跑覆盖。需要自定义稿时，应在 Release 尚未创建前通过 `workflow_dispatch --ref vX.Y.Z` 传入，首行必须为 `## <repo> vX.Y.Z`。
 
 ```markdown
 ## <repo> vX.Y.Z
@@ -38,8 +38,6 @@
 要求：
 
 - Release 标题使用 `<repo> vX.Y.Z`，正文以同名二级标题开头。
-- 按变更类型使用 `### 新增`、`### 修复与安全加固`、`### 工程与部署`；无内容的小节不写。
-- 提交记录必须包含上一个 Release/tag 到当前 tag 的全部 commit，使用 7 位短 SHA 并以行内代码包裹。
+- 提交记录必须包含上一个 Release/tag 到当前 tag 的全部 commit，使用 7 位短 SHA。
 - 必须附完整 compare 链接和镜像地址。
-- 预发布使用 `vX.Y.Z-rc.N` 并标记 prerelease，不更新 `latest`，生产不部署预发布。
-- 已发布 tag 不可移动、删除或重打；发布有误时发布下一个 PATCH 版本。
+- 预发布标记 prerelease，不更新 `latest`。
