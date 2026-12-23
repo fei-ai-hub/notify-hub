@@ -149,3 +149,63 @@ func TestRedactConfigInvalidJSONDoesNotLeak(t *testing.T) {
 		t.Fatalf("invalid config redacted to %s, want {}", got)
 	}
 }
+
+func TestRedactConfigIMPushBridgeSecret(t *testing.T) {
+	raw := json.RawMessage(`{"url":"https://example.com/api/dsh-im-push/send","secret":"super-secret-bridge-value","timeout_seconds":5}`)
+	redacted := RedactConfig(model.ChannelTypeIMPushBridge, raw)
+
+	var cfg map[string]any
+	if err := json.Unmarshal(redacted, &cfg); err != nil {
+		t.Fatalf("decode redacted config: %v", err)
+	}
+	if cfg["secret"] != RedactedValue {
+		t.Fatalf("secret = %v, want %q", cfg["secret"], RedactedValue)
+	}
+	if cfg["url"] != "https://example.com/api/dsh-im-push/send" {
+		t.Fatalf("url = %v", cfg["url"])
+	}
+}
+
+func TestMergeRedactedConfigIMPushBridgeSecret(t *testing.T) {
+	existing := json.RawMessage(`{"url":"https://example.com/api/dsh-im-push/send","secret":"super-secret-bridge-value","timeout_seconds":5}`)
+
+	t.Run("redacted marker keeps old secret", func(t *testing.T) {
+		patch := json.RawMessage(`{"url":"https://example.com/api/dsh-im-push/send","secret":"***","timeout_seconds":8}`)
+		merged, err := MergeRedactedConfig(model.ChannelTypeIMPushBridge, existing, patch)
+		if err != nil {
+			t.Fatalf("merge: %v", err)
+		}
+		cfg, err := parseIMPushBridgeConfig(merged)
+		if err != nil {
+			t.Fatalf("parse merged config: %v", err)
+		}
+		if cfg.Secret != "super-secret-bridge-value" {
+			t.Fatalf("secret = %q, want old secret", cfg.Secret)
+		}
+		if cfg.TimeoutSeconds != 8 {
+			t.Fatalf("timeout_seconds = %d, want 8", cfg.TimeoutSeconds)
+		}
+	})
+
+	t.Run("omitted secret keeps old secret", func(t *testing.T) {
+		patch := json.RawMessage(`{"url":"https://example.com/api/dsh-im-push/send","timeout_seconds":5}`)
+		merged, err := MergeRedactedConfig(model.ChannelTypeIMPushBridge, existing, patch)
+		if err != nil {
+			t.Fatalf("merge: %v", err)
+		}
+		cfg, err := parseIMPushBridgeConfig(merged)
+		if err != nil {
+			t.Fatalf("parse merged config: %v", err)
+		}
+		if cfg.Secret != "super-secret-bridge-value" {
+			t.Fatalf("secret = %q, want old secret", cfg.Secret)
+		}
+	})
+
+	t.Run("redacted marker without old value fails", func(t *testing.T) {
+		_, err := MergeRedactedConfig(model.ChannelTypeIMPushBridge, json.RawMessage(`{"url":"https://example.com/api/dsh-im-push/send"}`), json.RawMessage(`{"secret":"***"}`))
+		if err == nil {
+			t.Fatal("expected error")
+		}
+	})
+}

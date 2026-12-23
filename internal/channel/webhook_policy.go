@@ -96,17 +96,26 @@ func (p *webhookHostPolicy) allows(host string) bool {
 }
 
 func (p *webhookHostPolicy) validate(cfg webhookConfig) error {
+	if err := p.validateHost(cfg.hostname); err != nil {
+		return fmt.Errorf("webhook config: %w", err)
+	}
+	return nil
+}
+
+// validateHost applies the shared outbound host policy used by webhooks and the
+// IM push bridge.
+func (p *webhookHostPolicy) validateHost(hostname string) error {
 	if p != nil && p.restricted {
-		if !p.allows(cfg.hostname) {
-			return fmt.Errorf("webhook config: host %q is not allowed by NOTIFY_WEBHOOK_ALLOWED_HOSTS", cfg.hostname)
+		if !p.allows(hostname) {
+			return fmt.Errorf("host %q is not allowed by NOTIFY_WEBHOOK_ALLOWED_HOSTS", hostname)
 		}
 		return nil
 	}
 
 	// Without an explicit allowlist only public addresses are permitted.
 	// Hostnames are checked again after DNS resolution in dialContext.
-	if ip := net.ParseIP(cfg.hostname); ip != nil && !isPublicIP(ip) {
-		return fmt.Errorf("webhook config: host %q is private or reserved; add it to NOTIFY_WEBHOOK_ALLOWED_HOSTS to permit it", cfg.hostname)
+	if ip := net.ParseIP(hostname); ip != nil && !isPublicIP(ip) {
+		return fmt.Errorf("host %q is private or reserved; add it to NOTIFY_WEBHOOK_ALLOWED_HOSTS to permit it", hostname)
 	}
 	return nil
 }
@@ -124,21 +133,21 @@ func (p *webhookHostPolicy) dialContext(ctx context.Context, network, address st
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	if p != nil && p.restricted {
 		if !p.allows(host) {
-			return nil, fmt.Errorf("webhook host %q is not allowed by NOTIFY_WEBHOOK_ALLOWED_HOSTS", host)
+			return nil, fmt.Errorf("host %q is not allowed by NOTIFY_WEBHOOK_ALLOWED_HOSTS", host)
 		}
 		return dialer.DialContext(ctx, network, address)
 	}
 
 	if ip := net.ParseIP(host); ip != nil {
 		if !isPublicIP(ip) {
-			return nil, fmt.Errorf("webhook host %q is private or reserved; add it to NOTIFY_WEBHOOK_ALLOWED_HOSTS to permit it", host)
+			return nil, fmt.Errorf("host %q is private or reserved; add it to NOTIFY_WEBHOOK_ALLOWED_HOSTS to permit it", host)
 		}
 		return dialer.DialContext(ctx, network, address)
 	}
 
 	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {
-		return nil, fmt.Errorf("resolve webhook host %q: %w", host, err)
+		return nil, fmt.Errorf("resolve host %q: %w", host, err)
 	}
 
 	var dialErr error
@@ -153,9 +162,9 @@ func (p *webhookHostPolicy) dialContext(ctx context.Context, network, address st
 		dialErr = err
 	}
 	if dialErr != nil {
-		return nil, fmt.Errorf("dial webhook host %q: %w", host, dialErr)
+		return nil, fmt.Errorf("dial host %q: %w", host, dialErr)
 	}
-	return nil, fmt.Errorf("webhook host %q resolves only to private or reserved addresses; add it to NOTIFY_WEBHOOK_ALLOWED_HOSTS to permit it", host)
+	return nil, fmt.Errorf("host %q resolves only to private or reserved addresses; add it to NOTIFY_WEBHOOK_ALLOWED_HOSTS to permit it", host)
 }
 
 var nonPublicIPBlocks = mustParseIPBlocks(

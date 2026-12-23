@@ -9,7 +9,7 @@
 
 ## 项目概览
 
-- 统一通知网关：HTTP API 接收通知，投递到 Webhook、SMTP 邮件或本地日志渠道，SQLite 记录通知与投递结果；应用作为稳定调用方主体归属发送密钥和通知历史。
+- 统一通知网关：HTTP API 接收通知，投递到 Webhook、SMTP 邮件、IM 推送桥或本地日志渠道，SQLite 记录通知与投递结果；应用作为稳定调用方主体归属发送密钥和通知历史。
 - 入口：`cmd/notify-hub`；业务代码：`internal/`；API 文档：`docs/api.md`；设计说明：`docs/design.md`；部署运维：`docs/operations.md`。
 - 版本：`v0.9.1`。版本号由 `Makefile` / Compose build arg `VERSION` 注入。
 
@@ -52,8 +52,9 @@ make test-e2e-build # 从当前源码构建后运行 E2E
 - 管理员密钥和发送密钥完整密钥只在创建响应中返回一次，数据库只保存 SHA-256 摘要；禁止在列表、日志、错误响应和审计日志中输出完整密钥或摘要；删除密钥后立即失效。
 - Web 管理台使用用户名密码登录（默认 `admin` / `notify-hub`，首次登录强制改密，新密码至少 12 字符），会话 Cookie 使用 HttpOnly + SameSite=Strict，非安全方法校验 `X-CSRF-Token`；API Key 继续用于 API 客户端。
 - 不在日志、错误响应、测试输出中打印密钥、邮件密码或 Webhook 鉴权头。
-- 渠道配置与共享发信配置（含 SMTP 密码、Webhook 鉴权头）必须使用 `NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE` 提供的 32 字节密钥以 AES-256-GCM 加密后存入 SQLite；禁止回退到明文存储。密钥丢失后无法解密，需单独备份。
+- 渠道配置与共享发信配置（含 SMTP 密码、Webhook 鉴权头、IM 推送桥密钥）必须使用 `NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE` 提供的 32 字节密钥以 AES-256-GCM 加密后存入 SQLite；禁止回退到明文存储。密钥丢失后无法解密，需单独备份。
+- IM 推送桥渠道类型 `im_push_bridge`：配置 `url` 为上游 DSH `im-push-bridge` 的完整 `/send` 端点（http/https，禁止 userinfo）、只写敏感字段 `secret`（至少 16 字符，经 `x-push-secret` 发送，API 响应为 `***`，PATCH 省略或回传 `***` 保留原密钥）、可选 `timeout_seconds`（1-120，默认 10）。请求体为 `{"text":"<title>\n<content>"}`，按 UTF-16 最多 4000 字符，超限失败不截断；禁止重定向，仅 2xx 视为成功（显式 `sent=false` 或非 `confirmed` 状态失败），错误响应最多记录 512 字节且必须脱敏密钥；与 Webhook 共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 白名单策略。
 - 邮件 SMTP 发送端必须保存在共享发信配置中，邮件渠道只允许保存 `sender_id` 和收件人 `to`；禁止在邮件渠道内联 SMTP 字段，禁止删除仍被渠道引用的发信配置。
 - 发送通知必须显式提供非空 `channels`（至少一个渠道，禁止隐式广播）；`GET /send/channels` 仅返回当前密钥可投递的启用渠道（`id`/`name`/`type`，不含配置）。
-- Webhook 默认拒绝私网、回环和链路本地目标；确需访问内网时显式配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`。
+- Webhook 与 IM 推送桥默认拒绝私网、回环和链路本地目标；确需访问内网时显式配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`。
 - 修改鉴权、限流、请求体限制、SSRF 策略时必须同步更新测试和文档。

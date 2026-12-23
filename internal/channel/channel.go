@@ -43,9 +43,10 @@ func NewRegistry(logger *slog.Logger) *Registry {
 	return registry
 }
 
-// NewRegistryWithPolicy builds a registry whose webhook sender only accepts
-// hosts matching the optional allowlist. Without an allowlist, public hosts are
-// allowed and private or reserved addresses are rejected.
+// NewRegistryWithPolicy builds a registry whose webhook and IM push bridge
+// senders only accept hosts matching the optional allowlist. Without an
+// allowlist, public hosts are allowed and private or reserved addresses are
+// rejected.
 func NewRegistryWithPolicy(logger *slog.Logger, webhookAllowedHosts []string) (*Registry, error) {
 	if logger == nil {
 		logger = slog.Default()
@@ -56,9 +57,10 @@ func NewRegistryWithPolicy(logger *slog.Logger, webhookAllowedHosts []string) (*
 	}
 	return &Registry{
 		senders: map[model.ChannelType]Sender{
-			model.ChannelTypeWebhook: &WebhookSender{policy: policy},
-			model.ChannelTypeEmail:   &EmailSender{},
-			model.ChannelTypeLog:     &LogSender{Logger: logger},
+			model.ChannelTypeWebhook:      &WebhookSender{policy: policy},
+			model.ChannelTypeEmail:        &EmailSender{},
+			model.ChannelTypeLog:          &LogSender{Logger: logger},
+			model.ChannelTypeIMPushBridge: &IMPushBridgeSender{policy: policy},
 		},
 		webhookPolicy: policy,
 	}, nil
@@ -79,14 +81,25 @@ func (r *Registry) ValidateConfig(channelType model.ChannelType, raw json.RawMes
 	if err := ValidateConfig(channelType, raw); err != nil {
 		return err
 	}
-	if channelType != model.ChannelTypeWebhook {
+	switch channelType {
+	case model.ChannelTypeWebhook:
+		cfg, err := parseWebhookConfig(raw)
+		if err != nil {
+			return err
+		}
+		return r.webhookPolicy.validate(cfg)
+	case model.ChannelTypeIMPushBridge:
+		cfg, err := parseIMPushBridgeConfig(raw)
+		if err != nil {
+			return err
+		}
+		if err := r.webhookPolicy.validateHost(cfg.hostname); err != nil {
+			return fmt.Errorf("im_push_bridge config: %w", err)
+		}
+		return nil
+	default:
 		return nil
 	}
-	cfg, err := parseWebhookConfig(raw)
-	if err != nil {
-		return err
-	}
-	return r.webhookPolicy.validate(cfg)
 }
 
 // ValidateConfig parses and validates channel configuration for the given type.
@@ -103,6 +116,9 @@ func ValidateConfig(channelType model.ChannelType, raw json.RawMessage) error {
 		return err
 	case model.ChannelTypeLog:
 		_, err := parseLogConfig(raw)
+		return err
+	case model.ChannelTypeIMPushBridge:
+		_, err := parseIMPushBridgeConfig(raw)
 		return err
 	default:
 		return fmt.Errorf("unsupported channel type %q", channelType)

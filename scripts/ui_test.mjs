@@ -26,6 +26,8 @@ const headless = process.env.NOTIFY_UI_HEADLESS !== 'false';
 
 const suffix = `${Date.now()}-${Math.floor(Math.random() * 10000)}`;
 const channelName = `browser-log-${suffix}`;
+const imPushChannelName = `browser-im-push-${suffix}`;
+const imPushURL = 'https://bridge.example.com/api/dsh-im-push/send';
 const appName = `浏览器应用-${suffix}`;
 const notificationTitle = `浏览器通知-${suffix}`;
 const notificationKeyword = `browser-e2e-keyword-${suffix}`;
@@ -167,6 +169,42 @@ try {
   const channelRow = () => page.locator('.table-card .data-table tbody tr', { hasText: channelName });
   await channelRow().waitFor({ state: 'visible' });
   assert.match(await channelRow().textContent(), /level=debug/);
+
+  // 2.1. IM push bridge channel: secret is write-only and preserved on edit.
+  await page.locator('button[data-action="new-channel"]').click();
+  await page.locator('#channel-modal-title').waitFor({ state: 'visible' });
+  await page.fill('#channel-name', imPushChannelName);
+  await page.selectOption('#channel-type', 'im_push_bridge');
+  await page.locator('#channel-im-push-url').waitFor({ state: 'visible' });
+  await page.fill('#channel-im-push-url', imPushURL);
+  await page.fill('#channel-im-push-secret', 'browser-bridge-secret-0123');
+  await page.fill('#channel-im-push-timeout', '7');
+  const imPushResponse = await submitAndWait('form[data-form="channel"]', 'POST', '/api/v1/channels', 201);
+  const imPushChannel = await imPushResponse.json();
+  assert.equal(imPushChannel.type, 'im_push_bridge');
+  assert.equal(imPushChannel.config.secret, '***', 'secret must be redacted in channel response');
+  assert.equal(imPushChannel.config.url, imPushURL);
+  await page.locator('#channel-modal-title').waitFor({ state: 'detached' });
+  const imPushRow = () => page.locator('.table-card .data-table tbody tr', { hasText: imPushChannelName });
+  await imPushRow().waitFor({ state: 'visible' });
+  assert.ok((await imPushRow().textContent()).includes(imPushURL), 'channel summary must show bridge URL');
+  assert.match(await imPushRow().textContent(), /IM 推送桥/);
+
+  await imPushRow().locator('button[data-action="edit-channel"]').click();
+  await page.locator('#channel-modal-title').waitFor({ state: 'visible' });
+  assert.equal(await page.inputValue('#channel-im-push-secret'), '', 'secret input must stay blank on edit');
+  assert.match(await page.locator('#channel-im-push-secret').getAttribute('placeholder'), /留空保留原密钥/);
+  await page.fill('#channel-im-push-timeout', '9');
+  const imPushPatchResponse = await submitAndWait(
+    'form[data-form="channel"]',
+    'PATCH',
+    `/api/v1/channels/${imPushChannel.id}`,
+    200,
+  );
+  const imPushPatched = await imPushPatchResponse.json();
+  assert.equal(imPushPatched.config.secret, '***');
+  assert.equal(imPushPatched.config.timeout_seconds, 9);
+  await page.locator('#channel-modal-title').waitFor({ state: 'detached' });
 
   // 3. Applications: create app, create/rotate a send key, delete the old key
   // from the creation modal, disable/re-enable the app.

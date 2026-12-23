@@ -54,6 +54,16 @@ func RedactConfig(channelType model.ChannelType, raw json.RawMessage) json.RawMe
 	case model.ChannelTypeLog:
 		return append(json.RawMessage(nil), raw...)
 
+	case model.ChannelTypeIMPushBridge:
+		obj, err := decodeConfigObject(raw)
+		if err != nil {
+			return json.RawMessage(`{}`)
+		}
+		if _, ok := obj["secret"]; ok {
+			obj["secret"] = json.RawMessage(`"` + RedactedValue + `"`)
+		}
+		return marshalConfigObject(obj)
+
 	default:
 		return json.RawMessage(`{}`)
 	}
@@ -135,6 +145,31 @@ func MergeRedactedConfig(channelType model.ChannelType, existing, patch json.Raw
 
 	case model.ChannelTypeLog:
 		return append(json.RawMessage(nil), patch...), nil
+
+	case model.ChannelTypeIMPushBridge:
+		oldObj, err := decodeConfigObject(existing)
+		if err != nil {
+			return nil, fmt.Errorf("invalid existing im_push_bridge config: %w", err)
+		}
+		newObj, err := decodeConfigObject(patch)
+		if err != nil {
+			return nil, fmt.Errorf("invalid im_push_bridge config: %w", err)
+		}
+		rawSecret, hasSecret := newObj["secret"]
+		if !hasSecret {
+			if oldSecret, ok := oldObj["secret"]; ok {
+				newObj["secret"] = oldSecret
+			}
+			return marshalConfigObject(newObj), nil
+		}
+		if isRedacted(rawSecret) {
+			oldSecret, ok := oldObj["secret"]
+			if !ok {
+				return nil, fmt.Errorf("secret is write-only and has no existing value")
+			}
+			newObj["secret"] = oldSecret
+		}
+		return marshalConfigObject(newObj), nil
 
 	default:
 		return nil, fmt.Errorf("unsupported channel type %q", channelType)

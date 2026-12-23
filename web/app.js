@@ -22,6 +22,7 @@
     webhook: 'Webhook',
     email: 'SMTP 邮件',
     log: '本地日志',
+    im_push_bridge: 'IM 推送桥',
   };
   const LOG_LEVELS = ['debug', 'info', 'warn', 'error'];
   const TLS_MODES = [
@@ -685,6 +686,8 @@
       }
       case 'log':
         return `level=${cfg.level || 'info'}`;
+      case 'im_push_bridge':
+        return cfg.url || '未设置推送桥 URL';
       default:
         return '—';
     }
@@ -817,7 +820,7 @@
     const pages = {
       send: { title: '发送通知', subtitle: '通过已配置的渠道快速投递一条通知' },
       notifications: { title: '通知记录', subtitle: '查看投递结果与历史记录' },
-      channels: { title: '渠道管理', subtitle: '配置 Webhook、SMTP 邮件和日志渠道' },
+      channels: { title: '渠道管理', subtitle: '配置 Webhook、SMTP 邮件、IM 推送桥和日志渠道' },
       applications: { title: '应用', subtitle: '管理业务调用方及归属的发送密钥' },
       'admin-keys': { title: '管理员密钥', subtitle: '默认关闭；仅在需要程序化管理时创建管理员 API Key' },
     };
@@ -1199,7 +1202,7 @@
     } else if (state.channelsError && !state.channels.length) {
       body = renderError(state.channelsError, 'refresh-channels');
     } else if (!state.channels.length) {
-      body = renderEmpty('还没有渠道', '创建 Webhook、SMTP 邮件或日志渠道后即可发送通知。');
+      body = renderEmpty('还没有渠道', '创建 Webhook、SMTP 邮件、IM 推送桥或日志渠道后即可发送通知。');
     } else {
       const rows = state.channels.map((channel) => `
         <tr>
@@ -1691,6 +1694,7 @@
                   ${option('webhook', 'Webhook', type)}
                   ${option('email', 'SMTP 邮件', type)}
                   ${option('log', '本地日志', type)}
+                  ${option('im_push_bridge', 'IM 推送桥', type)}
                 </select>
                 ${isEdit ? '<p class="hint">渠道类型创建后不可修改。</p>' : ''}
               </div>
@@ -1995,6 +1999,29 @@
       `;
     }
 
+    if (type === 'im_push_bridge') {
+      const hasSecret = Boolean(cfg.secret);
+      return `
+        <div class="field">
+          <label for="channel-im-push-url">推送桥发送端点 URL</label>
+          <input id="channel-im-push-url" type="url" value="${esc(cfg.url || '')}" placeholder="http://127.0.0.1:3179/api/dsh-im-push/send" required>
+          <p class="hint">填写完整的 <code>/send</code> 端点（如 <code>http://127.0.0.1:3179/api/dsh-im-push/send</code>）。默认只允许公网目标；本机或内网桥需要由管理员在服务端配置 NOTIFY_WEBHOOK_ALLOWED_HOSTS 白名单。</p>
+        </div>
+        <div class="form-row">
+          <div class="field">
+            <label for="channel-im-push-secret">推送密钥</label>
+            <input id="channel-im-push-secret" type="password" value="" autocomplete="new-password" placeholder="${isEdit && hasSecret ? '留空保留原密钥' : '至少 16 个字符'}" ${isEdit ? '' : 'required'}>
+            <p class="hint">${isEdit && hasSecret ? '密钥只写不显示，留空会保留原密钥；输入新值会替换。' : '通过 x-push-secret 请求头发送，长度至少 16 个字符。'}</p>
+          </div>
+          <div class="field">
+            <label for="channel-im-push-timeout">超时（秒）</label>
+            <input id="channel-im-push-timeout" type="number" min="1" max="120" value="${esc(cfg.timeout_seconds || 10)}">
+          </div>
+        </div>
+        <p class="hint">投递内容为纯文本「标题 + 换行 + 正文」，最多 4000 个字符；超过限制会投递失败，不会自动截断。</p>
+      `;
+    }
+
     const headers = cfg.headers && typeof cfg.headers === 'object' && !Array.isArray(cfg.headers) ? cfg.headers : {};
     return `
       <div class="field">
@@ -2066,7 +2093,7 @@
     };
   }
 
-  function readChannelConfig(type) {
+  function readChannelConfig(type, existingChannel) {
     if (type === 'webhook') {
       const url = valueOf('channel-webhook-url').trim();
       if (!url) throw new Error('请填写 Webhook URL');
@@ -2111,6 +2138,24 @@
 
     if (type === 'log') {
       return { level: valueOf('channel-log-level') || 'info' };
+    }
+
+    if (type === 'im_push_bridge') {
+      const url = valueOf('channel-im-push-url').trim();
+      if (!url) throw new Error('请填写推送桥发送端点 URL');
+      const existingConfig = existingChannel ? channelConfigObject(existingChannel) : {};
+      const secret = valueOf('channel-im-push-secret');
+      if (!secret.trim() && !existingConfig.secret) {
+        throw new Error('请填写推送密钥');
+      }
+      const timeoutRaw = valueOf('channel-im-push-timeout').trim();
+      const timeout = timeoutRaw ? Number(timeoutRaw) : 10;
+      if (!Number.isInteger(timeout) || timeout < 1 || timeout > 120) {
+        throw new Error('IM 推送桥超时必须是 1-120 的整数');
+      }
+      const config = { url, timeout_seconds: timeout };
+      if (secret) config.secret = secret;
+      return config;
     }
     throw new Error('不支持的渠道类型');
   }
@@ -2639,7 +2684,7 @@
     }
     let config;
     try {
-      config = readChannelConfig(type);
+      config = readChannelConfig(type, editor.mode === 'edit' ? editor.channel : null);
     } catch (err) {
       showFormError('channel-error', err.message);
       return;

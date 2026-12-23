@@ -29,6 +29,11 @@ func TestValidateConfigRejectsUnknownAndTrailingFields(t *testing.T) {
 			raw:         `{"level":"info","unknown":true}`,
 		},
 		{
+			name:        "im_push_bridge unknown field",
+			channelType: model.ChannelTypeIMPushBridge,
+			raw:         `{"url":"https://example.com/send","secret":"0123456789abcdef","unknown":true}`,
+		},
+		{
 			name:        "trailing JSON value",
 			channelType: model.ChannelTypeLog,
 			raw:         `{"level":"info"} {}`,

@@ -1,6 +1,6 @@
 # notify-hub
 
-统一通知网关。业务系统只需调用一个 HTTP API，即可把通知并发投递到 Webhook、SMTP 邮件或本地日志渠道，并保留完整的发送审计记录。
+统一通知网关。业务系统只需调用一个 HTTP API，即可把通知并发投递到 Webhook、SMTP 邮件、IM 推送桥或本地日志渠道，并保留完整的发送审计记录。
 
 当前版本：`v0.9.1`。提供 HTTP API 和内置 Web 管理台（访问服务根路径 `/`），静态资源已编译进二进制，无需额外前端服务。
 
@@ -15,11 +15,11 @@
 - **密钥由管理员在控制台创建**：管理员 API 密钥默认关闭且不归属应用；发送密钥归属应用，可配置允许渠道和过期时间；完整密钥只在创建时显示一次，服务端只保存 SHA-256 摘要
 - **发送密钥可用渠道查询**：`GET /api/v1/send/channels` 只返回当前密钥可投递的启用渠道（不含配置）
 - **共享发信配置**：多个邮件渠道可复用同一 SMTP 发送端（主机、端口、账号、密码、发件人只保存一份），每个收件目标作为独立邮件渠道管理
-- **内置渠道**：Webhook、SMTP 邮件、本地日志三种
+- **内置渠道**：Webhook、SMTP 邮件、IM 推送桥（DSH `im-push-bridge`）、本地日志四种
 - **发送审计与检索**：通知与每个渠道的投递结果落库，支持时间范围、关键词、渠道、投递状态筛选与分页；支持 CSV/JSON 导出和单条删除；每次投递尝试保留历史记录，管理员可手动重试失败渠道
-- **加密存储**：共享发信配置密码、Webhook 鉴权头等敏感配置使用 AES-256-GCM 加密后写入 SQLite
+- **加密存储**：共享发信配置密码、Webhook 鉴权头、IM 推送桥密钥等敏感配置使用 AES-256-GCM 加密后写入 SQLite
 - **Web 管理台**：用户名密码登录、首次登录强制改密、发送通知、查看投递详情/尝试历史、手动重试失败渠道、筛选/导出/删除通知、管理应用启停与发送密钥轮换/渠道/发信配置/管理员密钥
-- **安全防护**：API Key 鉴权、按凭据限流、登录与鉴权失败限流、Webhook SSRF 防护（默认限制公网目标，可配置主机白名单）
+- **安全防护**：API Key 鉴权、按凭据限流、登录与鉴权失败限流、Webhook 与 IM 推送桥 SSRF 防护（默认限制公网目标，可配置主机白名单）
 - **可靠性与可观测性**：SQLite WAL + 崩溃恢复、结构化日志、请求 ID、Prometheus 指标、优雅停机
 - **部署友好**：固定版本 GHCR 多架构镜像，Docker Compose 部署，SQLite 数据目录 bind mount 到宿主机
 
@@ -114,6 +114,7 @@ HTTP API (Gin)
 Notification Service ──────► Channel Registry
     │                         ├── webhook
     │                         ├── email (SMTP)
+    │                         ├── im_push_bridge
     │                         └── log
     ▼
 SQLite
@@ -127,7 +128,7 @@ SQLite
 
 1. 校验标题、内容、严重级别、metadata、必填的 `channels` 和幂等键。
 2. 带 `Idempotency-Key` 时按应用作用域检查已有通知（发送密钥为所属应用，管理员/Web 会话为空作用域）：同一作用域内容指纹一致返回已有结果，不一致返回 `409`；不同应用互不影响。
-3. 解析目标渠道（按密钥白名单校验）并加载邮件渠道引用的共享发信配置；合并为完整的 SMTP 运行时配置。
+3. 解析目标渠道（按密钥白名单校验）：邮件渠道加载共享发信配置并合并为完整的 SMTP 运行时配置；IM 推送桥在投递前校验共享出站白名单并构造不超过 4000 UTF-16 字符的纯文本请求。
 4. 在一个事务中写入 `processing` 通知和 `pending` 投递记录；发送密钥请求同时记录所属 `application_id`，管理员密钥或 Web 会话请求不归属应用。
 5. 并发调用各渠道，受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 和 `NOTIFY_DISPATCH_TIMEOUT` 限制。
 6. 写回各投递结果并追加投递尝试记录，汇总通知状态为 `success` / `partial` / `failed`。
@@ -197,7 +198,7 @@ notify-hub/
 
 ## 渠道配置
 
-渠道对象包含 `id`、`name`、`type`、`enabled`、`config`、`created_at`、`updated_at`。`type` 支持 `webhook`、`email`、`log`，创建后不可修改类型。
+渠道对象包含 `id`、`name`、`type`、`enabled`、`config`、`created_at`、`updated_at`。`type` 支持 `webhook`、`email`、`im_push_bridge`、`log`，创建后不可修改类型。
 
 ### Webhook
 
@@ -222,6 +223,30 @@ notify-hub/
 - 默认拒绝私网、CGNAT、回环、链路本地、文档/基准测试/保留和组播地址。需要访问内网 Webhook 时，把目标主机、IP 或 CIDR 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`；配置后只允许列表内主机
 
 未配置白名单时，DNS 解析和拨号阶段都会检查目标 IP，并直接拨号到校验后的公网地址，降低 DNS rebinding 风险。渠道配置中的 `headers` 在 API 响应中会被替换为 `***`，更新时省略或原样回传 `***` 即可保留旧值。
+
+### IM 推送桥（im_push_bridge）
+
+用于对接 [`feilewu/useful-tools` 的 DSH `im-push-bridge` 插件](https://github.com/feilewu/useful-tools/tree/main/dsh/plugins/im-push-bridge)，把通知以纯文本推送到已接入 DSH-IM 的聊天（例如微信）。上游插件负责管理机器人、目标聊天（通过插件配置的 `chatKey` / `match` 确定）和 IM 平台连接；notify-hub 只调用其发送接口。
+
+```json
+{
+  "name": "ops-im",
+  "type": "im_push_bridge",
+  "config": {
+    "url": "http://127.0.0.1:3179/api/dsh-im-push/send",
+    "secret": "at-least-16-characters",
+    "timeout_seconds": 10
+  }
+}
+```
+
+- `url` 必填，填写上游桥的**完整发送端点**（默认 `http://127.0.0.1:3179/api/dsh-im-push/send`，上游 `path` 可配置）；仅支持 `http`/`https`，禁止在 URL 中携带用户信息
+- `secret` 必填，至少 16 个字符，通过 `x-push-secret` 请求头发送；API 响应中显示为 `***`，更新时省略或原样回传 `***` 保留旧密钥；数据库使用 `NOTIFY_SECRET_KEY` 加密存储
+- `timeout_seconds` 可选，默认 `10`，范围 1-120
+- 请求体为 `{"text":"<标题>\n<正文>"}`；仅发送纯文本，按 JS UTF-16 长度最多 4000 字符，超出时该渠道投递失败而不会截断
+- 上游返回 HTTP 2xx 视为成功；显式 `sent=false` 或非 `confirmed` 的 `status` 视为失败，非 2xx 会记录最多 512 字节响应片段作为错误（不输出密钥）
+- 禁止跟随重定向，避免 `x-push-secret` 被转发到其他地址
+- 与 Webhook 共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 出站白名单策略：默认拒绝回环/私网地址，若桥接服务运行在本机或内网，需要把对应主机或 IP（如 `127.0.0.1`、`host.docker.internal`）加入白名单；同时确认容器网络能够访问该地址且上游桥允许来源（默认仅回环，容器跨主机访问时可能需要在上游配置 `allowRemote` 并做好网络隔离）
 
 ### 发信配置（共享 SMTP）
 
@@ -315,7 +340,7 @@ notify-hub/
 | `NOTIFY_MAX_CONCURRENT_DELIVERIES` | `64` | 所有通知共用的最大并发出站投递数，范围 1-4096 |
 | `NOTIFY_RETENTION_DAYS` | `30` | 通知与投递记录保留天数，每天清理一次；`0` 关闭清理 |
 | `NOTIFY_AUTH_FAILURE_LIMIT` | `10` | 同一客户端 IP 每分钟允许的鉴权失败次数，超过后返回 `429`；`0` 关闭 |
-| `NOTIFY_WEBHOOK_ALLOWED_HOSTS` | 空 | Webhook 出站白名单，支持精确主机、`*.example.com`、IP、CIDR；留空时允许公网目标并拒绝私网、CGNAT、回环、链路本地及其他保留地址 |
+| `NOTIFY_WEBHOOK_ALLOWED_HOSTS` | 空 | Webhook / IM 推送桥出站白名单，支持精确主机、`*.example.com`、IP、CIDR；留空时允许公网目标并拒绝私网、CGNAT、回环、链路本地及其他保留地址 |
 
 > **升级提示**：默认保留 30 天通知和投递记录。首次升级到启用保留策略的版本时，30 天前的记录会被清理；如需保留全部历史数据，请在升级前设置 `NOTIFY_RETENTION_DAYS=0`。
 
@@ -367,7 +392,7 @@ CI 配置位于 `.github/workflows/ci.yml`：push 和 PR 会运行 `gofmt`、`go
 
 - 使用独立项目名 `notify-hub-e2e`、随机宿主机端口和临时数据目录，不影响正在运行的 `notify-hub`
 - 启动隔离的容器、Mock Webhook 和 Mock SMTP 服务
-- 验证鉴权、应用管理（创建/重命名/启停）、发送密钥归属/使用统计/轮换（创建/列表/权限/吊销/过期）、可用渠道查询、按应用作用域幂等、必填渠道校验、渠道 CRUD、多渠道投递、Webhook/邮件实际投递、通知筛选/导出/删除、投递尝试历史与失败渠道手动重试、分页和请求限制
+- 验证鉴权、应用管理（创建/重命名/启停）、发送密钥归属/使用统计/轮换（创建/列表/权限/吊销/过期）、可用渠道查询、按应用作用域幂等、必填渠道校验、渠道 CRUD、多渠道投递、Webhook/邮件/IM 推送桥实际投递、通知筛选/导出/删除、投递尝试历史与失败渠道手动重试、分页和请求限制
 - 结束后自动删除测试容器和临时目录
 
 ```bash

@@ -47,7 +47,7 @@ image: ghcr.io/fei-ai-hub/notify-hub:v0.9.1
 
 ### 渠道配置加密密钥
 
-`NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE` 必须是 32 字节密钥（64 位十六进制或 base64），用于 AES-256-GCM 加密 SQLite 中的渠道配置（包括 SMTP 密码、Webhook 鉴权头）。
+`NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE` 必须是 32 字节密钥（64 位十六进制或 base64），用于 AES-256-GCM 加密 SQLite 中的渠道配置（包括 SMTP 密码、Webhook 鉴权头、IM 推送桥密钥）。
 
 ```dotenv
 # 生成：openssl rand -hex 32
@@ -67,6 +67,12 @@ NOTIFY_SECRET_KEY=<64 位十六进制密钥>
 - 每个邮件渠道只保存收件人列表 `to`，可单独启停、单独作为发送目标，并分别产生投递记录。
 - 升级时旧版本内联 SMTP 的邮件渠道会自动迁移：创建共享发信配置（相同配置去重），原渠道保留 ID/名称并改为引用该发信配置；旧明文和旧配置在迁移清理阶段清除。
 - 发信配置密码使用 AES-256-GCM 加密保存，API 响应隐藏为 `***`；修改发信配置立即影响所有引用渠道，仍被引用的发信配置禁止删除。
+
+### Webhook 与 IM 推送桥出站策略
+
+- Webhook 与 IM 推送桥共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 出站白名单（精确主机、`*.example.com`、IP 或 CIDR，逗号分隔）；未配置时只允许公网目标，私网、CGNAT、回环、链路本地和其他保留地址在配置校验及拨号阶段都会被拒绝。
+- IM 推送桥 `secret` 以 AES-256-GCM 加密落库，API 响应显示为 `***`，PATCH 省略或回传 `***` 保留旧密钥。推送桥不跟随重定向，避免鉴权头泄露。
+- 若 IM 推送桥运行在本机或内网，例如 `http://127.0.0.1:3179/api/dsh-im-push/send`，除把对应主机/IP 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 外，还需确认容器能访问该地址，并按上游插件文档配置 `chatKey` / `match`（必要时仅对可信内网开启 `allowRemote`）。
 
 ### 管理员密钥管理
 
@@ -269,7 +275,9 @@ curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
 | 容器无法写数据库 | bind mount 目录属主/权限错误；不要改成命名卷绕过 |
 | 渠道查询报解密失败 | `NOTIFY_SECRET_KEY` 与数据库加密时使用的密钥不一致；恢复原密钥，不要覆盖数据库 |
 | 升级后启动提示 `decrypt existing channel config` | 使用了错误的 `NOTIFY_SECRET_KEY`；恢复原密钥后再启动 |
-| Webhook 返回私网地址被拒绝 | 如确需访问内网，把目标主机/IP/CIDR 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` |
+| Webhook / IM 推送桥返回私网地址被拒绝 | 如确需访问内网或本机桥，把目标主机/IP/CIDR 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`（例如本机桥使用 `127.0.0.1`），并确认容器到目标网络可达 |
+| IM 推送桥投递报 `exceeds bridge limit 4000` | 「标题 + 换行 + 正文」超过上游 4000 个 UTF-16 字符上限，缩短通知内容；该渠道失败不会截断或影响其他渠道 |
+| IM 推送桥返回 `not-configured` / `403 forbidden` | 检查上游桥配置：`secret` 至少 16 字符；跨容器/非回环来源按上游插件说明确认 `allowRemote` 与网络隔离 |
 | 指标 401 | `/metrics` 只接受管理员密钥或管理员会话，发送密钥无效 |
 | Web 登录提示需要修改密码 | 首次登录或通过环境变量重置了密码，先修改密码再进入管理台 |
 | 忘记 Web 登录密码 | 在 `.env` 设置新的 `NOTIFY_ADMIN_PASSWORD`（至少 12 字符）并重启容器，登录后按提示修改 |

@@ -905,6 +905,11 @@ textarea:disabled {
   color: #475569;
 }
 
+.badge-type.type-im_push_bridge {
+  background: #dcfce7;
+  color: #15803d;
+}
+
 /* Channel picker */
 
 .channel-picker {

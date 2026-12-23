@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """End-to-end tests for notify-hub.
 
-The script starts an isolated Docker Compose project and two mock services on
-the host: a webhook receiver and an SMTP server. It then exercises the public
-HTTP API and verifies that webhook and email deliveries really reached the
-mocks.
+The script starts an isolated Docker Compose project and mock services on
+the host: a webhook receiver, an IM push bridge and an SMTP server. It then
+exercises the public HTTP API and verifies that webhook, IM push bridge and
+email deliveries really reached the mocks.
 
 Requirements:
     - Docker Engine with Docker Compose v2
@@ -41,6 +41,7 @@ from socketserver import StreamRequestHandler, ThreadingTCPServer
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = "notify-hub-e2e"
 IMAGE = "notify-hub:e2e"
+IM_PUSH_SECRET = "e2e-bridge-secret-0123"
 
 PROXY_VARS = (
     "http_proxy",
@@ -76,6 +77,41 @@ class WebhookHandler(BaseHTTPRequestHandler):
             payload = b'{"ok":true}'
             self.send_response(202)
 
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, _format, *args):
+        pass
+
+
+class IMPushBridgeHandler(BaseHTTPRequestHandler):
+    server_version = "notify-hub-e2e-im-push-bridge"
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length)
+        headers = {name.lower(): value for name, value in self.headers.items()}
+        record = {
+            "method": self.command,
+            "path": self.path,
+            "headers": headers,
+            "body": body.decode("utf-8", "replace"),
+        }
+        with open(self.server.log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+        if (
+            self.path == "/api/dsh-im-push/send"
+            and headers.get("x-push-secret") == self.server.secret
+        ):
+            status = 200
+            payload = b'{"status":"confirmed","sent":true,"botId":"bot","targetId":"chat"}'
+        else:
+            status = 403
+            payload = b'{"error":{"code":"forbidden","message":"invalid path or secret"}}'
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
@@ -151,6 +187,11 @@ class Mocks:
         self.httpd.daemon_threads = True
         self.httpd.log_path = str(self.log_dir / "webhook.jsonl")
 
+        self.im_push_httpd = ThreadingHTTPServer(("0.0.0.0", 0), IMPushBridgeHandler)
+        self.im_push_httpd.daemon_threads = True
+        self.im_push_httpd.log_path = str(self.log_dir / "im_push.jsonl")
+        self.im_push_httpd.secret = IM_PUSH_SECRET
+
         self.smtpd = ThreadingTCPServer(("0.0.0.0", 0), SMTPHandler)
         self.smtpd.daemon_threads = True
         self.smtpd.allow_reuse_address = True
@@ -163,17 +204,21 @@ class Mocks:
         return self.httpd.server_address[1]
 
     @property
+    def im_push_port(self):
+        return self.im_push_httpd.server_address[1]
+
+    @property
     def smtp_port(self):
         return self.smtpd.server_address[1]
 
     def start(self):
-        for server in (self.httpd, self.smtpd):
+        for server in (self.httpd, self.im_push_httpd, self.smtpd):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             self.threads.append(thread)
 
     def stop(self):
-        for server in (self.httpd, self.smtpd):
+        for server in (self.httpd, self.im_push_httpd, self.smtpd):
             server.shutdown()
             server.server_close()
 
@@ -612,6 +657,54 @@ class Suite:
             f"{body}",
         )
 
+        status, _, _ = self.create_channel(
+            f"bad-im-push-{self.suffix}",
+            "im_push_bridge",
+            {
+                "url": f"http://{mock_host}:{self.mocks.im_push_port}/api/dsh-im-push/send",
+                "secret": "too-short",
+            },
+        )
+        self.check("IM 推送桥密钥过短返回 400", status == 400, str(status))
+
+        status, _, body = self.create_channel(
+            f"im-push-{self.suffix}",
+            "im_push_bridge",
+            {
+                "url": f"http://{mock_host}:{self.mocks.im_push_port}/api/dsh-im-push/send",
+                "secret": IM_PUSH_SECRET,
+                "timeout_seconds": 5,
+            },
+        )
+        self.check(
+            "创建 IM 推送桥渠道返回 201 且隐藏密钥",
+            status == 201
+            and body.get("type") == "im_push_bridge"
+            and body.get("config", {}).get("secret") == "***"
+            and body.get("config", {}).get("url")
+            == f"http://{mock_host}:{self.mocks.im_push_port}/api/dsh-im-push/send",
+            f"{status} {body}",
+        )
+        im_push_id = body.get("id") if isinstance(body, dict) else None
+
+        status, _, body = self.client.request(
+            "PATCH",
+            f"/api/v1/channels/{im_push_id}",
+            {
+                "config": {
+                    "url": f"http://{mock_host}:{self.mocks.im_push_port}/api/dsh-im-push/send",
+                    "timeout_seconds": 6,
+                }
+            },
+        )
+        self.check(
+            "IM 推送桥更新省略 secret 保留旧密钥",
+            status == 200
+            and body.get("config", {}).get("secret") == "***"
+            and body.get("config", {}).get("timeout_seconds") == 6,
+            f"{status} {body}",
+        )
+
         status, _, body = self.client.request(
             "DELETE", f"/api/v1/senders/{email_sender_id}"
         )
@@ -645,7 +738,7 @@ class Suite:
         status, _, body = self.client.request("GET", "/api/v1/channels")
         self.check(
             "渠道列表包含已创建渠道",
-            status == 200 and len(body.get("items", [])) >= 4,
+            status == 200 and len(body.get("items", [])) >= 5,
             f"{status} {body}",
         )
 
@@ -694,6 +787,56 @@ class Suite:
         )
         notification_id = body.get("id") if isinstance(body, dict) else None
 
+        # 3.1 IM push bridge delivery: updated config preserved the old secret.
+        bridge_title = f"IM 推送-{self.suffix}"
+        bridge_content = "通过 IM 推送桥发送的测试内容"
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/notifications",
+            {
+                "title": bridge_title,
+                "content": bridge_content,
+                "channels": [im_push_id],
+            },
+        )
+        bridge_deliveries = (
+            body.get("deliveries", []) if isinstance(body, dict) else []
+        )
+        self.check(
+            "IM 推送桥通知投递成功",
+            status == 201
+            and body.get("status") == "success"
+            and len(bridge_deliveries) == 1
+            and bridge_deliveries[0].get("channel_type") == "im_push_bridge"
+            and bridge_deliveries[0].get("status") == "success"
+            and bridge_deliveries[0].get("channel_config", {}).get("secret") == "***",
+            f"{status} {body}",
+        )
+        bridge_records = read_jsonl(self.mock_dir / "im_push.jsonl")
+        self.check(
+            "Mock IM 推送桥收到 1 次请求",
+            len(bridge_records) == 1,
+            f"{bridge_records}",
+        )
+        if bridge_records:
+            record = bridge_records[0]
+            self.check(
+                "IM 推送桥请求方法、路径与密钥正确",
+                record.get("method") == "POST"
+                and record.get("path") == "/api/dsh-im-push/send"
+                and record.get("headers", {}).get("x-push-secret") == IM_PUSH_SECRET,
+                f"{record}",
+            )
+            try:
+                bridge_payload = json.loads(record.get("body", "{}"))
+            except json.JSONDecodeError:
+                bridge_payload = None
+            self.check(
+                "IM 推送桥载荷仅包含标题与正文文本",
+                bridge_payload == {"text": f"{bridge_title}\n{bridge_content}"},
+                f"{bridge_payload}",
+            )
+
         # 3.5 Send-only key permissions and idempotency payload binding.
         status, _, body = self.client.request(
             "POST",
@@ -724,6 +867,7 @@ class Suite:
             f"webhook-renamed-{self.suffix}",
             f"webhook-fail-{self.suffix}",
             f"email-{self.suffix}",
+            f"im-push-{self.suffix}",
         }
         self.check(
             "发送密钥可查询当前可用渠道",

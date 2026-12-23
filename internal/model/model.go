@@ -9,15 +9,16 @@ import (
 type ChannelType string
 
 const (
-	ChannelTypeWebhook ChannelType = "webhook"
-	ChannelTypeEmail   ChannelType = "email"
-	ChannelTypeLog     ChannelType = "log"
+	ChannelTypeWebhook      ChannelType = "webhook"
+	ChannelTypeEmail        ChannelType = "email"
+	ChannelTypeLog          ChannelType = "log"
+	ChannelTypeIMPushBridge ChannelType = "im_push_bridge"
 )
 
 // Valid reports whether the channel type is supported.
 func (t ChannelType) Valid() bool {
 	switch t {
-	case ChannelTypeWebhook, ChannelTypeEmail, ChannelTypeLog:
+	case ChannelTypeWebhook, ChannelTypeEmail, ChannelTypeLog, ChannelTypeIMPushBridge:
 		return true
 	default:
 		return false

@@ -400,9 +400,9 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 }
 ```
 
-`type` 支持 `webhook`、`email`、`log`。配置字段见 [README](../README.md#渠道配置)。邮件渠道的 `config` 只包含 `sender_id` 和 `to`；SMTP 账号与密码存放在独立发信配置中。
+`type` 支持 `webhook`、`email`、`im_push_bridge`、`log`。配置字段见 [README](../README.md#渠道配置)。邮件渠道的 `config` 只包含 `sender_id` 和 `to`；SMTP 账号与密码存放在独立发信配置中。
 
-响应中的 `config` 会隐藏敏感值：Webhook `headers` 的所有值显示为 `***`；发信配置的 `password` 显示为 `***`。其他字段原样返回。数据库中的渠道配置与发信配置使用 `NOTIFY_SECRET_KEY` 提供的密钥进行 AES-256-GCM 加密存储。
+响应中的 `config` 会隐藏敏感值：Webhook `headers` 的所有值显示为 `***`；发信配置的 `password` 显示为 `***`；IM 推送桥的 `secret` 显示为 `***`。其他字段原样返回。数据库中的渠道配置与发信配置使用 `NOTIFY_SECRET_KEY` 提供的密钥进行 AES-256-GCM 加密存储。
 
 ### `GET /channels`
 
@@ -429,6 +429,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 - `config` 必填，按渠道类型校验；渠道配置内的未知字段同样返回 `400`
 - Webhook 自定义 `headers` 会校验名称和值，并禁止覆盖 `Host`、`Content-Length` 等客户端管理的头
 - 配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 后，Webhook URL 的主机必须在白名单内，否则创建/更新返回 `400`
+- IM 推送桥 `config` 为 `{"url":"<完整 /send 端点>","secret":"<至少 16 字符>","timeout_seconds":10}`：`url` 必须为不含用户信息的 `http`/`https` 地址，`timeout_seconds` 可选且范围 1-120；其主机与 Webhook 共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 白名单策略，默认拒绝回环/私网目标
 - 邮件渠道 `config` 为 `{"sender_id":"...","to":["..."]}`：`sender_id` 必须引用已存在的发信配置，`to` 至少包含一个合法收件地址；多个收件人属于同一渠道
 - 邮件渠道禁止内联 SMTP 字段；旧版本内联配置会在升级启动时自动迁移为共享发信配置
 
@@ -452,6 +453,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 
 - 修改 `config` 时按原渠道类型重新校验
 - Webhook 敏感字段保留旧值：省略 `headers`，或把值原样回传 `***`；其他字段按整体替换处理
+- IM 推送桥 `secret` 为只写字段：省略或原样回传 `***` 保留旧密钥，传入新值则替换；其他字段按整体替换处理
 - 邮件渠道修改 `config` 时按整体替换 `sender_id` / `to`，并校验发信配置存在
 - 试图修改 `type` 返回 `400`
 - 成功返回更新后的渠道对象
@@ -509,7 +511,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 - `partial`：部分渠道成功
 - `failed`：全部渠道失败
 
-投递记录 `status` 为 `pending`、`success` 或 `failed`，失败时包含 `error`。`attempts` 记录该投递的尝试历史，按 `attempt` 升序排列（从 1 开始）：`attempt` 为序号，`status` 为 `success` 或 `failed`，`error` 为失败原因（成功时省略），`started_at` / `finished_at` 为本次尝试的开始/结束时间；升级前已有的投递记录会回填为第 1 次尝试。`channel_config` 是投递时的脱敏配置快照，渠道后续修改或删除后仍可追溯当时的 URL、收件人等目标信息；邮件渠道快照包含解析后的 SMTP 主机、发件人、收件人和脱敏密码 `***`。使用发送密钥调用 `POST /notifications` 时，`deliveries` 中不包含 `channel_config`；管理员密钥始终可见。
+投递记录 `status` 为 `pending`、`success` 或 `failed`，失败时包含 `error`。`attempts` 记录该投递的尝试历史，按 `attempt` 升序排列（从 1 开始）：`attempt` 为序号，`status` 为 `success` 或 `failed`，`error` 为失败原因（成功时省略），`started_at` / `finished_at` 为本次尝试的开始/结束时间；升级前已有的投递记录会回填为第 1 次尝试。`channel_config` 是投递时的脱敏配置快照，渠道后续修改或删除后仍可追溯当时的 URL、收件人等目标信息；邮件渠道快照包含解析后的 SMTP 主机、发件人、收件人和脱敏密码 `***`，IM 推送桥快照中的 `secret` 同样脱敏为 `***`。使用发送密钥调用 `POST /notifications` 时，`deliveries` 中不包含 `channel_config`；管理员密钥始终可见。
 
 服务启动时会收尾上次进程遗留的 `processing` 通知，并修复任何仍包含 `pending` 投递的通知：`pending` 投递标记为 `failed` 并写入中断原因并同步补记/更新失败尝试，通知状态根据已完成的投递重新汇总为 `success` / `partial` / `failed`。这些记录不会自动重新投递。
 
@@ -560,6 +562,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 - 指定已禁用或不存在的渠道返回 `400`
 - 必须显式指定至少一个可用渠道，不会隐式广播到全部渠道
 - 发送密钥配置了允许渠道限制时（`allowed_channels`），只能使用允许且已启用的渠道；未授权渠道返回 `403`，可先调用 `GET /send/channels` 查询当前密钥可用渠道
+- 目标包含 `im_push_bridge` 渠道时，投递文本为「标题 + 换行 + 正文」，按 JS UTF-16 长度最多 4000 字符；超限只会使该渠道投递失败（仍返回 `201`，对应 `delivery.status=failed`），不会截断或影响其他渠道
 - 使用发送密钥创建的通知自动保存该密钥的 `application_id`，响应中包含 `application_id` 和 `application_name`；管理员密钥或 Web 会话发送的通知不归属应用
 
 请求会等待投递完成，返回 `201 Created` 和最终通知对象，`Location` 指向通知详情。渠道投递并发执行，整体受 `NOTIFY_DISPATCH_TIMEOUT` 限制；所有通知共用的并发出站投递数受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 限制。

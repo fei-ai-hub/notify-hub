@@ -14,7 +14,7 @@ internal/config      环境变量解析与启动校验
 internal/auth        Web 登录凭据（bcrypt）、首次改密与密码策略
 internal/session     浏览器会话与 CSRF token（内存）
 internal/httpapi     Gin 路由、鉴权、限流、请求体限制、指标中间件
-internal/channel     Webhook / SMTP / 日志渠道、共享发信配置校验与 SSRF 策略
+internal/channel     Webhook / SMTP / IM 推送桥 / 日志渠道、共享发信配置校验与 SSRF 策略
 internal/service     应用治理与密钥归属、通知编排、发信配置解析、按作用域幂等、并发投递、手动重试、保留清理
 internal/store       SQLite 连接、迁移（含旧内联邮件渠道迁移、应用与 API 密钥、012-014 迁移）、查询、恢复与加密存储
 internal/secure      AES-256-GCM 加密（渠道配置密钥）
@@ -30,7 +30,7 @@ web/                 内嵌 Web 管理台（HTML/CSS/JS，编译进二进制）
 1. 校验标题、内容、严重级别、metadata、必填的渠道列表（至少一个）和幂等键。
 2. 如果带 `Idempotency-Key`，按应用作用域（发送密钥为所属应用，管理员/Web 会话为空作用域）查已有记录；内容指纹一致则直接返回，不一致返回 `409`。
 3. 解析目标渠道：按显式 ID/名称查找并校验启用状态；发送密钥受各自的 `allowed_channels` 限制。`GET /send/channels` 复用同一白名单/启用过滤规则列出当前密钥可用渠道。
-4. 解析邮件渠道的共享发信配置：邮件渠道只保存 `sender_id` 和收件人 `to`，投递前加载发信配置并合并为完整 SMTP 运行时配置，再生成脱敏投递快照。
+4. 解析邮件渠道的共享发信配置：邮件渠道只保存 `sender_id` 和收件人 `to`，投递前加载发信配置并合并为完整 SMTP 运行时配置，再生成脱敏投递快照。其他渠道（含 IM 推送桥）直接使用已保存的加密配置；IM 推送桥发送前再次校验共享出站白名单，并按纯文本 4000 字符上限构造请求。
 5. 在一个事务中写入 `processing` 通知和 `pending` 投递记录；使用发送密钥创建的通知同时写入所属应用的 `application_id`，管理员密钥或 Web 会话创建的通知不归属应用。应用停用时其发送密钥在鉴权阶段即返回 `401`，不进入发送流程。
 6. 并发调用各渠道，受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 限制，整体受 `NOTIFY_DISPATCH_TIMEOUT` 限制。
 7. 每个投递结果写回 `success` / `failed`，并在同一事务中向 `delivery_attempts` 追加一次尝试记录；最后汇总通知状态：
@@ -91,9 +91,9 @@ pending -> success
 - 请求体：`/api/v1` 限制 1 MiB，并拒绝未知 JSON 字段。
 - 发送授权：`POST /notifications` 的 `channels` 必填且必须显式指定至少一个渠道，不会隐式广播；`GET /send/channels` 只返回当前密钥可投递的启用渠道（`id`/`name`/`type`，不含配置），发送密钥受各自的 `allowed_channels` 限制。
 - 代理：只有配置 `NOTIFY_TRUSTED_PROXIES` 时才信任 `X-Forwarded-For`。
-- SSRF：Webhook 默认只允许公网目标。配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 后，只允许列表中的主机、域名、IP 或 CIDR，并允许这些目标访问内网。未配置白名单时，DNS 解析和拨号阶段都会拒绝私网、CGNAT、回环、链路本地、文档/基准测试/保留和组播地址，拨号直接使用校验后的 IP，降低 DNS rebinding 风险。
+- SSRF：Webhook 与 IM 推送桥默认只允许公网目标。配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 后，只允许列表中的主机、域名、IP 或 CIDR，并允许这些目标访问内网。未配置白名单时，DNS 解析和拨号阶段都会拒绝私网、CGNAT、回环、链路本地、文档/基准测试/保留和组播地址，拨号直接使用校验后的 IP，降低 DNS rebinding 风险。IM 推送桥禁止重定向，避免 `x-push-secret` 被转发；发送错误只记录最多 512 字节响应片段并脱敏其中可能出现的密钥。
 - 渠道删除：与手动重试互斥串行；任一关联通知处于 `processing` 或存在 `pending` 投递时拒绝删除（`409 notification_processing`）。通过检查后在同一事务中删除所有包含该渠道投递记录的通知，并级联删除这些通知的全部投递/尝试记录；不涉及该渠道的通知保留，相关幂等键随通知记录释放。
-- 渠道密钥：API 响应中隐藏发信配置密码和 Webhook 头值；数据库中的发信配置与渠道配置使用 AES-256-GCM 加密存储，密钥来自 `NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE`。旧版本遗留的明文渠道配置在启动时自动加密迁移，旧内联 SMTP 邮件渠道自动迁移为共享发信配置（相同 SMTP 配置去重），仍被渠道引用的发信配置禁止删除；启动时还会校验现有密文与当前密钥匹配。通知导出（CSV/JSON）不包含 `channel_config` 快照，尝试记录也不包含密钥或配置密文。
+- 渠道密钥：API 响应中隐藏发信配置密码、Webhook 头值和 IM 推送桥 `secret`；数据库中的发信配置与渠道配置使用 AES-256-GCM 加密存储，密钥来自 `NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE`。旧版本遗留的明文渠道配置在启动时自动加密迁移，旧内联 SMTP 邮件渠道自动迁移为共享发信配置（相同 SMTP 配置去重），仍被渠道引用的发信配置禁止删除；启动时还会校验现有密文与当前密钥匹配。通知导出（CSV/JSON）不包含 `channel_config` 快照，尝试记录也不包含密钥或配置密文。
 - 迁移清理：SQLite 启用 `secure_delete`；首次加密迁移或清理标记缺失时执行 `VACUUM` 与 `PRAGMA wal_checkpoint(TRUNCATE)`，清除主库、空闲页和 WAL 中的旧明文残留，并在 `storage_meta` 记录一次性清理标记。
 
 ## 7. 指标与健康检查
@@ -114,5 +114,6 @@ pending -> success
 ## 9. 已知取舍
 
 - 同步发送和同步手动重试：请求等待所有渠道完成；未实现后台自动重试、异步队列或死信队列，失败渠道由管理员在通知详情中手动重试。
+- IM 推送桥只发送纯文本（标题 + 正文最多 4000 个 UTF-16 字符），目标聊天和 IM 平台连接由上游 DSH `im-push-bridge` 插件维护；超长文本不会截断，该渠道投递会失败。
 - 单进程内存限流，多副本需要外部共享限流。
 - 渠道配置使用应用层加密落库，加密密钥必须与数据库分开保管；发送密钥通过应用归属支持应用内多密钥和手动轮换；管理员密钥不归属应用；应用不可删除但可停用；`Idempotency-Key` 按应用作用域隔离（管理员/会话为空作用域）；升级前和管理员/会话创建的通知不归属应用；旧版本程序可读取既有密钥并发送/删除，但新建密钥会因缺少 `application_id` 失败，迁移 012-014 后旧版本也不感知应用停用、作用域幂等和尝试记录，完整回滚需同时恢复升级前备份（详见运维文档）。

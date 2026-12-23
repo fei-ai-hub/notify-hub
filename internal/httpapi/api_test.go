@@ -591,6 +591,66 @@ func TestChannelSecretsAreRedactedAndPreserved(t *testing.T) {
 	if storedHook.Headers["Authorization"] != "Bearer token" || storedHook.Headers["X-Env"] != "staging" {
 		t.Fatalf("stored headers = %+v", storedHook.Headers)
 	}
+
+	// IM push bridge secrets are write-only too.
+	const bridgeSecret = "bridge-secret-0123456789"
+	resp, data = api.do(http.MethodPost, "/api/v1/channels", map[string]any{
+		"name": "im-push",
+		"type": "im_push_bridge",
+		"config": map[string]any{
+			"url":             "https://bridge.example.com/api/dsh-im-push/send",
+			"secret":          bridgeSecret,
+			"timeout_seconds": 5,
+		},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create im push bridge channel status = %d, body = %s", resp.StatusCode, data)
+	}
+	var bridgeChannel struct {
+		ID     string `json:"id"`
+		Config struct {
+			URL    string `json:"url"`
+			Secret string `json:"secret"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(data, &bridgeChannel); err != nil {
+		t.Fatalf("decode im push bridge channel: %v", err)
+	}
+	if bridgeChannel.Config.Secret != channel.RedactedValue {
+		t.Fatalf("im push bridge secret in response = %q, want %q", bridgeChannel.Config.Secret, channel.RedactedValue)
+	}
+
+	resp, data = api.do(http.MethodPatch, "/api/v1/channels/"+bridgeChannel.ID, map[string]any{
+		"config": map[string]any{
+			"url":             "https://bridge.example.com/api/dsh-im-push/send",
+			"secret":          channel.RedactedValue,
+			"timeout_seconds": 8,
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("patch im push bridge channel status = %d, body = %s", resp.StatusCode, data)
+	}
+	storedBridge, err := api.st.GetChannel(t.Context(), bridgeChannel.ID)
+	if err != nil {
+		t.Fatalf("get stored im push bridge: %v", err)
+	}
+	var storedBridgeConfig struct {
+		URL            string `json:"url"`
+		Secret         string `json:"secret"`
+		TimeoutSeconds int    `json:"timeout_seconds"`
+	}
+	if err := json.Unmarshal(storedBridge.Config, &storedBridgeConfig); err != nil {
+		t.Fatalf("decode stored im push bridge config: %v", err)
+	}
+	if storedBridgeConfig.URL != "https://bridge.example.com/api/dsh-im-push/send" {
+		t.Fatalf("stored im push bridge url = %q", storedBridgeConfig.URL)
+	}
+	if storedBridgeConfig.Secret != bridgeSecret {
+		t.Fatalf("stored im push bridge secret = %q, want original secret", storedBridgeConfig.Secret)
+	}
+	if storedBridgeConfig.TimeoutSeconds != 8 {
+		t.Fatalf("stored im push bridge timeout = %d, want 8", storedBridgeConfig.TimeoutSeconds)
+	}
 }
 
 func TestDeleteChannelRemovesAssociatedNotifications(t *testing.T) {

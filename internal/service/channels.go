@@ -68,7 +68,7 @@ func (s *Service) CreateChannel(ctx context.Context, in ChannelInput) (*model.Ch
 		return nil, err
 	}
 	if !in.Type.Valid() {
-		return nil, fmt.Errorf("%w: type must be webhook, email or log", ErrInvalidInput)
+		return nil, fmt.Errorf("%w: type must be webhook, email, log or im_push_bridge", ErrInvalidInput)
 	}
 	if len(in.Config) > maxChannelConfig {
 		return nil, fmt.Errorf("%w: channel config must be at most 256KB", ErrInvalidInput)
