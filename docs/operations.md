@@ -72,7 +72,7 @@ NOTIFY_SECRET_KEY=<64 位十六进制密钥>
 
 - Webhook 与 IM 推送桥共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 出站白名单（精确主机、`*.example.com`、IP 或 CIDR，逗号分隔）；未配置时只允许公网目标，私网、CGNAT、回环、链路本地和其他保留地址在配置校验及拨号阶段都会被拒绝。
 - IM 推送桥 `secret` 以 AES-256-GCM 加密落库，API 响应显示为 `***`，PATCH 省略或回传 `***` 保留旧密钥。推送桥不跟随重定向，避免鉴权头泄露。
-- 若 IM 推送桥运行在本机或内网，例如 `http://127.0.0.1:3179/api/dsh-im-push/send`，除把对应主机/IP 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 外，还需确认容器能访问该地址，并按上游插件文档配置 `chatKey` / `match`（必要时仅对可信内网开启 `allowRemote`）。
+- 若 IM 推送桥运行在本机或内网，例如 `http://127.0.0.1:3179/api/dsh-im-push/send`，除把对应主机/IP 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 外，还需确认容器能访问该地址；多个会话时在渠道配置中填写可选 `target` / `bot`（可从上游 `GET /api/dsh-im-push/chats` 获取），必要时仅对可信内网开启 `allowRemote`。
 
 ### 管理员密钥管理
 
@@ -296,6 +296,7 @@ curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
 | Webhook / IM 推送桥返回私网地址被拒绝 | 如确需访问内网或本机桥，把目标主机/IP/CIDR 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`（例如本机桥使用 `127.0.0.1`），并确认容器到目标网络可达 |
 | IM 推送桥投递报 `exceeds bridge limit 4000` | 「标题 + 换行 + 正文」超过上游 4000 个 UTF-16 字符上限，缩短通知内容；该渠道失败不会截断或影响其他渠道 |
 | IM 推送桥返回 `not-configured` / `403 forbidden` | 检查上游桥配置：`secret` 至少 16 字符；跨容器/非回环来源按上游插件说明确认 `allowRemote` 与网络隔离 |
+| IM 推送桥返回 `409 chat-ambiguous` | 上游存在多个会话，需给渠道配置 `target`（必要时同时配置 `bot`）；可从上游 `GET /api/dsh-im-push/chats` 获取会话标识 |
 | 指标 401 | `/metrics` 只接受管理员密钥或管理员会话，发送密钥无效 |
 | Web 登录提示需要修改密码 | 首次登录或通过环境变量重置了密码，先修改密码再进入管理台 |
 | 忘记 Web 登录密码 | 在 `.env` 设置新的 `NOTIFY_ADMIN_PASSWORD`（至少 12 字符）并重启容器，登录后按提示修改 |
