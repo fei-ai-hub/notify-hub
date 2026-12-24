@@ -540,10 +540,10 @@
       error: '',
     };
     renderModal();
-    window.requestAnimationFrame(() => {
+    {
       const name = byId('channel-name');
       if (name) name.focus();
-    });
+    }
   }
 
   function openSenderEditor(sender) {
@@ -561,10 +561,10 @@
       error: '',
     };
     renderModal();
-    window.requestAnimationFrame(() => {
+    {
       const name = byId('sender-name');
       if (name) name.focus();
-    });
+    }
   }
 
   function openSendKeyEditor(applicationId, sourceKey) {
@@ -587,10 +587,10 @@
       error: '',
     };
     renderModal();
-    window.requestAnimationFrame(() => {
+    {
       const name = byId('send-key-name');
       if (name) name.focus();
-    });
+    }
   }
 
   function openSendKeyRouteEditor(applicationId, key) {
@@ -613,10 +613,10 @@
       error: '',
     };
     renderModal();
-    window.requestAnimationFrame(() => {
+    {
       const routeSelect = byId('send-key-route-id');
       if (routeSelect) routeSelect.focus();
-    });
+    }
   }
 
   function openRouteEditor(applicationId, route) {
@@ -648,10 +648,10 @@
       error: '',
     };
     renderModal();
-    window.requestAnimationFrame(() => {
+    {
       const name = byId('route-name');
       if (name) name.focus();
-    });
+    }
   }
 
   function openNewSendKey(created, rotationSource) {
@@ -681,10 +681,10 @@
     state.routeEditor = null;
     state.adminKeyEditor = { error: '' };
     renderModal();
-    window.requestAnimationFrame(() => {
+    {
       const name = byId('admin-key-name');
       if (name) name.focus();
-    });
+    }
   }
 
   function openNewAdminKey(created) {
@@ -715,10 +715,10 @@
       error: '',
     };
     renderModal();
-    window.requestAnimationFrame(() => {
+    {
       const name = byId('application-name');
       if (name) name.focus();
-    });
+    }
   }
 
   function closeModal() {
