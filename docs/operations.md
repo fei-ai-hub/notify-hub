@@ -36,7 +36,7 @@ curl http://127.0.0.1:8080/readyz
 镜像 tag 写在 `compose.yaml` 中，例如：
 
 ```yaml
-image: ghcr.io/fei-ai-hub/notify-hub:v0.10.0
+image: ghcr.io/fei-ai-hub/notify-hub:v0.11.0
 ```
 
 不要使用 `latest`，也不要省略 tag。
