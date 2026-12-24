@@ -178,22 +178,33 @@ try {
   await page.locator('#channel-im-push-url').waitFor({ state: 'visible' });
   await page.fill('#channel-im-push-url', imPushURL);
   await page.fill('#channel-im-push-secret', 'browser-bridge-secret-0123');
+  await page.fill('#channel-im-push-target', 'bot-ops/tgt_ops');
+  await page.fill('#channel-im-push-bot', 'wechat-pf');
   await page.fill('#channel-im-push-timeout', '7');
   const imPushResponse = await submitAndWait('form[data-form="channel"]', 'POST', '/api/v1/channels', 201);
   const imPushChannel = await imPushResponse.json();
   assert.equal(imPushChannel.type, 'im_push_bridge');
   assert.equal(imPushChannel.config.secret, '***', 'secret must be redacted in channel response');
   assert.equal(imPushChannel.config.url, imPushURL);
+  assert.equal(imPushChannel.config.target, 'bot-ops/tgt_ops');
+  assert.equal(imPushChannel.config.bot, 'wechat-pf');
   await page.locator('#channel-modal-title').waitFor({ state: 'detached' });
   const imPushRow = () => page.locator('.table-card .data-table tbody tr', { hasText: imPushChannelName });
   await imPushRow().waitFor({ state: 'visible' });
-  assert.ok((await imPushRow().textContent()).includes(imPushURL), 'channel summary must show bridge URL');
+  const imPushSummary = await imPushRow().locator('.config-summary').textContent();
+  assert.ok(imPushSummary.includes(imPushURL), 'channel summary must show bridge URL');
+  assert.ok(imPushSummary.includes('target=bot-ops/tgt_ops'), 'channel summary must show target');
+  assert.ok(imPushSummary.includes('bot=wechat-pf'), 'channel summary must show bot');
   assert.match(await imPushRow().textContent(), /IM 推送桥/);
 
   await imPushRow().locator('button[data-action="edit-channel"]').click();
   await page.locator('#channel-modal-title').waitFor({ state: 'visible' });
   assert.equal(await page.inputValue('#channel-im-push-secret'), '', 'secret input must stay blank on edit');
   assert.match(await page.locator('#channel-im-push-secret').getAttribute('placeholder'), /留空保留原密钥/);
+  assert.equal(await page.inputValue('#channel-im-push-target'), 'bot-ops/tgt_ops');
+  assert.equal(await page.inputValue('#channel-im-push-bot'), 'wechat-pf');
+  await page.fill('#channel-im-push-target', 'tgt_new');
+  await page.fill('#channel-im-push-bot', '');
   await page.fill('#channel-im-push-timeout', '9');
   const imPushPatchResponse = await submitAndWait(
     'form[data-form="channel"]',
@@ -204,7 +215,13 @@ try {
   const imPushPatched = await imPushPatchResponse.json();
   assert.equal(imPushPatched.config.secret, '***');
   assert.equal(imPushPatched.config.timeout_seconds, 9);
+  assert.equal(imPushPatched.config.target, 'tgt_new');
+  assert.equal(imPushPatched.config.bot, undefined, 'cleared bot must be removed from config');
   await page.locator('#channel-modal-title').waitFor({ state: 'detached' });
+  await imPushRow().locator('.config-summary', { hasText: 'target=tgt_new' }).waitFor({ state: 'visible' });
+  const updatedSummary = await imPushRow().locator('.config-summary').textContent();
+  assert.ok(updatedSummary.includes('target=tgt_new'));
+  assert.ok(!updatedSummary.includes('bot='), 'cleared bot must disappear from summary');
 
   // 3. Applications: create app, create/rotate a send key, delete the old key
   // from the creation modal, disable/re-enable the app.
