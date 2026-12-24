@@ -228,7 +228,7 @@ notify-hub/
 
 ### IM 推送桥（im_push_bridge）
 
-用于对接 [`feilewu/useful-tools` 的 DSH `im-push-bridge` 插件](https://github.com/feilewu/useful-tools/tree/main/dsh/plugins/im-push-bridge)，把通知以纯文本推送到已接入 DSH-IM 的聊天（例如微信）。上游插件负责管理机器人、目标聊天（通过插件配置的 `chatKey` / `match` 确定）和 IM 平台连接；notify-hub 只调用其发送接口。
+用于对接 [`feilewu/useful-tools` 的 DSH `im-push-bridge` 插件](https://github.com/feilewu/useful-tools/tree/main/dsh/plugins/im-push-bridge)，把通知以纯文本推送到已接入 DSH-IM 的聊天（例如微信）。上游插件负责管理机器人和 IM 平台连接；发送目标由渠道配置的可选 `target` / `bot` 通过请求体指定，未配置时仅在上游恰好有一个可用会话时自动选择，多个会话会返回 `409 chat-ambiguous`。notify-hub 只调用其发送接口。
 
 ```json
 {
@@ -237,7 +237,9 @@ notify-hub/
   "config": {
     "url": "http://127.0.0.1:3179/api/dsh-im-push/send",
     "secret": "at-least-16-characters",
-    "timeout_seconds": 10
+    "timeout_seconds": 10,
+    "target": "tgt_xxx",
+    "bot": "wechat-pf"
   }
 }
 ```
@@ -245,7 +247,9 @@ notify-hub/
 - `url` 必填，填写上游桥的**完整发送端点**（默认 `http://127.0.0.1:3179/api/dsh-im-push/send`，上游 `path` 可配置）；仅支持 `http`/`https`，禁止在 URL 中携带用户信息
 - `secret` 必填，至少 16 个字符，通过 `x-push-secret` 请求头发送；API 响应中显示为 `***`，更新时省略或原样回传 `***` 保留旧密钥；数据库使用 `NOTIFY_SECRET_KEY` 加密存储
 - `timeout_seconds` 可选，默认 `10`，范围 1-120
-- 请求体为 `{"text":"<标题>\n<正文>"}`；仅发送纯文本，按 JS UTF-16 长度最多 4000 字符，超出时该渠道投递失败而不会截断
+- `target` 可选，目标会话 ID（`targetId` 或 `botId/targetId`）；去除首尾空白后为空视为未设置并从请求体省略，非空最多 256 个 Unicode 字符且不允许控制字符
+- `bot` 可选，机器人/账号 ID（`botId`），用于同名 `target` 去歧义；校验规则同 `target`
+- 请求体为 `{"text":"<标题>\n<正文>"}`，配置了非空 `target`/`bot` 时分别携带同名 JSON 字段；仅发送纯文本，按 JS UTF-16 长度最多 4000 字符，超出时该渠道投递失败而不会截断
 - 上游返回 HTTP 2xx 视为成功；显式 `sent=false` 或非 `confirmed` 的 `status` 视为失败，非 2xx 会记录最多 512 字节响应片段作为错误（不输出密钥）
 - 禁止跟随重定向，避免 `x-push-secret` 被转发到其他地址
 - 与 Webhook 共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 出站白名单策略：默认拒绝回环/私网地址，若桥接服务运行在本机或内网，需要把对应主机或 IP（如 `127.0.0.1`、`host.docker.internal`）加入白名单；同时确认容器网络能够访问该地址且上游桥允许来源（默认仅回环，容器跨主机访问时可能需要在上游配置 `allowRemote` 并做好网络隔离）
