@@ -66,7 +66,7 @@ make test-e2e-build # 从当前源码构建后运行 E2E
 - Web 管理台使用用户名密码登录（默认 `admin` / `notify-hub`，首次登录强制改密，新密码至少 12 字符），会话 Cookie 使用 HttpOnly + SameSite=Strict，非安全方法校验 `X-CSRF-Token`；API Key 继续用于 API 客户端。
 - 不在日志、错误响应、测试输出中打印密钥、邮件密码或 Webhook 鉴权头。
 - 渠道配置与共享发信配置（含 SMTP 密码、Webhook 鉴权头、IM 推送桥密钥）必须使用 `NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE` 提供的 32 字节密钥以 AES-256-GCM 加密后存入 SQLite；禁止回退到明文存储。密钥丢失后无法解密，需单独备份。
-- IM 推送桥渠道类型 `im_push_bridge`：配置 `url` 为上游 DSH `im-push-bridge` 的完整 `/send` 端点（http/https，禁止 userinfo）、只写敏感字段 `secret`（至少 16 字符，经 `x-push-secret` 发送，API 响应为 `***`，PATCH 省略或回传 `***` 保留原密钥）、可选 `timeout_seconds`（1-120，默认 10）。请求体为 `{"text":"<title>\n<content>"}`，按 UTF-16 最多 4000 字符，超限失败不截断；禁止重定向，仅 2xx 视为成功（显式 `sent=false` 或非 `confirmed` 状态失败），错误响应最多记录 512 字节且必须脱敏密钥；与 Webhook 共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 白名单策略。
+- IM 推送桥渠道类型 `im_push_bridge`：配置 `url` 为上游 DSH `im-push-bridge` 的完整 `/send` 端点（http/https，禁止 userinfo）、只写敏感字段 `secret`（至少 16 字符，经 `x-push-secret` 发送，API 响应为 `***`，PATCH 省略或回传 `***` 保留原密钥）、可选 `timeout_seconds`（1-120，默认 10）、可选 `alias`（推荐，上游 DSH `im-push-bridge` 配置的别名）以及高级覆盖项 `target`/`bot`。`alias`/`target`/`bot` 均去除首尾空白后为空省略，非空最多 256 个 Unicode 字符且禁止控制字符；Web 渠道表单默认只展示 `alias`，`target`/`bot` 位于默认折叠的高级覆盖区且新渠道默认留空。请求体为 `{"text":"<title>\n<content>"}`，按 UTF-16 最多 4000 字符，非空 `alias`/`target`/`bot` 随请求体发送（上游优先使用 `target`/`bot`，缺失部分从 `alias` 补齐），超限失败不截断；禁止重定向，仅 2xx 视为成功（显式 `sent=false` 或非 `confirmed` 状态失败），错误响应最多记录 512 字节且必须脱敏密钥；与 Webhook 共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 白名单策略。
 - 邮件 SMTP 发送端必须保存在共享发信配置中，邮件渠道只允许保存 `sender_id` 和收件人 `to`；禁止在邮件渠道内联 SMTP 字段，禁止删除仍被渠道引用的发信配置。
 - 发送通知必须显式提供非空 `channels`（至少一个渠道，禁止隐式广播）；`GET /send/channels` 仅返回当前密钥可投递的启用渠道（`id`/`name`/`type`，不含配置）。
 - Webhook 与 IM 推送桥默认拒绝私网、回环和链路本地目标；确需访问内网时显式配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`。
