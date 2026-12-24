@@ -601,6 +601,8 @@ func TestChannelSecretsAreRedactedAndPreserved(t *testing.T) {
 			"url":             "https://bridge.example.com/api/dsh-im-push/send",
 			"secret":          bridgeSecret,
 			"timeout_seconds": 5,
+			"target":          "bot-ops/tgt_old",
+			"bot":             "wechat-pf",
 		},
 	})
 	if resp.StatusCode != http.StatusCreated {
@@ -611,6 +613,8 @@ func TestChannelSecretsAreRedactedAndPreserved(t *testing.T) {
 		Config struct {
 			URL    string `json:"url"`
 			Secret string `json:"secret"`
+			Target string `json:"target"`
+			Bot    string `json:"bot"`
 		} `json:"config"`
 	}
 	if err := json.Unmarshal(data, &bridgeChannel); err != nil {
@@ -619,16 +623,36 @@ func TestChannelSecretsAreRedactedAndPreserved(t *testing.T) {
 	if bridgeChannel.Config.Secret != channel.RedactedValue {
 		t.Fatalf("im push bridge secret in response = %q, want %q", bridgeChannel.Config.Secret, channel.RedactedValue)
 	}
+	if bridgeChannel.Config.Target != "bot-ops/tgt_old" || bridgeChannel.Config.Bot != "wechat-pf" {
+		t.Fatalf("im push bridge route in response = target %q bot %q", bridgeChannel.Config.Target, bridgeChannel.Config.Bot)
+	}
 
 	resp, data = api.do(http.MethodPatch, "/api/v1/channels/"+bridgeChannel.ID, map[string]any{
 		"config": map[string]any{
 			"url":             "https://bridge.example.com/api/dsh-im-push/send",
 			"secret":          channel.RedactedValue,
 			"timeout_seconds": 8,
+			"target":          "tgt_new",
 		},
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("patch im push bridge channel status = %d, body = %s", resp.StatusCode, data)
+	}
+	var patchedBridge struct {
+		Config struct {
+			Secret string `json:"secret"`
+			Target string `json:"target"`
+			Bot    string `json:"bot"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(data, &patchedBridge); err != nil {
+		t.Fatalf("decode patched im push bridge channel: %v", err)
+	}
+	if patchedBridge.Config.Secret != channel.RedactedValue {
+		t.Fatalf("patched im push bridge secret in response = %q, want %q", patchedBridge.Config.Secret, channel.RedactedValue)
+	}
+	if patchedBridge.Config.Target != "tgt_new" || patchedBridge.Config.Bot != "" {
+		t.Fatalf("patched im push bridge route in response = target %q bot %q", patchedBridge.Config.Target, patchedBridge.Config.Bot)
 	}
 	storedBridge, err := api.st.GetChannel(t.Context(), bridgeChannel.ID)
 	if err != nil {
@@ -638,6 +662,8 @@ func TestChannelSecretsAreRedactedAndPreserved(t *testing.T) {
 		URL            string `json:"url"`
 		Secret         string `json:"secret"`
 		TimeoutSeconds int    `json:"timeout_seconds"`
+		Target         string `json:"target"`
+		Bot            string `json:"bot"`
 	}
 	if err := json.Unmarshal(storedBridge.Config, &storedBridgeConfig); err != nil {
 		t.Fatalf("decode stored im push bridge config: %v", err)
@@ -650,6 +676,33 @@ func TestChannelSecretsAreRedactedAndPreserved(t *testing.T) {
 	}
 	if storedBridgeConfig.TimeoutSeconds != 8 {
 		t.Fatalf("stored im push bridge timeout = %d, want 8", storedBridgeConfig.TimeoutSeconds)
+	}
+	if storedBridgeConfig.Target != "tgt_new" || storedBridgeConfig.Bot != "" {
+		t.Fatalf("stored im push bridge route = target %q bot %q", storedBridgeConfig.Target, storedBridgeConfig.Bot)
+	}
+
+	resp, data = api.do(http.MethodPatch, "/api/v1/channels/"+bridgeChannel.ID, map[string]any{
+		"config": map[string]any{
+			"url":             "https://bridge.example.com/api/dsh-im-push/send",
+			"timeout_seconds": 8,
+			"target":          "tgt_next",
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("patch im push bridge channel without secret status = %d, body = %s", resp.StatusCode, data)
+	}
+	storedBridge, err = api.st.GetChannel(t.Context(), bridgeChannel.ID)
+	if err != nil {
+		t.Fatalf("get stored im push bridge after second patch: %v", err)
+	}
+	if err := json.Unmarshal(storedBridge.Config, &storedBridgeConfig); err != nil {
+		t.Fatalf("decode stored im push bridge config after second patch: %v", err)
+	}
+	if storedBridgeConfig.Secret != bridgeSecret {
+		t.Fatalf("stored im push bridge secret after second patch = %q, want original secret", storedBridgeConfig.Secret)
+	}
+	if storedBridgeConfig.Target != "tgt_next" || storedBridgeConfig.Bot != "" {
+		t.Fatalf("stored im push bridge route after second patch = target %q bot %q", storedBridgeConfig.Target, storedBridgeConfig.Bot)
 	}
 }
 
