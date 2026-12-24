@@ -33,6 +33,7 @@ type imPushBridgeConfig struct {
 	URL            string `json:"url"`
 	Secret         string `json:"secret"`
 	TimeoutSeconds int    `json:"timeout_seconds"`
+	Alias          string `json:"alias"`
 	Target         string `json:"target"`
 	Bot            string `json:"bot"`
 
@@ -90,6 +91,10 @@ func parseIMPushBridgeConfig(raw json.RawMessage) (imPushBridgeConfig, error) {
 	if cfg.TimeoutSeconds < 1 || cfg.TimeoutSeconds > maxIMPushBridgeTimeoutSeconds {
 		return imPushBridgeConfig{}, fmt.Errorf("im_push_bridge config: timeout_seconds must be between 1 and %d", maxIMPushBridgeTimeoutSeconds)
 	}
+	cfg.Alias = strings.TrimSpace(cfg.Alias)
+	if err := validateIMPushBridgeRouteField("alias", cfg.Alias); err != nil {
+		return imPushBridgeConfig{}, err
+	}
 	cfg.Target = strings.TrimSpace(cfg.Target)
 	if err := validateIMPushBridgeRouteField("target", cfg.Target); err != nil {
 		return imPushBridgeConfig{}, err
@@ -131,6 +136,7 @@ func imPushBridgeText(msg Message) string {
 
 type imPushBridgePayload struct {
 	Text   string `json:"text"`
+	Alias  string `json:"alias,omitempty"`
 	Target string `json:"target,omitempty"`
 	Bot    string `json:"bot,omitempty"`
 }
@@ -179,7 +185,7 @@ func (s *IMPushBridgeSender) Send(ctx context.Context, raw json.RawMessage, msg 
 		return fmt.Errorf("im_push_bridge: text is %d characters, exceeds bridge limit %d", length, maxIMPushBridgeTextChars)
 	}
 
-	body, err := json.Marshal(imPushBridgePayload{Text: text, Target: cfg.Target, Bot: cfg.Bot})
+	body, err := json.Marshal(imPushBridgePayload{Text: text, Alias: cfg.Alias, Target: cfg.Target, Bot: cfg.Bot})
 	if err != nil {
 		return fmt.Errorf("encode im_push_bridge payload: %w", err)
 	}
