@@ -115,7 +115,7 @@ func TestEmailDeliveryUsesSharedSenderAndRedactsSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateChannel() error = %v", err)
 	}
-	notification, err := svc.Send(t.Context(), service.SendInput{
+	notification, err := svc.Send(t.Context(), service.SendInput{Severity: model.SeverityInfo,
 		Title:    "mail test",
 		Content:  "body",
 		Channels: []string{channel.ID},

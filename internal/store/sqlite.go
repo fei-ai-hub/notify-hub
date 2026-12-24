@@ -372,10 +372,11 @@ func (s *SQLiteStore) CreateNotification(ctx context.Context, notification *mode
 	defer tx.Rollback()
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO notifications (id, application_id, title, content, severity, metadata, status, idempotency_key, idempotency_fingerprint, created_at, finished_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+		INSERT INTO notifications (id, application_id, route_id, title, content, severity, metadata, status, idempotency_key, idempotency_fingerprint, created_at, finished_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		notification.ID,
 		nullableString(notification.ApplicationID),
+		nullableString(notification.RouteID),
 		notification.Title,
 		notification.Content,
 		string(notification.Severity),
@@ -384,15 +385,16 @@ func (s *SQLiteStore) CreateNotification(ctx context.Context, notification *mode
 		nullableString(notification.IdempotencyKey),
 		nullableString(notification.IdempotencyFingerprint),
 		formatTimestamp(notification.CreatedAt),
+		nullableTimestamp(notification.FinishedAt),
 	); err != nil {
-		return fmt.Errorf("insert notification: %w", err)
+		return mapConstraintError(fmt.Errorf("insert notification: %w", err))
 	}
 
 	for _, delivery := range deliveries {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO deliveries
-				(id, notification_id, channel_id, channel_name, channel_type, channel_config, status, error, created_at, finished_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, NULL)`,
+				(id, notification_id, channel_id, channel_name, channel_type, channel_config, status, error, skip_reason, created_at, finished_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			delivery.ID,
 			delivery.NotificationID,
 			delivery.ChannelID,
@@ -400,7 +402,10 @@ func (s *SQLiteStore) CreateNotification(ctx context.Context, notification *mode
 			string(delivery.ChannelType),
 			jsonOrEmpty(delivery.ChannelConfig),
 			string(delivery.Status),
+			delivery.Error,
+			delivery.SkipReason,
 			formatTimestamp(delivery.CreatedAt),
+			nullableTimestamp(delivery.FinishedAt),
 		); err != nil {
 			return fmt.Errorf("insert delivery: %w", err)
 		}
@@ -415,8 +420,12 @@ func (s *SQLiteStore) CreateNotification(ctx context.Context, notification *mode
 // GetNotification fetches a notification with its deliveries and attempts.
 func (s *SQLiteStore) GetNotification(ctx context.Context, id string) (*model.Notification, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT n.id, COALESCE(n.application_id, ''), COALESCE(a.name, ''), n.title, n.content, n.severity, n.metadata, n.status, n.created_at, n.finished_at
-		FROM notifications n LEFT JOIN applications a ON a.id = n.application_id
+		SELECT n.id, COALESCE(n.application_id, ''), COALESCE(a.name, ''),
+		       COALESCE(n.route_id, ''), COALESCE(r.name, ''),
+		       n.title, n.content, n.severity, n.metadata, n.status, n.created_at, n.finished_at
+		FROM notifications n
+		LEFT JOIN applications a ON a.id = n.application_id
+		LEFT JOIN send_routes r ON r.id = n.route_id
 		WHERE n.id = ?`, id)
 
 	notification, err := scanNotification(row)
@@ -432,17 +441,17 @@ func (s *SQLiteStore) GetNotification(ctx context.Context, id string) (*model.No
 	return notification, nil
 }
 
-// GetNotificationByIdempotencyKey finds a notification by its application
-// scope and idempotency key.
-func (s *SQLiteStore) GetNotificationByIdempotencyKey(ctx context.Context, applicationID, key string) (*model.Notification, error) {
+// GetNotificationByIdempotencyKey finds a notification by its normalized
+// route/application idempotency scope and key.
+func (s *SQLiteStore) GetNotificationByIdempotencyKey(ctx context.Context, scope model.IdempotencyScope, key string) (*model.Notification, error) {
 	var (
 		id          string
 		fingerprint string
 	)
 	err := s.db.QueryRowContext(ctx,
 		`SELECT id, COALESCE(idempotency_fingerprint, '') FROM notifications
-		 WHERE idempotency_key = ? AND COALESCE(application_id, '') = ?`,
-		key, applicationID).Scan(&id, &fingerprint)
+		 WHERE idempotency_key = ? AND `+idempotencyScopeExpression+` = ?`,
+		key, scope.Value()).Scan(&id, &fingerprint)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -456,6 +465,12 @@ func (s *SQLiteStore) GetNotificationByIdempotencyKey(ctx context.Context, appli
 	notification.IdempotencyFingerprint = fingerprint
 	return notification, nil
 }
+
+const idempotencyScopeExpression = `CASE
+	WHEN route_id IS NOT NULL AND route_id <> '' THEN 'route:' || route_id
+	WHEN application_id IS NOT NULL AND application_id <> '' THEN 'application:' || application_id
+	ELSE ''
+END`
 
 func notificationFilterWhere(filter model.NotificationFilter) (string, []any) {
 	where := []string{"1 = 1"}
@@ -471,6 +486,10 @@ func notificationFilterWhere(filter model.NotificationFilter) (string, []any) {
 	if filter.ApplicationID != "" {
 		where = append(where, "n.application_id = ?")
 		args = append(args, filter.ApplicationID)
+	}
+	if filter.RouteID != "" {
+		where = append(where, "n.route_id = ?")
+		args = append(args, filter.RouteID)
 	}
 	if filter.From != nil {
 		where = append(where, "n.created_at >= ?")
@@ -521,8 +540,12 @@ func (s *SQLiteStore) ListNotifications(ctx context.Context, filter model.Notifi
 	}
 
 	query := `
-		SELECT n.id, COALESCE(n.application_id, ''), COALESCE(a.name, ''), n.title, n.content, n.severity, n.metadata, n.status, n.created_at, n.finished_at
-		FROM notifications n LEFT JOIN applications a ON a.id = n.application_id
+		SELECT n.id, COALESCE(n.application_id, ''), COALESCE(a.name, ''),
+		       COALESCE(n.route_id, ''), COALESCE(r.name, ''),
+		       n.title, n.content, n.severity, n.metadata, n.status, n.created_at, n.finished_at
+		FROM notifications n
+		LEFT JOIN applications a ON a.id = n.application_id
+		LEFT JOIN send_routes r ON r.id = n.route_id
 		WHERE ` + clause + `
 		ORDER BY n.created_at DESC, n.id DESC LIMIT ? OFFSET ?`
 	queryArgs := append(append([]any{}, args...), limit, offset)
@@ -623,8 +646,12 @@ func (s *SQLiteStore) StreamExportNotifications(ctx context.Context, filter mode
 		idClause := "n.id IN (" + strings.Join(placeholders, ",") + ")"
 
 		rows, err := s.db.QueryContext(ctx, `
-			SELECT n.id, COALESCE(n.application_id, ''), COALESCE(a.name, ''), n.title, n.content, n.severity, n.metadata, n.status, n.created_at, n.finished_at
-			FROM notifications n LEFT JOIN applications a ON a.id = n.application_id
+			SELECT n.id, COALESCE(n.application_id, ''), COALESCE(a.name, ''),
+			       COALESCE(n.route_id, ''), COALESCE(r.name, ''),
+			       n.title, n.content, n.severity, n.metadata, n.status, n.created_at, n.finished_at
+			FROM notifications n
+			LEFT JOIN applications a ON a.id = n.application_id
+			LEFT JOIN send_routes r ON r.id = n.route_id
 			WHERE `+idClause+`
 			ORDER BY n.created_at DESC, n.id DESC`, loadArgs...)
 		if err != nil {
@@ -677,10 +704,10 @@ func (s *SQLiteStore) loadNotificationDeliveries(ctx context.Context, clause str
 		byID[notification.ID] = notification
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT del.id, del.notification_id, del.channel_id, del.channel_name, del.channel_type, del.channel_config, del.status, del.error, del.created_at, del.finished_at
+		SELECT del.id, del.notification_id, del.channel_id, del.channel_name, del.channel_type, del.channel_config, del.status, del.error, del.skip_reason, del.created_at, del.finished_at
 		FROM deliveries del JOIN notifications n ON n.id = del.notification_id
 		WHERE `+clause+`
-		ORDER BY del.notification_id, del.created_at, del.id`, args...)
+		ORDER BY del.notification_id, del.channel_name, del.channel_id, del.id`, args...)
 	if err != nil {
 		return fmt.Errorf("list deliveries: %w", err)
 	}
@@ -919,25 +946,9 @@ func (s *SQLiteStore) RecoverInterrupted(ctx context.Context, finishedAt time.Ti
 	}
 
 	for _, id := range notificationIDs {
-		var status string
-		err := tx.QueryRowContext(ctx, `
-			SELECT CASE
-					WHEN NOT EXISTS (
-						SELECT 1 FROM deliveries
-						WHERE notification_id = ? AND status <> ?
-					) THEN ?
-					WHEN EXISTS (
-						SELECT 1 FROM deliveries
-						WHERE notification_id = ? AND status = ?
-					) THEN ?
-					ELSE ?
-				END`,
-			id, string(model.DeliveryStatusSuccess), string(model.StatusSuccess),
-			id, string(model.DeliveryStatusSuccess), string(model.StatusPartial),
-			string(model.StatusFailed),
-		).Scan(&status)
+		status, err := deriveInterruptedNotificationStatus(ctx, tx, id)
 		if err != nil {
-			return 0, fmt.Errorf("derive status for interrupted notification %s: %w", id, err)
+			return 0, err
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE notifications SET status = ?, finished_at = COALESCE(finished_at, ?) WHERE id = ?`,
@@ -950,6 +961,44 @@ func (s *SQLiteStore) RecoverInterrupted(ctx context.Context, finishedAt time.Ti
 		return 0, fmt.Errorf("commit recovery: %w", err)
 	}
 	return len(notificationIDs), nil
+}
+
+func deriveInterruptedNotificationStatus(ctx context.Context, tx *sql.Tx, notificationID string) (model.NotificationStatus, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT status FROM deliveries WHERE notification_id = ?`, notificationID)
+	if err != nil {
+		return "", fmt.Errorf("load deliveries for interrupted notification %s: %w", notificationID, err)
+	}
+	defer rows.Close()
+	counts := make(map[model.DeliveryStatus]int)
+	for rows.Next() {
+		var status string
+		if err := rows.Scan(&status); err != nil {
+			return "", fmt.Errorf("scan delivery for interrupted notification %s: %w", notificationID, err)
+		}
+		counts[model.DeliveryStatus(status)]++
+	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("load deliveries for interrupted notification %s: %w", notificationID, err)
+	}
+	if counts[model.DeliveryStatusPending] > 0 {
+		return model.StatusProcessing, nil
+	}
+	successes := counts[model.DeliveryStatusSuccess]
+	failed := counts[model.DeliveryStatusFailed]
+	real := successes + failed
+	if real == 0 {
+		if counts[model.DeliveryStatusSkipped] > 0 {
+			return model.StatusSkipped, nil
+		}
+		return model.StatusFailed, nil
+	}
+	if failed == 0 {
+		return model.StatusSuccess, nil
+	}
+	if successes > 0 {
+		return model.StatusPartial, nil
+	}
+	return model.StatusFailed, nil
 }
 
 // PurgeNotificationsBefore deletes notifications created before cutoff and
@@ -1026,6 +1075,8 @@ func scanNotification(scanner interface{ Scan(dest ...any) error }) (*model.Noti
 		&notification.ID,
 		&notification.ApplicationID,
 		&notification.ApplicationName,
+		&notification.RouteID,
+		&notification.RouteName,
 		&notification.Title,
 		&notification.Content,
 		&severity,
@@ -1053,6 +1104,7 @@ func scanDelivery(scanner interface{ Scan(dest ...any) error }) (*model.Delivery
 		createdAt     string
 		finishedAt    sql.NullString
 		errorMessage  string
+		skipReason    string
 	)
 	if err := scanner.Scan(
 		&delivery.ID,
@@ -1063,6 +1115,7 @@ func scanDelivery(scanner interface{ Scan(dest ...any) error }) (*model.Delivery
 		&channelConfig,
 		&status,
 		&errorMessage,
+		&skipReason,
 		&createdAt,
 		&finishedAt,
 	); err != nil {
@@ -1072,6 +1125,7 @@ func scanDelivery(scanner interface{ Scan(dest ...any) error }) (*model.Delivery
 	delivery.ChannelConfig = json.RawMessage(channelConfig)
 	delivery.Status = model.DeliveryStatus(status)
 	delivery.Error = errorMessage
+	delivery.SkipReason = skipReason
 	delivery.CreatedAt = parseTimestamp(createdAt)
 	delivery.FinishedAt = parseOptionalTimestamp(finishedAt)
 	return &delivery, nil

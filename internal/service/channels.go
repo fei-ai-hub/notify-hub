@@ -37,21 +37,18 @@ func (s *Service) ListChannels(ctx context.Context) ([]model.Channel, error) {
 	return s.store.ListChannels(ctx)
 }
 
-// ListSupportedChannels returns enabled channels that may be targeted with the
-// optional allowed ID/name list. An empty allowlist means every enabled
-// channel is supported.
-func (s *Service) ListSupportedChannels(ctx context.Context, allowed []string) ([]model.Channel, error) {
+// ListEnabledChannels returns every enabled channel for administrator manual
+// sends and for the admin variant of GET /send/channels.
+func (s *Service) ListEnabledChannels(ctx context.Context) ([]model.Channel, error) {
 	all, err := s.store.ListChannels(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list channels: %w", err)
 	}
-	allowedSet := buildAllowedChannelSet(allowed)
 	supported := make([]model.Channel, 0, len(all))
 	for i := range all {
-		if !all[i].Enabled || !channelAllowed(&all[i], allowedSet) {
-			continue
+		if all[i].Enabled {
+			supported = append(supported, all[i])
 		}
-		supported = append(supported, all[i])
 	}
 	return supported, nil
 }
@@ -156,6 +153,7 @@ func (s *Service) UpdateChannel(ctx context.Context, id string, patch ChannelPat
 
 // DeleteChannel removes a channel together with all notifications that have a
 // delivery to it (and all deliveries of those notifications). Deletion is
+// rejected while any route still binds the channel. After that it is
 // serialized with manual retry and rejected while any affected notification is
 // still processing or has a pending delivery, so an in-flight delivery cannot
 // race with cascade deletion and idempotency-key release.
@@ -163,6 +161,13 @@ func (s *Service) DeleteChannel(ctx context.Context, id string) error {
 	s.retryMu.Lock()
 	defer s.retryMu.Unlock()
 
+	inUse, err := s.store.RouteChannelInUse(ctx, id)
+	if err != nil {
+		return fmt.Errorf("check route bindings for channel %q: %w", id, err)
+	}
+	if inUse {
+		return ErrRouteChannelInUse
+	}
 	active, err := s.store.ChannelHasActiveNotifications(ctx, id)
 	if err != nil {
 		return fmt.Errorf("check active notifications for channel %q: %w", id, err)

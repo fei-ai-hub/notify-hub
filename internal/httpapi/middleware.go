@@ -23,9 +23,9 @@ const (
 	requestIDKey = "request_id"
 	authScopeKey = "auth_scope"
 
-	authRateLimitKey       = "auth_rate_limit_key"
-	authAllowedChannelsKey = "auth_allowed_channels"
-	authApplicationIDKey   = "auth_application_id"
+	authRateLimitKey     = "auth_rate_limit_key"
+	authRouteIDKey       = "auth_route_id"
+	authApplicationIDKey = "auth_application_id"
 
 	authScopeAdmin = "admin"
 	authScopeSend  = "send"
@@ -144,7 +144,7 @@ func authMiddleware(allowSend bool, sessions *session.Manager, authFailures *aut
 						respondError(c, http.StatusForbidden, "forbidden", "API key does not have permission for this endpoint")
 						return
 					}
-					setSendKeyScope(c, key.AllowedChannels, "send:"+key.ID)
+					setSendKeyScope(c, key.RouteID, "send:"+key.ID)
 					c.Set(authApplicationIDKey, key.ApplicationID)
 					c.Next()
 					return
@@ -192,21 +192,19 @@ func authMiddleware(allowSend bool, sessions *session.Manager, authFailures *aut
 	}
 }
 
-func setSendKeyScope(c *gin.Context, allowedChannels []string, rateLimitKey string) {
-	allowed := make([]string, len(allowedChannels))
-	copy(allowed, allowedChannels)
+func setSendKeyScope(c *gin.Context, routeID, rateLimitKey string) {
 	c.Set(authScopeKey, authScopeSend)
-	c.Set(authAllowedChannelsKey, allowed)
+	c.Set(authRouteIDKey, routeID)
 	c.Set(authRateLimitKey, rateLimitKey)
 }
 
-func authAllowedChannelsFrom(c *gin.Context) []string {
-	value, ok := c.Get(authAllowedChannelsKey)
+func authRouteIDFrom(c *gin.Context) string {
+	value, ok := c.Get(authRouteIDKey)
 	if !ok {
-		return nil
+		return ""
 	}
-	channels, _ := value.([]string)
-	return channels
+	routeID, _ := value.(string)
+	return routeID
 }
 
 func authApplicationIDFrom(c *gin.Context) string {

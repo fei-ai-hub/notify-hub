@@ -22,6 +22,10 @@ const (
 )
 
 func (h *Handlers) sendNotification(c *gin.Context) {
+	if c.GetString(authScopeKey) == authScopeSend {
+		h.sendNotificationViaRoute(c)
+		return
+	}
 	var req struct {
 		Title    string          `json:"title"`
 		Content  string          `json:"content"`
@@ -42,10 +46,6 @@ func (h *Handlers) sendNotification(c *gin.Context) {
 		Channels:       req.Channels,
 		IdempotencyKey: c.GetHeader("Idempotency-Key"),
 	}
-	if c.GetString(authScopeKey) == authScopeSend {
-		input.AllowedChannels = authAllowedChannelsFrom(c)
-		input.ApplicationID = authApplicationIDFrom(c)
-	}
 	notification, err := h.service.Send(c.Request.Context(), input)
 	if err != nil {
 		h.serviceError(c, err)
@@ -62,12 +62,75 @@ func (h *Handlers) sendNotification(c *gin.Context) {
 	c.JSON(http.StatusCreated, notificationForScope(c, notification))
 }
 
-func (h *Handlers) listSupportedChannels(c *gin.Context) {
-	var allowed []string
-	if c.GetString(authScopeKey) == authScopeSend {
-		allowed = authAllowedChannelsFrom(c)
+func (h *Handlers) sendNotificationViaRoute(c *gin.Context) {
+	applicationID := authApplicationIDFrom(c)
+	routeID := authRouteIDFrom(c)
+	if _, err := h.service.ResolveSendRoute(c.Request.Context(), applicationID, routeID); err != nil {
+		h.serviceError(c, err)
+		return
 	}
-	channels, err := h.service.ListSupportedChannels(c.Request.Context(), allowed)
+
+	var req struct {
+		Title    string          `json:"title"`
+		Content  string          `json:"content"`
+		Severity string          `json:"severity"`
+		Metadata json.RawMessage `json:"metadata"`
+		Channels json.RawMessage `json:"channels"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeBindError(c, err)
+		return
+	}
+	if len(req.Channels) > 0 {
+		badRequest(c, "channels must not be provided for route-bound send keys")
+		return
+	}
+
+	notification, err := h.service.SendViaRoute(c.Request.Context(), service.RouteSendInput{
+		Title:          req.Title,
+		Content:        req.Content,
+		Severity:       model.Severity(strings.TrimSpace(req.Severity)),
+		Metadata:       req.Metadata,
+		IdempotencyKey: c.GetHeader("Idempotency-Key"),
+		RouteID:        routeID,
+		ApplicationID:  applicationID,
+	})
+	if err != nil {
+		h.serviceError(c, err)
+		return
+	}
+	h.logger.Info("notification sent",
+		"notification_id", notification.ID,
+		"auth_scope", c.GetString(authScopeKey),
+		"route_id", notification.RouteID,
+		"status", notification.Status,
+		"deliveries", len(notification.Deliveries),
+		"client_ip", c.ClientIP(),
+		"request_id", requestIDFrom(c))
+	c.Header("Location", "/api/v1/notifications/"+notification.ID)
+	c.JSON(http.StatusCreated, notificationForScope(c, notification))
+}
+
+func (h *Handlers) listSupportedChannels(c *gin.Context) {
+	if c.GetString(authScopeKey) == authScopeSend {
+		bindings, err := h.service.ListRouteChannels(c.Request.Context(), authApplicationIDFrom(c), authRouteIDFrom(c))
+		if err != nil {
+			h.serviceError(c, err)
+			return
+		}
+		items := make([]routeSupportedChannelView, 0, len(bindings))
+		for _, binding := range bindings {
+			items = append(items, routeSupportedChannelView{
+				ID:          binding.ChannelID,
+				Name:        binding.ChannelName,
+				Type:        binding.ChannelType,
+				MinSeverity: binding.MinSeverity,
+			})
+		}
+		c.JSON(http.StatusOK, gin.H{"items": items})
+		return
+	}
+	channels, err := h.service.ListEnabledChannels(c.Request.Context())
 	if err != nil {
 		h.serviceError(c, err)
 		return
@@ -89,15 +152,25 @@ type supportedChannelView struct {
 	Type model.ChannelType `json:"type"`
 }
 
+type routeSupportedChannelView struct {
+	ID          string            `json:"id"`
+	Name        string            `json:"name"`
+	Type        model.ChannelType `json:"type"`
+	MinSeverity model.Severity    `json:"min_severity"`
+}
+
 func parseNotificationFilter(c *gin.Context) (model.NotificationFilter, error) {
 	filter := model.NotificationFilter{}
 	if raw := strings.TrimSpace(c.Query("application_id")); raw != "" {
 		filter.ApplicationID = raw
 	}
+	if raw := strings.TrimSpace(c.Query("route_id")); raw != "" {
+		filter.RouteID = raw
+	}
 	if raw := strings.TrimSpace(c.Query("status")); raw != "" {
 		status := model.NotificationStatus(raw)
 		if !status.Valid() {
-			return filter, fmt.Errorf("status must be one of processing, success, partial or failed")
+			return filter, fmt.Errorf("status must be one of processing, success, partial, failed or skipped")
 		}
 		filter.Status = status
 	}
@@ -111,7 +184,7 @@ func parseNotificationFilter(c *gin.Context) (model.NotificationFilter, error) {
 	if raw := strings.TrimSpace(c.Query("delivery_status")); raw != "" {
 		status := model.DeliveryStatus(raw)
 		if !status.Valid() {
-			return filter, fmt.Errorf("delivery_status must be one of pending, success or failed")
+			return filter, fmt.Errorf("delivery_status must be one of pending, success, failed or skipped")
 		}
 		filter.DeliveryStatus = status
 	}
@@ -266,14 +339,14 @@ func (h *Handlers) exportNotifications(c *gin.Context) {
 	c.Status(http.StatusOK)
 	writer := csv.NewWriter(c.Writer)
 	if err := writer.Write([]string{
-		"id", "application_id", "application_name", "title", "content", "severity", "status",
-		"created_at", "finished_at", "delivery_count", "success_count", "failed_count", "pending_count", "channels",
+		"id", "application_id", "application_name", "route_id", "route_name", "title", "content", "severity", "status",
+		"created_at", "finished_at", "delivery_count", "success_count", "failed_count", "pending_count", "skipped_count", "channels",
 	}); err != nil {
 		h.logger.Error("write export csv header failed", "error", err)
 		return
 	}
 	err = h.service.StreamExportNotifications(ctx, filter, func(notification *model.Notification) error {
-		successes, failed, pending := 0, 0, 0
+		successes, failed, pending, skipped := 0, 0, 0, 0
 		channels := make([]string, 0, len(notification.Deliveries))
 		for _, delivery := range notification.Deliveries {
 			switch delivery.Status {
@@ -283,6 +356,8 @@ func (h *Handlers) exportNotifications(c *gin.Context) {
 				failed++
 			case model.DeliveryStatusPending:
 				pending++
+			case model.DeliveryStatusSkipped:
+				skipped++
 			}
 			channels = append(channels, delivery.ChannelName+":"+string(delivery.Status))
 		}
@@ -294,6 +369,8 @@ func (h *Handlers) exportNotifications(c *gin.Context) {
 			notification.ID,
 			notification.ApplicationID,
 			notification.ApplicationName,
+			notification.RouteID,
+			notification.RouteName,
 			notification.Title,
 			notification.Content,
 			string(notification.Severity),
@@ -304,6 +381,7 @@ func (h *Handlers) exportNotifications(c *gin.Context) {
 			strconv.Itoa(successes),
 			strconv.Itoa(failed),
 			strconv.Itoa(pending),
+			strconv.Itoa(skipped),
 			strings.Join(channels, ";"),
 		}
 		for i := range row {

@@ -23,16 +23,39 @@ func TestSendKeyStoreLifecycle(t *testing.T) {
 			t.Fatalf("CreateApplication(%s) error = %v", app.ID, err)
 		}
 	}
+	channel := &model.Channel{
+		ID: "ch_log", Name: "log", Type: model.ChannelTypeLog, Enabled: true,
+		Config: []byte(`{}`), CreatedAt: now, UpdatedAt: now,
+	}
+	if err := st.CreateChannel(ctx, channel); err != nil {
+		t.Fatalf("CreateChannel() error = %v", err)
+	}
+	for _, route := range []*model.SendRoute{
+		{
+			ID: "route_a", ApplicationID: "app_a", Name: "alerts", Enabled: true,
+			Channels:  []model.RouteChannel{{ChannelID: "ch_log", MinSeverity: model.SeverityInfo}},
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "route_a2", ApplicationID: "app_a", Name: "audit", Enabled: true,
+			Channels:  []model.RouteChannel{{ChannelID: "ch_log", MinSeverity: model.SeverityWarning}},
+			CreatedAt: now, UpdatedAt: now,
+		},
+	} {
+		if err := st.CreateRoute(ctx, route); err != nil {
+			t.Fatalf("CreateRoute(%s) error = %v", route.ID, err)
+		}
+	}
 
 	key := &model.SendKey{
-		ID:              "send-key-1",
-		ApplicationID:   "app_a",
-		Name:            "billing",
-		KeyHash:         "hash-1",
-		KeyHint:         "nh_send_…abcd",
-		AllowedChannels: []string{"log", "mail"},
-		ExpiresAt:       &expiresAt,
-		CreatedAt:       now,
+		ID:            "send-key-1",
+		ApplicationID: "app_a",
+		RouteID:       "route_a",
+		Name:          "billing",
+		KeyHash:       "hash-1",
+		KeyHint:       "nh_send_…abcd",
+		ExpiresAt:     &expiresAt,
+		CreatedAt:     now,
 	}
 	if err := st.CreateSendKey(ctx, key); err != nil {
 		t.Fatalf("CreateSendKey() error = %v", err)
@@ -62,10 +85,21 @@ func TestSendKeyStoreLifecycle(t *testing.T) {
 		t.Fatalf("GetSendKeyByHash() error = %v", err)
 	}
 	if found.ID != key.ID || found.ApplicationID != "app_a" || found.ApplicationName != "A 应用" ||
-		found.Name != "billing" || len(found.AllowedChannels) != 2 ||
+		found.RouteID != "route_a" || found.RouteName != "alerts" ||
+		found.Name != "billing" ||
 		found.ExpiresAt == nil || !found.ExpiresAt.Equal(expiresAt) ||
 		found.LastUsedAt != nil || found.UseCount != 0 {
 		t.Fatalf("GetSendKeyByHash() = %+v", found)
+	}
+	if err := st.UpdateSendKeyRoute(ctx, key.ID, "route_a2"); err != nil {
+		t.Fatalf("UpdateSendKeyRoute() error = %v", err)
+	}
+	rebound, err := st.GetSendKeyByID(ctx, key.ID)
+	if err != nil || rebound.RouteID != "route_a2" || rebound.RouteName != "audit" {
+		t.Fatalf("rebound send key = %+v, %v", rebound, err)
+	}
+	if err := st.UpdateSendKeyRoute(ctx, "missing", "route_a2"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UpdateSendKeyRoute(missing) error = %v, want ErrNotFound", err)
 	}
 	if _, err := st.GetSendKeyByHash(ctx, "missing"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetSendKeyByHash(missing) error = %v, want ErrNotFound", err)

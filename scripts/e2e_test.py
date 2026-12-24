@@ -378,6 +378,32 @@ class Suite:
             },
         )
 
+    def create_route(self, application_id, name, channels, enabled=None):
+        payload = {"application_id": application_id, "name": name, "channels": channels}
+        if enabled is not None:
+            payload["enabled"] = enabled
+        return self.client.request("POST", "/api/v1/routes", payload)
+
+    def create_send_key(self, application_id, route_id, name, expires_at=None):
+        payload = {
+            "application_id": application_id,
+            "route_id": route_id,
+            "name": name,
+        }
+        if expires_at is not None:
+            payload["expires_at"] = expires_at
+        return self.client.request("POST", "/api/v1/send-keys", payload)
+
+    @staticmethod
+    def send_via_key(client, title, content, severity="info", idempotency_key=None):
+        headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
+        return client.request(
+            "POST",
+            "/api/v1/notifications",
+            {"title": title, "content": content, "severity": severity},
+            extra_headers=headers,
+        )
+
     def run(self):
         mock_host = "host.docker.internal"
 
@@ -547,6 +573,25 @@ class Suite:
             f"{status} {body}",
         )
         log_id = body.get("id") if isinstance(body, dict) else None
+
+        status, _, body = self.create_route(
+            app_id,
+            f"main-{self.suffix}",
+            [{"channel_id": log_id, "min_severity": "info"}],
+        )
+        route_main_id = body.get("id") if isinstance(body, dict) else None
+        self.check(
+            "创建任务路由返回 201 且包含默认渠道元数据",
+            status == 201
+            and isinstance(route_main_id, str)
+            and body.get("application_id") == app_id
+            and body.get("enabled") is True
+            and body.get("channels", [{}])[0].get("channel_id") == log_id
+            and body.get("channels", [{}])[0].get("channel_name") == f"log-{self.suffix}"
+            and body.get("channels", [{}])[0].get("min_severity") == "info"
+            and "config" not in json.dumps(body),
+            f"{status} {body}",
+        )
 
         status, _, _ = self.create_channel(
             f"log-{self.suffix}", "log", {"level": "info"}
@@ -796,6 +841,7 @@ class Suite:
             {
                 "title": bridge_title,
                 "content": bridge_content,
+                "severity": "info",
                 "channels": [im_push_id],
             },
         )
@@ -838,10 +884,8 @@ class Suite:
             )
 
         # 3.5 Send-only key permissions and idempotency payload binding.
-        status, _, body = self.client.request(
-            "POST",
-            "/api/v1/send-keys",
-            {"name": f"send-only-{self.suffix}", "application_id": app_id},
+        status, _, body = self.create_send_key(
+            app_id, route_main_id, f"send-only-{self.suffix}"
         )
         send_only_key = body.get("api_key") if isinstance(body, dict) else None
         self.check(
@@ -851,48 +895,81 @@ class Suite:
             and send_only_key.startswith("nh_send_")
             and body.get("application_id") == app_id
             and body.get("application_name") == app_name
-            and "key_hash" not in json.dumps(body),
+            and body.get("route_id") == route_main_id
+            and body.get("route_name") == f"main-{self.suffix}"
+            and "key_hash" not in json.dumps(body)
+            and "allowed_channels" not in body,
             f"{status} keys={sorted(body.keys()) if isinstance(body, dict) else type(body).__name__}",
         )
         send_only_client = APIClient(self.client.base_url, send_only_key)
-        status, _, _ = send_only_client.request("GET", "/api/v1/channels")
-        self.check("发送密钥访问渠道列表返回 403", status == 403, str(status))
-        status, _, _ = send_only_client.request("GET", "/api/v1/notifications")
-        self.check("发送密钥访问通知列表返回 403", status == 403, str(status))
+        for path in ("/api/v1/channels", "/api/v1/notifications", "/api/v1/routes", "/api/v1/send-keys"):
+            status, _, body = send_only_client.request("GET", path)
+            self.check(f"发送密钥访问 {path} 返回 403", status == 403, f"{status} {body}")
 
         status, _, body = send_only_client.request("GET", "/api/v1/send/channels")
         supported_channels = body.get("items", []) if isinstance(body, dict) else []
-        expected_channels = {
-            f"log-{self.suffix}",
-            f"webhook-renamed-{self.suffix}",
-            f"webhook-fail-{self.suffix}",
-            f"email-{self.suffix}",
-            f"im-push-{self.suffix}",
-        }
         self.check(
-            "发送密钥可查询当前可用渠道",
+            "发送密钥可查询绑定路由中的启用渠道及 min_severity",
             status == 200
-            and {item.get("name") for item in supported_channels} == expected_channels
-            and all("config" not in item for item in supported_channels),
+            and len(supported_channels) == 1
+            and supported_channels[0].get("name") == f"log-{self.suffix}"
+            and supported_channels[0].get("min_severity") == "info"
+            and "config" not in supported_channels[0],
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request("GET", "/api/v1/send/channels")
+        admin_channels = body.get("items", []) if isinstance(body, dict) else []
+        self.check(
+            "管理员查询可用渠道包含全部启用渠道且不含 min_severity",
+            status == 200
+            and len(admin_channels) >= 5
+            and all("min_severity" not in item and "config" not in item for item in admin_channels),
             f"{status} {body}",
         )
 
-        status, _, body = send_only_client.request(
-            "POST",
-            "/api/v1/notifications",
-            {
-                "title": f"发送密钥-{self.suffix}",
-                "content": "send-only key can send",
-                "channels": [log_id],
-            },
+        for label, channels_value in (
+            ("空数组", []),
+            ("null", None),
+            ("非数组", "log"),
+        ):
+            status, _, body = send_only_client.request(
+                "POST",
+                "/api/v1/notifications",
+                {
+                    "title": f"发送密钥-channels-{self.suffix}",
+                    "content": "send key must not pass channels",
+                    "severity": "info",
+                    "channels": channels_value,
+                },
+            )
+            self.check(
+                f"发送密钥请求包含 channels（{label}）返回 400",
+                status == 400 and body.get("error", {}).get("code") == "invalid_request",
+                f"{status} {body}",
+            )
+        status, _, body = self.send_via_key(
+            send_only_client,
+            f"发送密钥-{self.suffix}",
+            "send-only key can send",
+            severity="warning",
         )
-        self.check("发送密钥可以发送通知", status == 201, f"{status} {body}")
+        self.check(
+            "发送密钥无需 channels 即可发送通知",
+            status == 201
+            and body.get("status") == "success"
+            and body.get("application_id") == app_id
+            and body.get("route_id") == route_main_id
+            and body.get("route_name") == f"main-{self.suffix}",
+            f"{status} {body}",
+        )
         send_only_id = body.get("id") if isinstance(body, dict) else None
         send_only_deliveries = body.get("deliveries", []) if isinstance(body, dict) else []
         self.check(
             "发送密钥发送响应不包含渠道配置快照",
             bool(send_only_deliveries)
-            and all("channel_config" not in item for item in send_only_deliveries),
+            and all("channel_config" not in item for item in send_only_deliveries)
+            and len(send_only_deliveries) == 1
+            and send_only_deliveries[0].get("channel_name") == f"log-{self.suffix}",
             f"{send_only_deliveries}",
         )
         status, _, body = send_only_client.request(
@@ -916,6 +993,7 @@ class Suite:
         idempotency_payload = {
             "title": f"幂等-{self.suffix}",
             "content": "only once",
+            "severity": "info",
             "channels": [log_id],
         }
         idempotency_headers = {"Idempotency-Key": f"e2e-{self.suffix}"}
@@ -954,14 +1032,8 @@ class Suite:
         )
 
         # 3.6 Managed send keys: create, restrict, list and revoke.
-        status, _, body = self.client.request(
-            "POST",
-            "/api/v1/send-keys",
-            {
-                "application_id": app_id,
-                "name": f"managed-{self.suffix}",
-                "allowed_channels": [log_id],
-            },
+        status, _, body = self.create_send_key(
+            app_id, route_main_id, f"managed-{self.suffix}"
         )
         managed_key = body.get("api_key") if isinstance(body, dict) else None
         managed_id = body.get("id") if isinstance(body, dict) else None
@@ -987,10 +1059,11 @@ class Suite:
         status, _, body = managed_client.request("GET", "/api/v1/send/channels")
         supported_managed = body.get("items", []) if isinstance(body, dict) else []
         self.check(
-            "托管发送密钥只能查询允许渠道",
+            "托管发送密钥只能查询绑定路由渠道",
             status == 200
             and len(supported_managed) == 1
-            and supported_managed[0].get("name") == f"log-{self.suffix}",
+            and supported_managed[0].get("name") == f"log-{self.suffix}"
+            and supported_managed[0].get("min_severity") == "info",
             f"{status} {body}",
         )
         status, _, _ = managed_client.request("GET", "/api/v1/channels")
@@ -1000,30 +1073,30 @@ class Suite:
             "/api/v1/notifications",
             {
                 "title": f"托管密钥-{self.suffix}",
-                "content": "blocked channel",
+                "content": "must reject channels",
+                "severity": "warning",
                 "channels": [webhook_ok_id],
             },
         )
         self.check(
-            "托管发送密钥发送到未允许渠道返回 403",
-            status == 403,
+            "托管发送密钥传入 channels 返回 400",
+            status == 400 and body.get("error", {}).get("code") == "invalid_request",
             f"{status} {body}",
         )
-        status, _, body = managed_client.request(
-            "POST",
-            "/api/v1/notifications",
-            {
-                "title": f"托管密钥-{self.suffix}",
-                "content": "allowed log channel",
-                "channels": [log_id],
-            },
+        status, _, body = self.send_via_key(
+            managed_client,
+            f"托管密钥-{self.suffix}",
+            "allowed log channel",
+            severity="warning",
         )
         managed_notification_id = body.get("id") if isinstance(body, dict) else None
         self.check(
-            "托管发送密钥发送到允许渠道成功",
+            "托管发送密钥按绑定路由发送成功",
             status == 201
             and body.get("application_id") == app_id
-            and body.get("application_name") == app_name,
+            and body.get("application_name") == app_name
+            and body.get("route_id") == route_main_id
+            and body.get("route_name") == f"main-{self.suffix}",
             f"{status} {body}",
         )
         status, _, _ = managed_client.request(
@@ -1038,40 +1111,34 @@ class Suite:
         self.check("删除后托管发送密钥立即失效返回 401", status == 401, str(status))
 
         # Rotate the send key under the same application and verify history linkage.
-        status, _, body = self.client.request(
-            "POST",
-            "/api/v1/send-keys",
-            {
-                "application_id": app_id,
-                "name": f"managed-rotated-{self.suffix}",
-                "allowed_channels": [log_id],
-            },
+        status, _, body = self.create_send_key(
+            app_id, route_main_id, f"managed-rotated-{self.suffix}"
         )
         rotated_key = body.get("api_key") if isinstance(body, dict) else None
         self.check(
-            "同应用创建轮换发送密钥返回 201",
+            "同应用创建轮换发送密钥返回 201 且保持路由",
             status == 201
             and isinstance(rotated_key, str)
             and body.get("application_id") == app_id
-            and body.get("application_name") == app_name,
+            and body.get("application_name") == app_name
+            and body.get("route_id") == route_main_id,
             f"{status} {body}",
         )
         rotated_client = APIClient(self.client.base_url, rotated_key)
-        status, _, body = rotated_client.request(
-            "POST",
-            "/api/v1/notifications",
-            {
-                "title": f"轮换密钥-{self.suffix}",
-                "content": "rotated key sends under the same application",
-                "channels": [log_id],
-            },
+        status, _, body = self.send_via_key(
+            rotated_client,
+            f"轮换密钥-{self.suffix}",
+            "rotated key sends under the same application",
+            severity="warning",
         )
         rotated_notification_id = body.get("id") if isinstance(body, dict) else None
         self.check(
             "轮换发送密钥发送通知成功",
             status == 201
             and body.get("application_id") == app_id
-            and body.get("application_name") == app_name,
+            and body.get("application_name") == app_name
+            and body.get("route_id") == route_main_id
+            and body.get("route_name") == f"main-{self.suffix}",
             f"{status} {body}",
         )
         status, _, body = self.client.request(
@@ -1098,11 +1165,11 @@ class Suite:
         for label, payload in (
             (
                 "非法过期时间格式",
-                {"application_id": app_id, "name": f"expiry-bad-{self.suffix}", "expires_at": "not-a-time"},
+                {"application_id": app_id, "route_id": route_main_id, "name": f"expiry-bad-{self.suffix}", "expires_at": "not-a-time"},
             ),
             (
                 "过去过期时间",
-                {"application_id": app_id, "name": f"expiry-past-{self.suffix}", "expires_at": "2020-01-01T00:00:00Z"},
+                {"application_id": app_id, "route_id": route_main_id, "name": f"expiry-past-{self.suffix}", "expires_at": "2020-01-01T00:00:00Z"},
             ),
         ):
             status, _, body = self.client.request("POST", "/api/v1/send-keys", payload)
@@ -1111,14 +1178,11 @@ class Suite:
                 status == 400,
                 f"{status} {body}",
             )
-        status, _, body = self.client.request(
-            "POST",
-            "/api/v1/send-keys",
-            {
-                "application_id": app_id,
-                "name": f"expiry-future-{self.suffix}",
-                "expires_at": "2099-01-01T08:00:00+08:00",
-            },
+        status, _, body = self.create_send_key(
+            app_id,
+            route_main_id,
+            f"expiry-future-{self.suffix}",
+            expires_at="2099-01-01T08:00:00+08:00",
         )
         expiry_key_id = body.get("id") if isinstance(body, dict) else None
         expiry_key = body.get("api_key") if isinstance(body, dict) else None
@@ -1216,6 +1280,601 @@ class Suite:
             )
             self.check("邮件正文包含通知 ID", notification_id in body_text, body_text[:300])
 
+        # 5.1 Task routes, route-bound send keys, skipped deliveries and
+        # route-scoped idempotency.
+        for label, payload in (
+            (
+                "缺少 application_id",
+                {"name": f"bad-{self.suffix}", "channels": [{"channel_id": log_id}]},
+            ),
+            (
+                "不存在的 application_id",
+                {
+                    "application_id": "missing-app",
+                    "name": f"bad-{self.suffix}",
+                    "channels": [{"channel_id": log_id}],
+                },
+            ),
+            (
+                "空白路由名称",
+                {
+                    "application_id": app_id,
+                    "name": "   ",
+                    "channels": [{"channel_id": log_id}],
+                },
+            ),
+            (
+                "缺少 channels",
+                {"application_id": app_id, "name": f"bad-{self.suffix}"},
+            ),
+            (
+                "空 channels",
+                {
+                    "application_id": app_id,
+                    "name": f"bad-{self.suffix}",
+                    "channels": [],
+                },
+            ),
+            (
+                "重复 channel_id",
+                {
+                    "application_id": app_id,
+                    "name": f"bad-{self.suffix}",
+                    "channels": [{"channel_id": log_id}, {"channel_id": log_id}],
+                },
+            ),
+            (
+                "非法 min_severity",
+                {
+                    "application_id": app_id,
+                    "name": f"bad-{self.suffix}",
+                    "channels": [{"channel_id": log_id, "min_severity": "loud"}],
+                },
+            ),
+            (
+                "不存在的渠道",
+                {
+                    "application_id": app_id,
+                    "name": f"bad-{self.suffix}",
+                    "channels": [{"channel_id": "missing-channel"}],
+                },
+            ),
+            (
+                "未知路由字段",
+                {
+                    "application_id": app_id,
+                    "name": f"bad-{self.suffix}",
+                    "channels": [{"channel_id": log_id}],
+                    "extra": True,
+                },
+            ),
+            (
+                "channels 内未知字段",
+                {
+                    "application_id": app_id,
+                    "name": f"bad-{self.suffix}",
+                    "channels": [{"channel_id": log_id, "extra": True}],
+                },
+            ),
+        ):
+            status, _, body = self.client.request("POST", "/api/v1/routes", payload)
+            self.check(
+                f"路由校验：{label}返回 400",
+                status == 400 and body.get("error", {}).get("code") == "invalid_request",
+                f"{status} {body}",
+            )
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/routes",
+            {
+                "application_id": app_id,
+                "name": f"main-{self.suffix}",
+                "channels": [{"channel_id": log_id}],
+            },
+        )
+        self.check(
+            "同应用路由重名返回 409",
+            status == 409 and body.get("error", {}).get("code") == "conflict",
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request("GET", "/api/v1/routes/missing")
+        self.check(
+            "查询不存在路由返回 404 route_not_found",
+            status == 404 and body.get("error", {}).get("code") == "route_not_found",
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "GET", f"/api/v1/routes?application_id={app_id}"
+        )
+        listed_routes = body.get("items", []) if isinstance(body, dict) else []
+        self.check(
+            "路由列表支持 application_id 过滤",
+            status == 200
+            and any(item.get("id") == route_main_id for item in listed_routes)
+            and all(item.get("application_id") == app_id for item in listed_routes),
+            f"{status} {body}",
+        )
+        for label, method, path, payload, expected_status, expected_code in (
+            ("空 PATCH", "PATCH", f"/api/v1/routes/{route_main_id}", {}, 400, "invalid_request"),
+            (
+                "channels 为空数组",
+                "PATCH",
+                f"/api/v1/routes/{route_main_id}",
+                {"channels": []},
+                400,
+                "invalid_request",
+            ),
+            (
+                "channels 为 null",
+                "PATCH",
+                f"/api/v1/routes/{route_main_id}",
+                {"channels": None},
+                400,
+                "invalid_request",
+            ),
+            (
+                "替换 channels 缺少 min_severity",
+                "PATCH",
+                f"/api/v1/routes/{route_main_id}",
+                {"channels": [{"channel_id": log_id}]},
+                400,
+                "invalid_request",
+            ),
+            (
+                "未知 PATCH 字段",
+                "PATCH",
+                f"/api/v1/routes/{route_main_id}",
+                {"name": "x", "unknown": 1},
+                400,
+                "invalid_request",
+            ),
+            ("删除路由", "DELETE", f"/api/v1/routes/{route_main_id}", None, 405, "method_not_allowed"),
+        ):
+            status, _, body = self.client.request(method, path, payload)
+            self.check(
+                f"路由操作：{label}返回 {expected_status} {expected_code}",
+                status == expected_status
+                and body.get("error", {}).get("code") == expected_code,
+                f"{status} {body}",
+            )
+
+        # Mixed outcome: log(info) delivers, webhook_fail(critical) is skipped.
+        mixed_name = f"mixed-{self.suffix}"
+        status, _, body = self.create_route(
+            app_id,
+            mixed_name,
+            [
+                {"channel_id": log_id, "min_severity": "info"},
+                {"channel_id": webhook_fail_id, "min_severity": "critical"},
+            ],
+        )
+        route_mixed_id = body.get("id") if isinstance(body, dict) else None
+        mixed_channels = {
+            item.get("channel_id"): item for item in body.get("channels", [])
+        } if isinstance(body, dict) else {}
+        self.check(
+            "创建混合级别路由返回 201 且渠道元数据完整",
+            status == 201
+            and isinstance(route_mixed_id, str)
+            and mixed_channels.get(log_id, {}).get("min_severity") == "info"
+            and mixed_channels.get(webhook_fail_id, {}).get("min_severity") == "critical"
+            and "config" not in json.dumps(body),
+            f"{status} {body}",
+        )
+        status, _, body = self.create_send_key(
+            app_id, route_mixed_id, f"mixed-key-{self.suffix}"
+        )
+        mixed_key_secret = body.get("api_key") if isinstance(body, dict) else None
+        mixed_key_id = body.get("id") if isinstance(body, dict) else None
+        self.check("创建混合路由发送密钥返回 201", status == 201, f"{status} {body}")
+        mixed_client = APIClient(self.client.base_url, mixed_key_secret)
+        status, _, body = mixed_client.request("GET", "/api/v1/send/channels")
+        mixed_supported = body.get("items", []) if isinstance(body, dict) else []
+        mixed_supported_map = {item.get("id"): item for item in mixed_supported}
+        self.check(
+            "混合路由发送密钥查询渠道包含 min_severity",
+            status == 200
+            and len(mixed_supported) == 2
+            and mixed_supported_map.get(log_id, {}).get("min_severity") == "info"
+            and mixed_supported_map.get(webhook_fail_id, {}).get("min_severity") == "critical"
+            and all("config" not in item for item in mixed_supported),
+            f"{status} {body}",
+        )
+        status, _, body = self.send_via_key(
+            mixed_client,
+            f"mixed-route-{self.suffix}",
+            "log succeeds while critical webhook is skipped",
+            severity="warning",
+        )
+        mixed_notification_id = body.get("id") if isinstance(body, dict) else None
+        mixed_deliveries = body.get("deliveries", []) if isinstance(body, dict) else []
+        mixed_by_id = {item.get("channel_id"): item for item in mixed_deliveries}
+        mixed_skipped = mixed_by_id.get(webhook_fail_id, {})
+        mixed_delivered = mixed_by_id.get(log_id, {})
+        self.check(
+            "混合路由按级别实际投递并跳过低级别渠道",
+            status == 201
+            and body.get("status") == "success"
+            and body.get("route_id") == route_mixed_id
+            and mixed_delivered.get("status") == "success"
+            and len(mixed_delivered.get("attempts", [])) == 1
+            and mixed_skipped.get("status") == "skipped"
+            and mixed_skipped.get("skip_reason") == "severity_below_minimum"
+            and not mixed_skipped.get("attempts")
+            and not mixed_skipped.get("error")
+            and mixed_skipped.get("finished_at") == body.get("created_at")
+            and all("channel_config" not in item for item in mixed_deliveries),
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "PATCH",
+            f"/api/v1/routes/{route_mixed_id}",
+            {
+                "name": f"mixed-renamed-{self.suffix}",
+                "channels": [{"channel_id": log_id, "min_severity": "warning"}],
+            },
+        )
+        self.check(
+            "PATCH 路由更新名称并整体替换渠道绑定",
+            status == 200
+            and body.get("name") == f"mixed-renamed-{self.suffix}"
+            and len(body.get("channels", [])) == 1
+            and body.get("channels", [{}])[0].get("channel_id") == log_id
+            and body.get("channels", [{}])[0].get("min_severity") == "warning",
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "GET", f"/api/v1/notifications/{mixed_notification_id}"
+        )
+        self.check(
+            "历史通知路由名称随路由重命名更新",
+            status == 200
+            and body.get("route_id") == route_mixed_id
+            and body.get("route_name") == f"mixed-renamed-{self.suffix}",
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "PATCH",
+            f"/api/v1/send-keys/{mixed_key_id}",
+            {"name": f"cannot-rename-{self.suffix}"},
+        )
+        self.check(
+            "PATCH 发送密钥仅允许 route_id，其他字段返回 400",
+            status == 400 and body.get("error", {}).get("code") == "invalid_request",
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "PATCH", f"/api/v1/send-keys/{mixed_key_id}", {}
+        )
+        self.check(
+            "PATCH 发送密钥空请求返回 400",
+            status == 400 and body.get("error", {}).get("code") == "invalid_request",
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "PATCH",
+            f"/api/v1/send-keys/{mixed_key_id}",
+            {"route_id": "missing-route"},
+        )
+        self.check(
+            "PATCH 发送密钥绑定不存在路由返回 400",
+            status == 400 and body.get("error", {}).get("code") == "invalid_request",
+            f"{status} {body}",
+        )
+
+        # All-skipped route: no real deliveries, no attempts, no external calls.
+        before_skipped_webhook = len(read_jsonl(self.mock_dir / "webhook.jsonl"))
+        status, _, body = self.create_route(
+            app_id,
+            f"all-skipped-{self.suffix}",
+            [
+                {"channel_id": log_id, "min_severity": "critical"},
+                {"channel_id": webhook_fail_id, "min_severity": "critical"},
+            ],
+        )
+        route_all_skipped_id = body.get("id") if isinstance(body, dict) else None
+        self.check("创建全跳过路由返回 201", status == 201 and isinstance(route_all_skipped_id, str), f"{status} {body}")
+        status, _, body = self.create_send_key(
+            app_id, route_all_skipped_id, f"all-skipped-key-{self.suffix}"
+        )
+        all_skipped_key_secret = body.get("api_key") if isinstance(body, dict) else None
+        self.check("创建全跳过路由发送密钥返回 201", status == 201, f"{status} {body}")
+        all_skipped_client = APIClient(self.client.base_url, all_skipped_key_secret)
+        status, _, body = self.send_via_key(
+            all_skipped_client,
+            f"all-skipped-{self.suffix}",
+            "all channels are below minimum severity",
+            severity="warning",
+        )
+        all_skipped_notification_id = body.get("id") if isinstance(body, dict) else None
+        all_skipped_deliveries = body.get("deliveries", []) if isinstance(body, dict) else []
+        self.check(
+            "全部跳过返回 201 且通知状态为 skipped",
+            status == 201
+            and body.get("status") == "skipped"
+            and body.get("route_id") == route_all_skipped_id
+            and body.get("finished_at") == body.get("created_at")
+            and len(all_skipped_deliveries) == 2
+            and all(
+                item.get("status") == "skipped"
+                and item.get("skip_reason") == "severity_below_minimum"
+                and not item.get("attempts")
+                and not item.get("error")
+                and item.get("finished_at") == body.get("created_at")
+                and "channel_config" not in item
+                for item in all_skipped_deliveries
+            ),
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "POST", f"/api/v1/notifications/{all_skipped_notification_id}/retry"
+        )
+        self.check(
+            "全部跳过通知无失败投递不可重试",
+            status == 409 and body.get("error", {}).get("code") == "no_failed_deliveries",
+            f"{status} {body}",
+        )
+        self.check(
+            "跳过投递不发起 Webhook 外呼",
+            len(read_jsonl(self.mock_dir / "webhook.jsonl")) == before_skipped_webhook,
+            f"before={before_skipped_webhook}",
+        )
+
+        # Disabled channel is skipped with channel_disabled.
+        status, _, body = self.create_channel(
+            f"disabled-route-{self.suffix}", "log", {"level": "info"}
+        )
+        disabled_channel_id = body.get("id") if isinstance(body, dict) else None
+        status, _, _ = self.client.request(
+            "PATCH", f"/api/v1/channels/{disabled_channel_id}", {"enabled": False}
+        )
+        self.check("禁用路由测试渠道返回 200", status == 200, str(status))
+        status, _, body = self.create_route(
+            app_id,
+            f"disabled-channel-route-{self.suffix}",
+            [{"channel_id": disabled_channel_id, "min_severity": "info"}],
+        )
+        route_disabled_channel_id = body.get("id") if isinstance(body, dict) else None
+        self.check(
+            "路由允许绑定已禁用渠道返回 201",
+            status == 201
+            and body.get("channels", [{}])[0].get("channel_enabled") is False,
+            f"{status} {body}",
+        )
+        status, _, body = self.create_send_key(
+            app_id, route_disabled_channel_id, f"disabled-channel-key-{self.suffix}"
+        )
+        disabled_channel_key_secret = body.get("api_key") if isinstance(body, dict) else None
+        disabled_channel_client = APIClient(self.client.base_url, disabled_channel_key_secret)
+        status, _, body = self.send_via_key(
+            disabled_channel_client,
+            f"disabled-channel-{self.suffix}",
+            "disabled channel must be skipped",
+            severity="info",
+        )
+        self.check(
+            "禁用渠道投递记录 skipped 与 channel_disabled",
+            status == 201
+            and body.get("status") == "skipped"
+            and len(body.get("deliveries", [])) == 1
+            and body.get("deliveries", [{}])[0].get("status") == "skipped"
+            and body.get("deliveries", [{}])[0].get("skip_reason") == "channel_disabled",
+            f"{status} {body}",
+        )
+
+        # Disabled route denies new sends but still allows idempotent replay.
+        status, _, body = self.create_route(
+            app_id,
+            f"disabled-route-{self.suffix}",
+            [{"channel_id": log_id, "min_severity": "info"}],
+        )
+        route_disabled_id = body.get("id") if isinstance(body, dict) else None
+        self.check("创建禁用流程路由返回 201", status == 201 and isinstance(route_disabled_id, str), f"{status} {body}")
+        status, _, body = self.create_send_key(
+            app_id, route_disabled_id, f"disabled-route-key-1-{self.suffix}"
+        )
+        disabled_route_key1 = APIClient(self.client.base_url, body.get("api_key"))
+        status, _, body = self.create_send_key(
+            app_id, route_disabled_id, f"disabled-route-key-2-{self.suffix}"
+        )
+        disabled_route_key2_secret = body.get("api_key") if isinstance(body, dict) else None
+        disabled_route_key2 = APIClient(self.client.base_url, disabled_route_key2_secret)
+        self.check("为禁用流程路由创建两个密钥返回 201", status == 201, f"{status} {body}")
+        status, _, body = self.send_via_key(
+            disabled_route_key1,
+            f"disabled-route-{self.suffix}",
+            "same payload",
+            severity="info",
+            idempotency_key=f"disabled-route-idem-{self.suffix}",
+        )
+        disabled_route_notification_id = body.get("id") if isinstance(body, dict) else None
+        self.check("禁用路由前首次发送返回 201", status == 201 and isinstance(disabled_route_notification_id, str), f"{status} {body}")
+        status, _, body = self.client.request(
+            "PATCH", f"/api/v1/routes/{route_disabled_id}", {"enabled": False}
+        )
+        self.check(
+            "禁用路由返回 200",
+            status == 200 and body.get("enabled") is False,
+            f"{status} {body}",
+        )
+        status, _, body = self.create_send_key(
+            app_id, route_disabled_id, f"disabled-route-key-3-{self.suffix}"
+        )
+        disabled_route_key3_secret = body.get("api_key") if isinstance(body, dict) else None
+        self.check(
+            "禁用路由仍允许创建发送密钥",
+            status == 201 and body.get("route_id") == route_disabled_id,
+            f"{status} {body}",
+        )
+        disabled_route_key3 = APIClient(self.client.base_url, disabled_route_key3_secret)
+        status, _, body = self.send_via_key(
+            disabled_route_key3, f"new-disabled-{self.suffix}", "must be denied", severity="info"
+        )
+        self.check(
+            "禁用路由的新发送返回 403 route_disabled",
+            status == 403 and body.get("error", {}).get("code") == "route_disabled",
+            f"{status} {body}",
+        )
+        status, _, body = disabled_route_key2.request("GET", "/api/v1/send/channels")
+        self.check(
+            "禁用路由查询可用渠道返回 403 route_disabled",
+            status == 403 and body.get("error", {}).get("code") == "route_disabled",
+            f"{status} {body}",
+        )
+        status, _, body = self.send_via_key(
+            disabled_route_key2,
+            f"disabled-route-{self.suffix}",
+            "same payload",
+            severity="info",
+            idempotency_key=f"disabled-route-idem-{self.suffix}",
+        )
+        self.check(
+            "禁用路由后已有幂等键仍可重放",
+            status == 201 and body.get("id") == disabled_route_notification_id,
+            f"{status} {body}",
+        )
+        status, _, body = self.send_via_key(
+            disabled_route_key2,
+            f"disabled-route-{self.suffix}",
+            "changed payload",
+            severity="info",
+            idempotency_key=f"disabled-route-idem-{self.suffix}",
+        )
+        self.check(
+            "禁用路由后同幂等键不同内容仍返回 409",
+            status == 409 and body.get("error", {}).get("code") == "idempotency_conflict",
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "PATCH", f"/api/v1/routes/{route_disabled_id}", {"enabled": True}
+        )
+        self.check("重新启用路由返回 200", status == 200 and body.get("enabled") is True, f"{status} {body}")
+        status, _, _ = disabled_route_key2.request("GET", "/api/v1/send/channels")
+        self.check("重新启用后禁用流程密钥恢复可用", status == 200, str(status))
+
+        # Key route rebinding uses PATCH /send-keys/{id} only.
+        status, _, body = self.create_send_key(
+            app_id, route_main_id, f"rebind-key-{self.suffix}"
+        )
+        rebind_key_id = body.get("id") if isinstance(body, dict) else None
+        rebind_key_secret = body.get("api_key") if isinstance(body, dict) else None
+        self.check("创建待调整路由密钥返回 201", status == 201 and isinstance(rebind_key_id, str), f"{status} {body}")
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/send-keys",
+            {"application_id": app_id, "name": f"missing-route-{self.suffix}"},
+        )
+        self.check(
+            "创建发送密钥缺少 route_id 返回 400",
+            status == 400 and body.get("error", {}).get("code") == "invalid_request",
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/send-keys",
+            {
+                "application_id": app_id,
+                "route_id": route_main_id,
+                "name": f"old-field-{self.suffix}",
+                "allowed_channels": [log_id],
+            },
+        )
+        self.check(
+            "创建发送密钥携带旧 allowed_channels 字段返回 400",
+            status == 400 and body.get("error", {}).get("code") == "invalid_request",
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "PATCH",
+            f"/api/v1/send-keys/{rebind_key_id}",
+            {"route_id": route_all_skipped_id},
+        )
+        self.check(
+            "PATCH 发送密钥调整路由返回 200",
+            status == 200
+            and body.get("route_id") == route_all_skipped_id
+            and body.get("route_name") == f"all-skipped-{self.suffix}",
+            f"{status} {body}",
+        )
+        rebind_client = APIClient(self.client.base_url, rebind_key_secret)
+        status, _, body = self.send_via_key(
+            rebind_client,
+            f"rebound-key-{self.suffix}",
+            "rebound route skips warning below critical",
+            severity="warning",
+        )
+        self.check(
+            "调整路由后的密钥按新路由过滤",
+            status == 201 and body.get("status") == "skipped" and body.get("route_id") == route_all_skipped_id,
+            f"{status} {body}",
+        )
+
+        # Send-key required severity and admin manual severity requirement.
+        status, _, body = mixed_client.request(
+            "POST",
+            "/api/v1/notifications",
+            {"title": "missing severity", "content": "must fail"},
+        )
+        self.check(
+            "发送密钥缺少 severity 返回 400",
+            status == 400 and body.get("error", {}).get("code") == "invalid_request",
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/notifications",
+            {
+                "title": "admin missing severity",
+                "content": "must fail",
+                "channels": [log_id],
+            },
+        )
+        self.check(
+            "管理员发送缺少 severity 返回 400",
+            status == 400
+            and "severity is required" in json.dumps(body, ensure_ascii=False),
+            f"{status} {body}",
+        )
+
+        # Route filter and skipped filters/export.
+        status, _, body = self.client.request(
+            "GET",
+            f"/api/v1/notifications?status=skipped&delivery_status=skipped&route_id={route_all_skipped_id}&limit=10",
+        )
+        skipped_filter_ids = {item.get("id") for item in body.get("items", [])} if isinstance(body, dict) else set()
+        self.check(
+            "通知列表支持 route_id/status=skipped/delivery_status=skipped 筛选",
+            status == 200
+            and all_skipped_notification_id in skipped_filter_ids
+            and all(item.get("route_id") == route_all_skipped_id for item in body.get("items", [])),
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "GET",
+            f"/api/v1/notifications/export?format=json&route_id={route_mixed_id}",
+        )
+        mixed_export_items = body.get("items", []) if isinstance(body, dict) else []
+        mixed_export = next((item for item in mixed_export_items if item.get("id") == mixed_notification_id), None)
+        export_skipped = [
+            delivery
+            for delivery in (mixed_export or {}).get("deliveries", [])
+            if delivery.get("status") == "skipped"
+        ]
+        self.check(
+            "通知 JSON 导出按路由筛选并包含跳过原因",
+            status == 200
+            and mixed_export is not None
+            and mixed_export.get("route_name") == f"mixed-renamed-{self.suffix}"
+            and len(export_skipped) == 1
+            and export_skipped[0].get("skip_reason") == "severity_below_minimum"
+            and not any(
+                "channel_config" in delivery
+                for item in mixed_export_items
+                for delivery in item.get("deliveries", [])
+            ),
+            f"{status} {body}",
+        )
+
         # 6. Single channel, unknown channel, disabled channel.
         status, _, body = self.send([log_id], title=f"单渠道-{self.suffix}")
         self.check(
@@ -1230,6 +1889,7 @@ class Suite:
             {
                 "title": "typo",
                 "content": "unknown field must be rejected",
+                "severity": "info",
                 "chanels": [log_id],
             },
         )
@@ -1268,6 +1928,7 @@ class Suite:
                 {
                     "title": f"缺少渠道-{self.suffix}",
                     "content": "must not send without channels",
+                    "severity": "info",
                 },
             ),
             (
@@ -1275,6 +1936,7 @@ class Suite:
                 {
                     "title": f"空渠道-{self.suffix}",
                     "content": "must not send with empty channels",
+                    "severity": "info",
                     "channels": [],
                 },
             ),
@@ -1351,50 +2013,84 @@ class Suite:
             f"{status} {body}",
         )
 
-        status, _, body = self.client.request(
-            "POST",
-            "/api/v1/send-keys",
-            {"application_id": app_id, "name": f"scope-a-{self.suffix}"},
+        status, _, body = self.create_route(
+            app_id,
+            f"scope-a-{self.suffix}",
+            [{"channel_id": log_id, "min_severity": "info"}],
+        )
+        route_scope_a_id = body.get("id") if isinstance(body, dict) else None
+        self.check("创建作用域路由 A 返回 201", status == 201 and isinstance(route_scope_a_id, str), f"{status} {body}")
+        status, _, body = self.create_route(
+            app_id,
+            f"scope-a2-{self.suffix}",
+            [{"channel_id": log_id, "min_severity": "info"}],
+        )
+        route_scope_a2_id = body.get("id") if isinstance(body, dict) else None
+        self.check("创建同应用第二个作用域路由 A2 返回 201", status == 201 and isinstance(route_scope_a2_id, str), f"{status} {body}")
+        status, _, body = self.create_route(
+            app2_id,
+            f"scope-b-{self.suffix}",
+            [{"channel_id": log_id, "min_severity": "info"}],
+        )
+        route_scope_b_id = body.get("id") if isinstance(body, dict) else None
+        self.check("创建作用域路由 B 返回 201", status == 201 and isinstance(route_scope_b_id, str), f"{status} {body}")
+
+        status, _, body = self.create_send_key(
+            app_id, route_scope_a_id, f"scope-a-{self.suffix}"
         )
         scope_key_a_id = body.get("id") if isinstance(body, dict) else None
         scope_key_a_secret = body.get("api_key") if isinstance(body, dict) else None
         self.check("创建作用域测试密钥 A 返回 201", status == 201, str(status))
-        status, _, body = self.client.request(
-            "POST",
-            "/api/v1/send-keys",
-            {"application_id": app2_id, "name": f"scope-b-{self.suffix}"},
+        status, _, body = self.create_send_key(
+            app_id, route_scope_a2_id, f"scope-a2-{self.suffix}"
+        )
+        scope_key_a2_secret = body.get("api_key") if isinstance(body, dict) else None
+        self.check("创建同应用另一路由密钥 A2 返回 201", status == 201, str(status))
+        status, _, body = self.create_send_key(
+            app2_id, route_scope_b_id, f"scope-b-{self.suffix}"
         )
         scope_key_b_secret = body.get("api_key") if isinstance(body, dict) else None
         self.check("创建作用域测试密钥 B 返回 201", status == 201, str(status))
         scope_client_a = APIClient(self.client.base_url, scope_key_a_secret)
+        scope_client_a2 = APIClient(self.client.base_url, scope_key_a2_secret)
         scope_client_b = APIClient(self.client.base_url, scope_key_b_secret)
 
         shared_idem = f"scope-idem-{self.suffix}"
-        status, _, body = scope_client_a.request(
-            "POST",
-            "/api/v1/notifications",
-            {
-                "title": f"scope-A-{self.suffix}",
-                "content": "payload A",
-                "channels": [log_id],
-            },
-            extra_headers={"Idempotency-Key": shared_idem},
+        status, _, body = self.send_via_key(
+            scope_client_a,
+            f"scope-A-{self.suffix}",
+            "payload A",
+            severity="info",
+            idempotency_key=shared_idem,
         )
         scope_notif_a = body.get("id") if isinstance(body, dict) else None
         self.check(
-            "应用 A 发送带幂等键通知返回 201",
-            status == 201 and isinstance(scope_notif_a, str),
-            f"{status}",
+            "应用 A 路由发送带幂等键通知返回 201",
+            status == 201 and isinstance(scope_notif_a, str) and body.get("route_id") == route_scope_a_id,
+            f"{status} {body}",
         )
-        status, _, body = scope_client_b.request(
-            "POST",
-            "/api/v1/notifications",
-            {
-                "title": f"scope-B-{self.suffix}",
-                "content": "payload B",
-                "channels": [log_id],
-            },
-            extra_headers={"Idempotency-Key": shared_idem},
+        status, _, body = self.send_via_key(
+            scope_client_a2,
+            f"scope-A2-{self.suffix}",
+            "payload A2",
+            severity="info",
+            idempotency_key=shared_idem,
+        )
+        scope_notif_a2 = body.get("id") if isinstance(body, dict) else None
+        self.check(
+            "同应用不同路由复用相同幂等键互不冲突",
+            status == 201
+            and isinstance(scope_notif_a2, str)
+            and scope_notif_a2 != scope_notif_a
+            and body.get("route_id") == route_scope_a2_id,
+            f"{status} {body}",
+        )
+        status, _, body = self.send_via_key(
+            scope_client_b,
+            f"scope-B-{self.suffix}",
+            "payload B",
+            severity="info",
+            idempotency_key=shared_idem,
         )
         scope_notif_b = body.get("id") if isinstance(body, dict) else None
         self.check(
@@ -1402,18 +2098,45 @@ class Suite:
             status == 201 and isinstance(scope_notif_b, str) and scope_notif_b != scope_notif_a,
             f"{status}",
         )
-        status, _, body = scope_client_a.request(
-            "POST",
-            "/api/v1/notifications",
-            {
-                "title": f"scope-A-{self.suffix}",
-                "content": "payload A changed",
-                "channels": [log_id],
-            },
-            extra_headers={"Idempotency-Key": shared_idem},
+        status, _, body = self.send_via_key(
+            scope_client_a,
+            f"scope-A-{self.suffix}",
+            "payload A",
+            severity="info",
+            idempotency_key=shared_idem,
         )
         self.check(
-            "同应用同幂等键不同内容返回 409",
+            "同路由相同幂等键与内容重放首次通知",
+            status == 201 and body.get("id") == scope_notif_a,
+            f"{status} {body}",
+        )
+        status, _, body = self.create_send_key(
+            app_id, route_scope_a_id, f"scope-a-rotated-{self.suffix}"
+        )
+        scope_key_a_rotated_secret = body.get("api_key") if isinstance(body, dict) else None
+        self.check("同路由轮换密钥创建返回 201", status == 201 and isinstance(scope_key_a_rotated_secret, str), f"{status} {body}")
+        scope_client_a_rotated = APIClient(self.client.base_url, scope_key_a_rotated_secret)
+        status, _, body = self.send_via_key(
+            scope_client_a_rotated,
+            f"scope-A-{self.suffix}",
+            "payload A",
+            severity="info",
+            idempotency_key=shared_idem,
+        )
+        self.check(
+            "同路由密钥轮换后共享幂等作用域可重放",
+            status == 201 and body.get("id") == scope_notif_a,
+            f"{status} {body}",
+        )
+        status, _, body = self.send_via_key(
+            scope_client_a,
+            f"scope-A-{self.suffix}",
+            "payload A changed",
+            severity="info",
+            idempotency_key=shared_idem,
+        )
+        self.check(
+            "同路由同幂等键不同内容返回 409",
             status == 409 and body.get("error", {}).get("code") == "idempotency_conflict",
             f"{status} {body}",
         )
@@ -1423,6 +2146,7 @@ class Suite:
             {
                 "title": f"scope-admin-{self.suffix}",
                 "content": "payload admin",
+                "severity": "info",
                 "channels": [log_id],
             },
             extra_headers={"Idempotency-Key": shared_idem},
@@ -1432,7 +2156,7 @@ class Suite:
             "管理员作用域相同幂等键独立返回 201",
             status == 201
             and isinstance(scope_notif_admin, str)
-            and scope_notif_admin not in (scope_notif_a, scope_notif_b),
+            and scope_notif_admin not in (scope_notif_a, scope_notif_a2, scope_notif_b),
             f"{status}",
         )
 
@@ -1443,6 +2167,8 @@ class Suite:
             "发送密钥使用后记录 last_used_at 和 use_count",
             status == 200
             and key_a_view is not None
+            and key_a_view.get("route_id") == route_scope_a_id
+            and key_a_view.get("route_name") == f"scope-a-{self.suffix}"
             and key_a_view.get("last_used_at") is not None
             and key_a_view.get("use_count", 0) >= 1,
             f"{status} {key_a_view}",
@@ -1458,16 +2184,12 @@ class Suite:
         )
         status, _, _ = scope_client_b.request("GET", "/api/v1/send/channels")
         self.check("停用应用的发送密钥查询渠道返回 401", status == 401, str(status))
-        status, _, _ = scope_client_b.request(
-            "POST",
-            "/api/v1/notifications",
-            {"title": "blocked", "content": "blocked", "channels": [log_id]},
+        status, _, _ = self.send_via_key(
+            scope_client_b, "blocked", "blocked", severity="info"
         )
         self.check("停用应用的发送密钥发送返回 401", status == 401, str(status))
-        status, _, body = self.client.request(
-            "POST",
-            "/api/v1/send-keys",
-            {"application_id": app2_id, "name": f"blocked-{self.suffix}"},
+        status, _, body = self.create_send_key(
+            app2_id, route_scope_b_id, f"blocked-{self.suffix}"
         )
         self.check(
             "停用应用创建发送密钥返回 400",
@@ -1477,7 +2199,7 @@ class Suite:
         status, _, body = self.client.request("GET", f"/api/v1/notifications/{scope_notif_b}")
         self.check(
             "停用应用后管理员仍可读取历史通知",
-            status == 200 and body.get("application_id") == app2_id,
+            status == 200 and body.get("application_id") == app2_id and body.get("route_id") == route_scope_b_id,
             f"{status} {body}",
         )
         status, _, body = self.client.request(
@@ -1525,7 +2247,7 @@ class Suite:
         )
         status, _, body = self.client.request(
             "GET",
-            f"/api/v1/notifications?q={urllib.parse.quote(self.suffix)}&from={wide_from}&to={wide_to}&limit=10",
+            f"/api/v1/notifications?q={urllib.parse.quote(self.suffix)}&from={wide_from}&to={wide_to}&limit=100",
         )
         keyword_ids = {item.get("id") for item in body.get("items", [])} if isinstance(body, dict) else set()
         self.check(
@@ -1550,7 +2272,7 @@ class Suite:
             status == 200
             and "text/csv" in headers.get("content-type", "")
             and "attachment; filename=\"notifications-" in headers.get("content-disposition", "")
-            and "id,application_id,application_name,title,content,severity,status,created_at,finished_at,delivery_count,success_count,failed_count,pending_count,channels" in csv_text
+            and "id,application_id,application_name,route_id,route_name,title,content,severity,status,created_at,finished_at,delivery_count,success_count,failed_count,pending_count,skipped_count,channels" in csv_text
             and "channel_config" not in csv_text
             and scope_notif_a in csv_text,
             f"{status} headers={headers}",
@@ -1583,15 +2305,12 @@ class Suite:
         self.check("发送密钥访问通知导出返回 403", status == 403, str(status))
 
         delete_idem = f"delete-scope-{self.suffix}"
-        status, _, body = scope_client_a.request(
-            "POST",
-            "/api/v1/notifications",
-            {
-                "title": f"delete-me-{self.suffix}",
-                "content": "to be deleted",
-                "channels": [log_id],
-            },
-            extra_headers={"Idempotency-Key": delete_idem},
+        status, _, body = self.send_via_key(
+            scope_client_a,
+            f"delete-me-{self.suffix}",
+            "to be deleted",
+            severity="info",
+            idempotency_key=delete_idem,
         )
         delete_notification_id = body.get("id") if isinstance(body, dict) else None
         self.check(
@@ -1611,15 +2330,12 @@ class Suite:
             "GET", f"/api/v1/notifications/{delete_notification_id}"
         )
         self.check("删除后通知详情返回 404", status == 404, str(status))
-        status, _, body = scope_client_a.request(
-            "POST",
-            "/api/v1/notifications",
-            {
-                "title": f"delete-me-{self.suffix}",
-                "content": "deleted then resent",
-                "channels": [log_id],
-            },
-            extra_headers={"Idempotency-Key": delete_idem},
+        status, _, body = self.send_via_key(
+            scope_client_a,
+            f"delete-me-{self.suffix}",
+            "deleted then resent",
+            severity="info",
+            idempotency_key=delete_idem,
         )
         self.check(
             "删除通知后同作用域幂等键可重新发送",
@@ -1636,6 +2352,7 @@ class Suite:
             {
                 "title": retry_title,
                 "content": "fails then retry succeeds",
+                "severity": "info",
                 "channels": [webhook_fail_id],
             },
         )
@@ -1700,6 +2417,7 @@ class Suite:
         large = {
             "title": "too-large",
             "content": "x" * (1024 * 1024 + 100),
+            "severity": "info",
             "channels": [log_id],
         }
         status, _, _ = self.client.request("POST", "/api/v1/notifications", large)
@@ -1709,14 +2427,38 @@ class Suite:
         )
         self.check("非法 JSON 返回 400", status == 400, str(status))
 
-        # 10. Delete a channel and verify it is gone.
-        status, _, _ = self.client.request("DELETE", f"/api/v1/channels/{log_id}")
-        self.check("删除渠道返回 204", status == 204, str(status))
-        status, _, _ = self.client.request("GET", f"/api/v1/channels/{log_id}")
+        # 10. Route-bound channel cannot be deleted; an unbound channel still
+        # cascades related notifications when deleted.
+        status, _, body = self.client.request("DELETE", f"/api/v1/channels/{log_id}")
+        self.check(
+            "路由绑定中的渠道删除返回 409 channel_in_use",
+            status == 409 and body.get("error", {}).get("code") == "channel_in_use",
+            f"{status} {body}",
+        )
+        status, _, body = self.create_channel(
+            f"deletable-{self.suffix}", "log", {"level": "info"}
+        )
+        deletable_channel_id = body.get("id") if isinstance(body, dict) else None
+        self.check("创建待删除渠道返回 201", status == 201 and isinstance(deletable_channel_id, str), f"{status} {body}")
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/notifications",
+            {
+                "title": f"delete-channel-{self.suffix}",
+                "content": "will be cascade deleted with channel",
+                "severity": "info",
+                "channels": [deletable_channel_id],
+            },
+        )
+        cascade_notification_id = body.get("id") if isinstance(body, dict) else None
+        self.check("创建待级联删除通知返回 201", status == 201 and isinstance(cascade_notification_id, str), f"{status} {body}")
+        status, _, _ = self.client.request("DELETE", f"/api/v1/channels/{deletable_channel_id}")
+        self.check("删除未绑定路由的渠道返回 204", status == 204, str(status))
+        status, _, _ = self.client.request("GET", f"/api/v1/channels/{deletable_channel_id}")
         self.check("删除后查询返回 404", status == 404, str(status))
-        status, _, _ = self.client.request("DELETE", f"/api/v1/channels/{log_id}")
+        status, _, _ = self.client.request("DELETE", f"/api/v1/channels/{deletable_channel_id}")
         self.check("重复删除返回 404", status == 404, str(status))
-        status, _, _ = self.client.request("GET", f"/api/v1/notifications/{notification_id}")
+        status, _, _ = self.client.request("GET", f"/api/v1/notifications/{cascade_notification_id}")
         self.check("删除渠道后关联通知记录返回 404", status == 404, str(status))
 
         print(f"\nE2E 结果: PASS={self.passed} FAIL={self.failed}")

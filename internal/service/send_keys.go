@@ -17,19 +17,17 @@ import (
 )
 
 const (
-	sendKeyPrefix              = "nh_send_"
-	apiKeyRandomBytes          = 32
-	maxSendKeyNameRunes        = 100
-	maxSendKeyAllowedChannels  = 100
-	maxSendKeyAllowedValueSize = 200
+	sendKeyPrefix       = "nh_send_"
+	apiKeyRandomBytes   = 32
+	maxSendKeyNameRunes = 100
 )
 
 // SendKeyInput describes a new managed send API key.
 type SendKeyInput struct {
-	ApplicationID   string
-	Name            string
-	AllowedChannels []string
-	ExpiresAt       *time.Time
+	ApplicationID string
+	RouteID       string
+	Name          string
+	ExpiresAt     *time.Time
 }
 
 // ListSendKeys returns all managed send API keys without their secrets.
@@ -37,8 +35,9 @@ func (s *Service) ListSendKeys(ctx context.Context) ([]model.SendKey, error) {
 	return s.store.ListSendKeys(ctx)
 }
 
-// CreateSendKey generates a new send-only API key. The plaintext key is
-// returned once and only its SHA-256 hash is persisted.
+// CreateSendKey generates a new send-only API key bound to an application
+// task route. The plaintext key is returned once and only its SHA-256 hash is
+// persisted.
 func (s *Service) CreateSendKey(ctx context.Context, in SendKeyInput) (*model.SendKey, string, error) {
 	applicationID := strings.TrimSpace(in.ApplicationID)
 	if applicationID == "" {
@@ -54,16 +53,16 @@ func (s *Service) CreateSendKey(ctx context.Context, in SendKeyInput) (*model.Se
 	if !app.Enabled {
 		return nil, "", fmt.Errorf("%w: application is disabled", ErrInvalidInput)
 	}
+	route, err := s.routeForApplication(ctx, app.ID, in.RouteID)
+	if err != nil {
+		return nil, "", err
+	}
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
 		return nil, "", fmt.Errorf("%w: send key name is required", ErrInvalidInput)
 	}
 	if utf8.RuneCountInString(name) > maxSendKeyNameRunes {
 		return nil, "", fmt.Errorf("%w: send key name must be at most %d characters", ErrInvalidInput, maxSendKeyNameRunes)
-	}
-	allowedChannels, err := normalizeSendKeyAllowedChannels(in.AllowedChannels)
-	if err != nil {
-		return nil, "", err
 	}
 	now := s.now().UTC()
 	expiresAt, err := normalizeKeyExpiry(in.ExpiresAt, now)
@@ -79,10 +78,11 @@ func (s *Service) CreateSendKey(ctx context.Context, in SendKeyInput) (*model.Se
 		ID:              newID(),
 		ApplicationID:   app.ID,
 		ApplicationName: app.Name,
+		RouteID:         route.ID,
+		RouteName:       route.Name,
 		Name:            name,
 		KeyHash:         hex.EncodeToString(sum[:]),
 		KeyHint:         sendKeyPrefix + "…" + plaintext[len(plaintext)-4:],
-		AllowedChannels: allowedChannels,
 		ExpiresAt:       expiresAt,
 		CreatedAt:       now,
 	}
@@ -90,6 +90,48 @@ func (s *Service) CreateSendKey(ctx context.Context, in SendKeyInput) (*model.Se
 		return nil, "", err
 	}
 	return key, plaintext, nil
+}
+
+// PatchSendKey binds or changes the task route of an existing send key.
+func (s *Service) PatchSendKey(ctx context.Context, id, routeID string) (*model.SendKey, error) {
+	key, err := s.store.GetSendKeyByID(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, ErrSendKeyNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find send key: %w", err)
+	}
+	route, err := s.routeForApplication(ctx, key.ApplicationID, routeID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.store.UpdateSendKeyRoute(ctx, key.ID, route.ID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, ErrSendKeyNotFound
+		}
+		return nil, fmt.Errorf("update send key route: %w", err)
+	}
+	key.RouteID = route.ID
+	key.RouteName = route.Name
+	return key, nil
+}
+
+func (s *Service) routeForApplication(ctx context.Context, applicationID, routeID string) (*model.SendRoute, error) {
+	routeID = strings.TrimSpace(routeID)
+	if routeID == "" {
+		return nil, fmt.Errorf("%w: route_id is required", ErrInvalidInput)
+	}
+	route, err := s.store.GetRoute(ctx, routeID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, fmt.Errorf("%w: route not found", ErrInvalidInput)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find route: %w", err)
+	}
+	if route.ApplicationID != applicationID {
+		return nil, fmt.Errorf("%w: route does not belong to application", ErrInvalidInput)
+	}
+	return route, nil
 }
 
 // GetSendKeyByID returns a managed send key by ID without exposing its hash.
@@ -134,27 +176,24 @@ func (s *Service) FindSendKeyByHash(ctx context.Context, hash string) (*model.Se
 	return key, nil
 }
 
-func normalizeSendKeyAllowedChannels(raw []string) ([]string, error) {
-	normalized := make([]string, 0, len(raw))
-	seen := make(map[string]struct{}, len(raw))
-	for _, item := range raw {
-		value := strings.TrimSpace(item)
-		if value == "" {
-			return nil, fmt.Errorf("%w: allowed_channels must not contain empty values", ErrInvalidInput)
-		}
-		if len(value) > maxSendKeyAllowedValueSize {
-			return nil, fmt.Errorf("%w: allowed channel value must be at most %d bytes", ErrInvalidInput, maxSendKeyAllowedValueSize)
-		}
-		if _, ok := seen[value]; ok {
+// ListRouteChannels returns enabled channels bound to the active route for a
+// send-only key, including each binding's minimum severity.
+func (s *Service) ListRouteChannels(ctx context.Context, applicationID, routeID string) ([]model.RouteChannel, error) {
+	route, err := s.ResolveSendRoute(ctx, applicationID, routeID)
+	if err != nil {
+		return nil, err
+	}
+	if !route.Enabled {
+		return nil, ErrRouteDisabled
+	}
+	channels := make([]model.RouteChannel, 0, len(route.Channels))
+	for _, binding := range route.Channels {
+		if binding.ChannelName == "" || binding.ChannelType == "" || !binding.ChannelEnabled {
 			continue
 		}
-		seen[value] = struct{}{}
-		normalized = append(normalized, value)
+		channels = append(channels, binding)
 	}
-	if len(normalized) > maxSendKeyAllowedChannels {
-		return nil, fmt.Errorf("%w: allowed_channels must contain at most %d entries", ErrInvalidInput, maxSendKeyAllowedChannels)
-	}
-	return normalized, nil
+	return channels, nil
 }
 
 func generateAPIKey(prefix string) (string, error) {

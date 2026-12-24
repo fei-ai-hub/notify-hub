@@ -80,9 +80,16 @@ func TestChannelAuditLogOmitsSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create channel: %v", err)
 	}
+	channelPayload, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create status = %d, want 201", resp.StatusCode)
+		t.Fatalf("create status = %d, body = %s, want 201", resp.StatusCode, channelPayload)
+	}
+	var channel struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(channelPayload, &channel); err != nil || channel.ID == "" {
+		t.Fatalf("decode channel response: %v body=%s", err, channelPayload)
 	}
 
 	appBody := `{"name":"audit-app"}`
@@ -108,7 +115,30 @@ func TestChannelAuditLogOmitsSecrets(t *testing.T) {
 		t.Fatalf("decode application response: %v body=%s", err, appPayload)
 	}
 
-	sendKeyBody := `{"application_id":"` + app.ID + `","name":"audit-key","allowed_channels":["log"]}`
+	routeBody := `{"application_id":"` + app.ID + `","name":"audit-route","channels":[{"channel_id":"` + channel.ID + `"}]}`
+	req, err = http.NewRequest(http.MethodPost, server.URL+"/api/v1/routes", bytes.NewReader([]byte(routeBody)))
+	if err != nil {
+		t.Fatalf("build route request: %v", err)
+	}
+	req.Header.Set("X-API-Key", testAPIKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("create route: %v", err)
+	}
+	routePayload, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create route status = %d, body = %s, want 201", resp.StatusCode, routePayload)
+	}
+	var route struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(routePayload, &route); err != nil || route.ID == "" {
+		t.Fatalf("decode route response: %v body=%s", err, routePayload)
+	}
+
+	sendKeyBody := `{"application_id":"` + app.ID + `","route_id":"` + route.ID + `","name":"audit-key"}`
 	req, err = http.NewRequest(http.MethodPost, server.URL+"/api/v1/send-keys", bytes.NewReader([]byte(sendKeyBody)))
 	if err != nil {
 		t.Fatalf("build send key request: %v", err)
@@ -130,6 +160,36 @@ func TestChannelAuditLogOmitsSecrets(t *testing.T) {
 	}
 	if err := json.Unmarshal(sendKeyPayload, &sendKey); err != nil || sendKey.ID == "" || sendKey.APIKey == "" {
 		t.Fatalf("decode send key response: %v", err)
+	}
+	routeUpdateBody := `{"name":"audit-route-renamed","enabled":false}`
+	req, err = http.NewRequest(http.MethodPatch, server.URL+"/api/v1/routes/"+route.ID, bytes.NewReader([]byte(routeUpdateBody)))
+	if err != nil {
+		t.Fatalf("build route update request: %v", err)
+	}
+	req.Header.Set("X-API-Key", testAPIKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("update route: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("update route status = %d, want 200", resp.StatusCode)
+	}
+	sendKeyUpdateBody := `{"route_id":"` + route.ID + `"}`
+	req, err = http.NewRequest(http.MethodPatch, server.URL+"/api/v1/send-keys/"+sendKey.ID, bytes.NewReader([]byte(sendKeyUpdateBody)))
+	if err != nil {
+		t.Fatalf("build send key update request: %v", err)
+	}
+	req.Header.Set("X-API-Key", testAPIKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("update send key: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("update send key status = %d, want 200", resp.StatusCode)
 	}
 	req, err = http.NewRequest(http.MethodDelete, server.URL+"/api/v1/send-keys/"+sendKey.ID, nil)
 	if err != nil {
@@ -184,10 +244,10 @@ func TestChannelAuditLogOmitsSecrets(t *testing.T) {
 
 	logged := logs.String()
 	if !strings.Contains(logged, "sender audit") || !strings.Contains(logged, "channel audit") ||
-		!strings.Contains(logged, "application audit") || !strings.Contains(logged, "send key audit") ||
-		!strings.Contains(logged, "admin key audit") ||
+		!strings.Contains(logged, "application audit") || !strings.Contains(logged, "route audit") ||
+		!strings.Contains(logged, "send key audit") || !strings.Contains(logged, "admin key audit") ||
 		!strings.Contains(logged, "action=create") || !strings.Contains(logged, "action=delete") ||
-		!strings.Contains(logged, "application_id="+app.ID) {
+		!strings.Contains(logged, "application_id="+app.ID) || !strings.Contains(logged, "route_id="+route.ID) {
 		t.Fatalf("audit log missing: %s", logged)
 	}
 	deleteAuditFound := false
@@ -202,7 +262,22 @@ func TestChannelAuditLogOmitsSecrets(t *testing.T) {
 	if !deleteAuditFound {
 		t.Fatalf("audit log missing delete send key event: %s", logged)
 	}
-	if strings.Contains(logged, "super-secret") || strings.Contains(logged, sendKey.APIKey) || strings.Contains(logged, adminKey.APIKey) {
-		t.Fatalf("audit log leaked a secret: %s", logged)
+	routeUpdateAuditFound := false
+	sendKeyUpdateAuditFound := false
+	for _, line := range strings.Split(strings.TrimSpace(logged), "\n") {
+		if strings.Contains(line, "route audit") && strings.Contains(line, "action=update") {
+			routeUpdateAuditFound = strings.Contains(line, "route_id="+route.ID)
+		}
+		if strings.Contains(line, "send key audit") && strings.Contains(line, "action=update") {
+			sendKeyUpdateAuditFound = strings.Contains(line, "send_key_id="+sendKey.ID) &&
+				strings.Contains(line, "route_id="+route.ID)
+		}
+	}
+	if !routeUpdateAuditFound || !sendKeyUpdateAuditFound {
+		t.Fatalf("audit log missing update events: route=%t sendKey=%t\n%s", routeUpdateAuditFound, sendKeyUpdateAuditFound, logged)
+	}
+	if strings.Contains(logged, "super-secret") || strings.Contains(logged, sendKey.APIKey) ||
+		strings.Contains(logged, adminKey.APIKey) || strings.Contains(logged, "ops@example.com") {
+		t.Fatalf("audit log leaked a secret or channel config: %s", logged)
 	}
 }

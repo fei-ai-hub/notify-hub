@@ -43,8 +43,15 @@ type Store interface {
 	GetSendKeyByHash(ctx context.Context, hash string) (*model.SendKey, error)
 	GetSendKeyByID(ctx context.Context, id string) (*model.SendKey, error)
 	ListSendKeys(ctx context.Context) ([]model.SendKey, error)
+	UpdateSendKeyRoute(ctx context.Context, id, routeID string) error
 	TouchSendKeyUsage(ctx context.Context, id string, usedAt time.Time) error
 	DeleteSendKey(ctx context.Context, id string) error
+
+	CreateRoute(ctx context.Context, route *model.SendRoute) error
+	GetRoute(ctx context.Context, id string) (*model.SendRoute, error)
+	ListRoutes(ctx context.Context, applicationID string) ([]model.SendRoute, error)
+	UpdateRoute(ctx context.Context, route *model.SendRoute, replaceChannels bool) error
+	RouteChannelInUse(ctx context.Context, channelID string) (bool, error)
 
 	CreateAdminKey(ctx context.Context, key *model.AdminKey) error
 	GetAdminKeyByHash(ctx context.Context, hash string) (*model.AdminKey, error)
@@ -53,7 +60,7 @@ type Store interface {
 
 	CreateNotification(ctx context.Context, notification *model.Notification, deliveries []model.Delivery) error
 	GetNotification(ctx context.Context, id string) (*model.Notification, error)
-	GetNotificationByIdempotencyKey(ctx context.Context, applicationID, key string) (*model.Notification, error)
+	GetNotificationByIdempotencyKey(ctx context.Context, scope model.IdempotencyScope, key string) (*model.Notification, error)
 	ListNotifications(ctx context.Context, filter model.NotificationFilter) ([]model.Notification, int, error)
 	ExportNotifications(ctx context.Context, filter model.NotificationFilter) ([]model.Notification, error)
 	StreamExportNotifications(ctx context.Context, filter model.NotificationFilter, yield func(*model.Notification) error) error

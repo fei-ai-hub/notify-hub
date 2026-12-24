@@ -159,20 +159,30 @@ func (s *Service) RetryNotification(ctx context.Context, id string) (*model.Noti
 }
 
 func deriveNotificationStatus(deliveries []model.Delivery) model.NotificationStatus {
-	successes := 0
-	pending := false
+	successes, failures, pending, skipped := 0, 0, false, 0
 	for _, delivery := range deliveries {
 		switch delivery.Status {
 		case model.DeliveryStatusSuccess:
 			successes++
+		case model.DeliveryStatusFailed:
+			failures++
 		case model.DeliveryStatusPending:
 			pending = true
+		case model.DeliveryStatusSkipped:
+			skipped++
 		}
 	}
 	if pending {
 		return model.StatusProcessing
 	}
-	if successes == len(deliveries) && len(deliveries) > 0 {
+	real := successes + failures
+	if real == 0 {
+		if skipped > 0 {
+			return model.StatusSkipped
+		}
+		return model.StatusFailed
+	}
+	if failures == 0 {
 		return model.StatusSuccess
 	}
 	if successes > 0 {

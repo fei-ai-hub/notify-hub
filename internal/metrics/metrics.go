@@ -51,6 +51,15 @@ var (
 		},
 	)
 
+	DeliveriesSkippedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "notify_hub",
+			Name:      "deliveries_skipped_total",
+			Help:      "Route deliveries skipped by channel type and reason.",
+		},
+		[]string{"type", "reason"},
+	)
+
 	NotificationRetriesTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "notify_hub",
@@ -68,6 +77,7 @@ func init() {
 		NotificationsTotal,
 		DeliveriesTotal,
 		DeliveriesInFlight,
+		DeliveriesSkippedTotal,
 		NotificationRetriesTotal,
 	)
 }

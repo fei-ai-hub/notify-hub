@@ -10,15 +10,16 @@
 
 ## 特性
 
-- **显式多渠道发送**：`channels` 必填（渠道 ID 或名称），不会隐式广播；单次最多 100 个目标，自动去重并并发投递
-- **应用与密钥归属**：应用作为稳定调用方主体，支持启停；一个应用可创建和轮换多个发送密钥，记录最近使用时间与使用次数；通知保存 `application_id` 并支持按应用查询历史，删除/过期密钥或停用应用不影响历史归属
-- **密钥由管理员在控制台创建**：管理员 API 密钥默认关闭且不归属应用；发送密钥归属应用，可配置允许渠道和过期时间；完整密钥只在创建时显示一次，服务端只保存 SHA-256 摘要
-- **发送密钥可用渠道查询**：`GET /api/v1/send/channels` 只返回当前密钥可投递的启用渠道（不含配置）
+- **任务路由免渠道发送**：应用下可创建多个任务路由，每个路由独立绑定渠道与最低告警级别；发送密钥绑定一个任务路由，调用方提交 `severity` 即可由服务端按 `severity >= min_severity` 过滤并投递，无需也不能传 `channels`
+- **应用、路由与密钥归属**：应用作为稳定调用方主体，支持启停；一个应用可配置多个任务路由、创建和轮换多个发送密钥，记录最近使用时间与使用次数；通知保存 `application_id`/`route_id` 并支持按应用或路由查询历史，删除/过期密钥或停用应用不影响历史归属
+- **显式跳过与手动发送**：低于路由最低级别、渠道禁用或不可用的投递记录为 `skipped`（带跳过原因、不发起外呼）；全部跳过时通知状态为 `skipped`，混合结果仅按实际投递汇总；管理员/Web 会话手动发送仍显式选择渠道
+- **密钥由管理员在控制台创建**：管理员 API 密钥默认关闭且不归属应用；发送密钥归属应用并绑定任务路由，可设置过期时间；完整密钥只在创建时显示一次，服务端只保存 SHA-256 摘要
+- **发送密钥可用渠道查询**：`GET /api/v1/send/channels` 发送密钥返回绑定路由中已启用的渠道及 `min_severity`，管理员返回全部启用渠道（不含配置）
 - **共享发信配置**：多个邮件渠道可复用同一 SMTP 发送端（主机、端口、账号、密码、发件人只保存一份），每个收件目标作为独立邮件渠道管理
 - **内置渠道**：Webhook、SMTP 邮件、IM 推送桥（DSH `im-push-bridge`）、本地日志四种
-- **发送审计与检索**：通知与每个渠道的投递结果落库，支持时间范围、关键词、渠道、投递状态筛选与分页；支持 CSV/JSON 导出和单条删除；每次投递尝试保留历史记录，管理员可手动重试失败渠道
+- **发送审计与检索**：通知与每个渠道的投递结果落库，支持时间范围、关键词、应用、路由、渠道、通知状态与投递状态（含 `skipped`）筛选与分页；支持 CSV/JSON 导出和单条删除；每次投递尝试保留历史记录，管理员可手动重试失败渠道（不重试跳过渠道）
 - **加密存储**：共享发信配置密码、Webhook 鉴权头、IM 推送桥密钥等敏感配置使用 AES-256-GCM 加密后写入 SQLite
-- **Web 管理台**：用户名密码登录、首次登录强制改密、发送通知、查看投递详情/尝试历史、手动重试失败渠道、筛选/导出/删除通知、管理应用启停与发送密钥轮换/渠道/发信配置/管理员密钥
+- **Web 管理台**：用户名密码登录、首次登录强制改密、发送通知、查看投递详情/尝试历史、手动重试失败渠道、筛选/导出/删除通知、管理应用/任务路由/发送密钥绑定与轮换/渠道/发信配置/管理员密钥
 - **安全防护**：API Key 鉴权、按凭据限流、登录与鉴权失败限流、Webhook 与 IM 推送桥 SSRF 防护（默认限制公网目标，可配置主机白名单）
 - **可靠性与可观测性**：SQLite WAL + 崩溃恢复、结构化日志、请求 ID、Prometheus 指标、优雅停机
 - **部署友好**：固定版本 GHCR 多架构镜像，Docker Compose 部署，SQLite 数据目录 bind mount 到宿主机
@@ -60,8 +61,9 @@ curl http://127.0.0.1:8080/readyz
 1. 首次登录使用默认账号 `admin` / 默认密码 `notify-hub`，登录后必须立即修改密码。
 2. 在「渠道管理」创建渠道；邮件渠道需先创建「发信配置」，再创建引用它的邮件渠道。
 3. 在「应用」页面创建业务应用（例如支付系统）；应用名称全局唯一，创建后不可删除，可重命名、启用或停用；停用会立即阻止其发送密钥并禁止新建密钥，重新启用后未过期密钥恢复可用。
-4. 外部业务系统使用发送密钥：在「应用」页面展开对应应用后点击「新建密钥」创建，可设置允许使用的渠道和可选过期时间；完整密钥只在创建时显示一次。同一应用内可保留多个密钥用于轮换：点击密钥行「轮换」会带入原密钥的允许渠道，新建新密钥 → 切换调用方 → 在新密钥弹窗确认删除旧密钥（不会自动删除），历史通知仍归属该应用。密钥列表展示最近使用时间与使用次数；停用应用会立即阻止其全部发送密钥（返回 `401`）并禁止新建密钥（返回 `400`），历史与密钥保留，可随时重新启用。
-5. 如需通过 API 管理渠道、密钥或查询历史记录，在「管理员密钥」页面按需创建管理员 API 密钥（默认关闭），同样支持设置过期时间；管理员密钥不归属应用。
+4. 展开应用创建任务路由（例如 `payment-alerts`）：填写路由名称、启用状态、渠道绑定列表及每个渠道的最低接收级别（`info`/`warning`/`critical`）；同一路由不能重复绑定同一渠道，应用下路由名称唯一，路由可编辑、启用/停用但不可删除。
+5. 外部业务系统使用发送密钥：在「应用」页面展开对应应用后点击「新建密钥」创建，必须选择所属任务路由（应用下没有路由时需先创建路由），可选设置过期时间；完整密钥只在创建时显示一次。同一应用内可保留多个密钥用于轮换：点击密钥行「轮换」会带入原密钥的任务路由，新建新密钥 → 切换调用方 → 在新密钥弹窗确认删除旧密钥（不会自动删除），历史通知仍归属该应用和路由。密钥行「调整路由」可补绑旧密钥或切换任务路由；停用应用会立即阻止其全部发送密钥（返回 `401`）并禁止新建密钥（返回 `400`），历史与密钥保留，可随时重新启用。
+6. 如需通过 API 管理渠道、路由、密钥或查询历史记录，在「管理员密钥」页面按需创建管理员 API 密钥（默认关闭），同样支持设置过期时间；管理员密钥不归属应用。
 
 ### 4. 调用 API
 
@@ -74,13 +76,13 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/channels \
   -H 'Content-Type: application/json' \
   -d '{"name":"local-log","type":"log","config":{"level":"info"}}'
 
-# 发送通知：channels 必填
+# 管理员手动发送通知：channels 必填，severity 必填
 curl -s -X POST http://127.0.0.1:8080/api/v1/notifications \
   -H "X-API-Key: $API_KEY" \
   -H 'Content-Type: application/json' \
   -d '{
     "title": "部署完成",
-    "content": "notify-hub v0.9.1 已上线",
+    "content": "notify-hub v0.11.0 已上线",
     "severity": "info",
     "metadata": {"env": "prod"},
     "channels": ["local-log"]
@@ -96,12 +98,23 @@ curl -s "http://127.0.0.1:8080/api/v1/notifications?limit=10" \
 ```bash
 export SEND_API_KEY='<在 Web 管理台「应用」下创建的发送密钥>'
 
-# 查询当前发送密钥可用的渠道
+# 查询当前发送密钥绑定路由中已启用的渠道（含 min_severity）
 curl -s http://127.0.0.1:8080/api/v1/send/channels \
   -H "X-API-Key: $SEND_API_KEY"
+
+# 使用发送密钥发送：不传 channels，由绑定路由决定渠道与级别过滤
+curl -s -X POST http://127.0.0.1:8080/api/v1/notifications \
+  -H "X-API-Key: $SEND_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "title": "支付回调失败",
+    "content": "订单 12345 连续重试 3 次仍失败",
+    "severity": "warning",
+    "metadata": {"order_id": "12345"}
+  }'
 ```
 
-发送通知必须显式填写 `channels`（至少一个渠道 ID 或名称）；省略、`null` 或传入空数组会返回 `400`，不会发送。发送密钥只能调用 `POST /api/v1/notifications` 和 `GET /api/v1/send/channels`，可配置允许渠道，支持每个发送密钥独立限流。
+管理员/Web 会话手动发送必须显式填写 `channels`（至少一个渠道 ID 或名称），省略、`null` 或传入空数组会返回 `400`，不会隐式广播。发送密钥发送时禁止在请求体出现 `channels` 字段（包括空数组、`null` 或非数组，均返回 `400 invalid_request`），目标渠道与最低级别完全由绑定路由决定；低于路由最低级别、渠道禁用或不可用会记录为 `skipped` 投递且不发起外呼，全部跳过时返回 `201` 且通知状态为 `skipped`。所有发送请求的 `severity` 均必填（`info`/`warning`/`critical`）。发送密钥只能调用 `POST /api/v1/notifications` 和 `GET /api/v1/send/channels`，支持每个发送密钥独立限流。
 
 > 生产部署注意：未经 TLS 代理时，API Key 和通知内容通过明文 HTTP 传输；请仅在本机或可信内网访问，公网必须使用 HTTPS。
 
@@ -126,13 +139,14 @@ SQLite
 
 一次发送的流程：
 
-1. 校验标题、内容、严重级别、metadata、必填的 `channels` 和幂等键。
-2. 带 `Idempotency-Key` 时按应用作用域检查已有通知（发送密钥为所属应用，管理员/Web 会话为空作用域）：同一作用域内容指纹一致返回已有结果，不一致返回 `409`；不同应用互不影响。
-3. 解析目标渠道（按密钥白名单校验）：邮件渠道加载共享发信配置并合并为完整的 SMTP 运行时配置；IM 推送桥在投递前校验共享出站白名单并构造不超过 4000 UTF-16 字符的纯文本请求。
-4. 在一个事务中写入 `processing` 通知和 `pending` 投递记录；发送密钥请求同时记录所属 `application_id`，管理员密钥或 Web 会话请求不归属应用。
-5. 并发调用各渠道，受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 和 `NOTIFY_DISPATCH_TIMEOUT` 限制。
-6. 写回各投递结果并追加投递尝试记录，汇总通知状态为 `success` / `partial` / `failed`。
-7. 管理员可在通知详情中手动重试失败渠道：同步使用当前渠道配置执行，只重试 `failed` 投递，保留尝试历史并重算通知状态；不自动重试。
+1. 鉴权并解析发送密钥绑定的任务路由：旧密钥未绑定路由返回 `403 route_not_configured`，路由不存在或不属于密钥所属应用返回 `403 route_unavailable`。
+2. 校验标题、内容、必填的 `severity`、metadata 和幂等键；发送密钥请求禁止出现 `channels`，管理员/Web 会话手动发送要求非空 `channels`。
+3. 带 `Idempotency-Key` 时按路由作用域检查已有通知（发送密钥为所属路由，管理员/Web 会话为空作用域；升级前旧通知兼容应用作用域）：同一作用域内容指纹一致返回已有结果（即使路由已禁用也可重放），不一致返回 `409`；不同路由/应用互不影响。新发送请求要求路由启用，否则返回 `403 route_disabled`。
+4. 解析目标渠道：邮件渠道加载共享发信配置并合并为完整的 SMTP 运行时配置；IM 推送桥在投递前校验共享出站白名单并构造不超过 4000 UTF-16 字符的纯文本请求。发送密钥按路由绑定的每个渠道判定：渠道缺失/不可用、渠道禁用、`severity < min_severity` 分别记录对应 `skip_reason` 的 `skipped` 投递，不发起外呼、不写尝试记录；其余为待投递记录。
+5. 在一个事务中写入通知与全部投递记录（含 `skipped`）；发送密钥请求同时记录所属 `application_id` 与 `route_id`，管理员密钥或 Web 会话请求不归属应用/路由。全部跳过时直接完成并返回 `skipped`。
+6. 仅对实际投递渠道并发调用，受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 和 `NOTIFY_DISPATCH_TIMEOUT` 限制。
+7. 写回实际投递结果并追加投递尝试记录，仅按实际投递汇总通知状态为 `success` / `partial` / `failed`；全部跳过为 `skipped`。
+8. 管理员可在通知详情中手动重试失败渠道：同步使用当前渠道配置执行，只重试 `failed` 投递（`skipped` 不参与），保留尝试历史并仅按实际投递重算通知状态；不自动重试。
 
 请求取消不会中断已开始的落库；投递使用独立超时上下文。详细设计见 [`docs/design.md`](docs/design.md)。
 
@@ -174,13 +188,14 @@ notify-hub/
 
 - **管理员 API 密钥默认关闭**：初始不存在任何管理员密钥，也不会从环境变量读取。需要在「管理员密钥」页面或由管理员会话调用 `POST /api/v1/admin-keys` 创建，可访问全部管理接口。
 - **应用**：在「应用」页面或通过 `/api/v1/applications` 创建和管理（可查看、创建、重命名、启用/停用，不可删除）；每个发送密钥必须归属一个启用的应用，同一应用可创建多个密钥用于轮换。停用应用后其发送密钥鉴权返回 `401`，新建发送密钥返回 `400 invalid_request`，已有密钥与历史保留，重新启用后未过期密钥恢复可用。
-- **发送密钥**：在「应用」页面展开应用后创建/删除/轮换，或通过 `POST /api/v1/send-keys` 创建时必须提供 `application_id`，名称在应用内唯一；列表和创建响应包含 `last_used_at` 与 `use_count`；仅供业务程序调用 `POST /api/v1/notifications` 和 `GET /api/v1/send/channels`；访问应用、渠道、发信配置、密钥管理、通知历史/导出/删除/重试或 `/metrics` 返回 `403`。
+- **任务路由**：属于应用，通过 `/api/v1/routes` 创建、查看、编辑（名称、启用状态、渠道绑定整体替换），不提供删除。`channels` 至少 1 项、最多 100 项且 `channel_id` 不能重复（可绑定已禁用渠道）；每项 `min_severity` 为 `info`/`warning`/`critical`，创建省略默认 `info`，PATCH 替换时每项必须显式提供。路由名称在应用内唯一，不存在返回 `404 route_not_found`。路由被禁用后新发送返回 `403 route_disabled`，但同路由幂等重放仍返回首次结果。
+- **发送密钥**：在「应用」页面展开应用后创建/删除/轮换/调整路由，或通过 `POST /api/v1/send-keys` 创建时必须提供 `application_id` 与属于该应用的任务路由 `route_id`，名称在应用内唯一；列表和创建响应包含 `route_id`/`route_name`、`last_used_at` 与 `use_count`，不再返回 `allowed_channels`。`PATCH /api/v1/send-keys/{id}` 只接受 `{"route_id":"..."}`，用于旧密钥补绑或调整路由。仅供业务程序调用 `POST /api/v1/notifications` 和 `GET /api/v1/send/channels`；访问应用、路由、渠道、发信配置、密钥管理、通知历史/导出/删除/重试或 `/metrics` 返回 `403`。创建/轮换路由被禁用的密钥允许，但新发送会返回 `403 route_disabled`。
 - 两类密钥的完整内容都只在创建响应中返回一次，数据库仅保存 SHA-256 摘要和 `key_hint`；删除后立即吊销。
 - 两类密钥创建时都可选填写 `expires_at`（RFC 3339 时间，必须晚于当前时间）；省略或 `null` 表示永不过期。到期、删除或所属应用停用后密钥请求返回 `401`，密钥记录仍保留在列表中供管理员查看或删除，不会删除历史通知记录。
-- 管理台「轮换」会预填原发送密钥的允许渠道，名称留空由管理员填写；旧密钥不会自动删除，创建成功后可确认删除旧密钥。发送密钥每次鉴权成功更新 `last_used_at` 并递增 `use_count`。
-- 使用发送密钥创建的通知记录保存该密钥所属应用的 `application_id`，通知列表/详情返回 `application_id`、`application_name`，并支持 `GET /api/v1/notifications?application_id=<id>` 筛选；管理员密钥、Web 会话和升级前旧通知不归属应用。应用重命名后历史通知展示当前名称。幂等键按 `(application_id, idempotency_key)` 作用域隔离，管理员/Web 会话共享空作用域；不同应用可独立使用同一幂等键。
-- 通知查询支持 `from`/`to`、`q`、`channel`、`delivery_status`（`channel` 与 `delivery_status` 同时提供时须匹配同一条投递记录）；`GET /api/v1/notifications/export` 导出 CSV/JSON（忽略分页、不含 `channel_config`）；`DELETE /api/v1/notifications/{id}` 删除通知并级联删除投递/尝试、释放幂等键；`POST /api/v1/notifications/{id}/retry` 仅管理员可同步重试失败投递。
-- 发送密钥可配置 `allowed_channels`（渠道 ID 或名称，最多 100 项）；留空表示允许所有已启用渠道。可用 `GET /api/v1/send/channels` 查询当前密钥可用的渠道。
+- 管理台「轮换」会预填原发送密钥的任务路由，名称留空由管理员填写；旧密钥不会自动删除，创建成功后可确认删除旧密钥。发送密钥每次鉴权成功更新 `last_used_at` 并递增 `use_count`。旧密钥 `route_id` 为空时，发送或查询可用渠道返回 `403 route_not_configured`，可通过 `PATCH /api/v1/send-keys/{id}` 补绑路由；不会把旧空 `allowed_channels` 自动转换为全渠道广播。
+- 使用发送密钥创建的通知记录保存该密钥所属应用的 `application_id` 与 `route_id`，通知列表/详情返回 `application_id`、`application_name`、`route_id`、`route_name`，并支持 `GET /api/v1/notifications?application_id=<id>&route_id=<id>` 筛选；管理员密钥、Web 会话和升级前旧通知不归属应用/路由。应用/路由重命名后历史通知展示当前名称。幂等键按发送密钥绑定路由作用域隔离（`route:<route_id>`），升级前旧通知保留应用作用域；管理员/Web 会话共享空作用域；不同路由/应用可独立使用同一幂等键。
+- 发送密钥提交通知时不传 `channels`（传入任何 `channels` 字段返回 `400 invalid_request`），`severity` 必填；按路由绑定逐渠道判定，低级别/禁用/不可用渠道为 `skipped`，全部跳过时通知状态为 `skipped` 并返回 `201`。`GET /api/v1/send/channels` 发送密钥返回绑定路由中已启用的渠道（含 `min_severity`），管理员返回全部启用渠道（无 `min_severity`）。
+- 通知查询支持 `from`/`to`、`q`、`application_id`、`route_id`、`channel`、`delivery_status`、`status`（`status`/`delivery_status` 含 `skipped`；`channel` 与 `delivery_status` 同时提供时须匹配同一条投递记录）；`GET /api/v1/notifications/export` 导出 CSV/JSON（忽略分页、不含 `channel_config`，CSV 新增 `route_id`、`route_name`、`skipped_count` 列）；`DELETE /api/v1/notifications/{id}` 与 `DELETE /api/v1/channels/{id}` 仅管理员可用并与手动重试串行，删除通知释放幂等键；渠道仍被任务路由绑定时删除返回 `409 channel_in_use`（优先于 `notification_processing`）；`POST /api/v1/notifications/{id}/retry` 仅管理员可同步重试失败投递，跳过投递不重试。
 - API Key 支持两种请求头：`X-API-Key: <key>` 或 `Authorization: Bearer <key>`。
 
 ### Web 管理台会话
@@ -298,12 +313,12 @@ notify-hub/
 
 - 一个邮件渠道允许填写一个或多个收件人；多个收件人仍属于同一渠道、同一条投递记录
 - 多个收件目标需要分别统计时，创建多个邮件渠道并引用同一 `sender_id` 即可
-- 每个邮件渠道可单独启用/禁用、修改收件人、被发送密钥允许渠道单独控制
+- 每个邮件渠道可单独启用/禁用、修改收件人，并可作为不同任务路由的渠道绑定（按路由最低级别控制）
 - `sender_id` 不存在时创建/更新渠道返回 `400`
 - 邮件正文为纯文本，主题为通知标题，附带严重级别、通知 ID 和 metadata
 - 投递快照记录解析后的脱敏配置（含 SMTP 主机、发件人、收件人和 `"password":"***"`）
 - 升级时旧版本的内联 SMTP 邮件渠道会自动迁移为共享发信配置 + 原邮件渠道，保留渠道 ID 和名称
-- 删除任一渠道时会级联删除所有包含该渠道投递记录的通知（及这些通知的全部投递记录）；不涉及该渠道的通知保留
+- 渠道仍被任一任务路由绑定时禁止删除（`DELETE /api/v1/channels/{id}` 返回 `409 channel_in_use`），需先从所有路由移除绑定；解绑后删除时会级联删除所有包含该渠道投递记录的通知（及这些通知的全部投递记录）；不涉及该渠道的通知保留
 
 ### 日志渠道
 
@@ -402,7 +417,7 @@ CI 配置位于 `.github/workflows/ci.yml`：push 和 PR 并行运行 `lint`（`
 
 - 使用独立项目名 `notify-hub-e2e`、随机宿主机端口和临时数据目录，不影响正在运行的 `notify-hub`
 - 启动隔离的容器、Mock Webhook 和 Mock SMTP 服务
-- 验证鉴权、应用管理（创建/重命名/启停）、发送密钥归属/使用统计/轮换（创建/列表/权限/吊销/过期）、可用渠道查询、按应用作用域幂等、必填渠道校验、渠道 CRUD、多渠道投递、Webhook/邮件/IM 推送桥实际投递、通知筛选/导出/删除、投递尝试历史与失败渠道手动重试、分页和请求限制
+- 验证鉴权、应用管理（创建/重命名/启停）、任务路由 CRUD/级别绑定、发送密钥路由绑定/使用统计/轮换/调整路由/旧密钥未绑定错误、可用渠道查询、按路由作用域幂等、发送密钥禁止 `channels` 与 `severity` 必填、路由跳过/全部跳过状态、渠道删除引用冲突、渠道 CRUD、多渠道投递、Webhook/邮件/IM 推送桥实际投递、通知筛选（含 `skipped`/路由）/导出/删除、投递尝试历史与失败渠道手动重试、分页和请求限制
 - 结束后自动删除测试容器和临时目录
 
 ```bash
@@ -416,7 +431,7 @@ python3 scripts/e2e_test.py --keep # 排查问题时保留容器、数据目录�
 
 ### 浏览器端到端测试
 
-`scripts/ui_test.mjs` 使用 Playwright 驱动真实 Chromium，CI 的 `browser-e2e` job 会在干净的临时数据库上启动服务并执行，验证登录/强制改密与会话 Cookie、渠道创建与编辑、应用启停与发送密钥轮换/删除旧密钥、通知发送/筛选/导出下载/尝试历史/失败重试/删除、退出与重新登录等关键 UI 路径。
+`scripts/ui_test.mjs` 使用 Playwright 驱动真实 Chromium，CI 的 `browser-e2e` job 会在干净的临时数据库上启动服务并执行，验证登录/强制改密与会话 Cookie、渠道创建与编辑、应用启停、任务路由创建/编辑、发送密钥绑定路由/轮换/调整路由、`skipped` 投递与跳过原因展示、通知筛选/导出下载/尝试历史/失败重试/删除、手动发送必填级别、退出与重新登录等关键 UI 路径。
 
 本地运行需要 Node.js 20+：
 
@@ -441,7 +456,7 @@ node scripts/ui_test.mjs
 curl -H "X-API-Key: $API_KEY" http://127.0.0.1:8080/metrics
 ```
 
-指标包括 `notify_hub_http_requests_total`、`notify_hub_http_request_duration_seconds`、`notify_hub_notifications_total`、`notify_hub_deliveries_total`、`notify_hub_deliveries_in_flight` 和 `notify_hub_notification_retries_total{status}`。手动重试计入投递次数/进行中投递数和重试指标，不重复增加 `notify_hub_notifications_total`。
+指标包括 `notify_hub_http_requests_total`、`notify_hub_http_request_duration_seconds`、`notify_hub_notifications_total{status}`（含 `skipped`）、`notify_hub_deliveries_total`、`notify_hub_deliveries_in_flight`、`notify_hub_deliveries_skipped_total{type,reason}` 和 `notify_hub_notification_retries_total{status}`。被跳过的投递不发起外呼，不计入投递次数/进行中投递数，仅计入跳过指标；手动重试计入投递次数/进行中投递数和重试指标，不重复增加 `notify_hub_notifications_total`。
 
 ### 版本
 
@@ -458,7 +473,7 @@ curl -H "X-API-Key: $API_KEY" http://127.0.0.1:8080/metrics
 
 发布新版本前需按组织发布规约判断版本号（纯文档、测试、CI 或无行为变化的内部重构不发版），并在收到明确发布指令后通过 `.github/workflows/bump-version.yml` / `scripts/bump_version.py` 统一更新 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose*.yaml`、`docs/operations.md` 等文件中的版本声明，不允许使用 `latest`；Dockerfile 基础镜像版本按需单独升级。部署节点只修改固定镜像 tag，然后 `docker compose pull && docker compose up -d`，禁止 `git clone`、`docker build` 或 `docker compose up --build`。
 
-升级默认保留现有数据库和数据目录内容；只有用户明确指示不保留数据时，才可重建或清空数据。升级到包含迁移 `012_application_disable_key_usage.sql`、`013_idempotency_scope.sql`、`014_delivery_attempts.sql` 的版本会新增应用启停/密钥使用字段、替换幂等唯一索引并新增投递尝试表（既有投递回填为第 1 次尝试）；旧版本程序不感知这些变更，完整回滚到旧版本需同时恢复升级前数据备份。
+升级默认保留现有数据库和数据目录内容；只有用户明确指示不保留数据时，才可重建或清空数据。升级到包含迁移 `012_application_disable_key_usage.sql`、`013_idempotency_scope.sql`、`014_delivery_attempts.sql`、`015_send_routes.sql` 的版本会新增应用启停/密钥使用字段、任务路由与路由渠道绑定表、发送密钥与通知 `route_id`、投递 `skip_reason`，并替换幂等唯一索引和新增投递尝试表（既有投递回填为第 1 次尝试）。迁移 `015` 后旧发送密钥 `route_id` 为空，发送/查询可用渠道返回 `403 route_not_configured`，需先在管理台创建任务路由并通过「调整路由」或 `PATCH /api/v1/send-keys/{id}` 补绑；不会把旧空 `allowed_channels` 自动迁移为全渠道广播。升级前请停服备份；旧版本程序不感知路由、应用停用、作用域幂等和尝试记录，完整回滚到旧版本需同时恢复升级前数据备份。
 
 ### 数据备份
 
@@ -476,12 +491,12 @@ SQLite 使用 WAL 模式，运行中直接复制文件可能丢失未检查点�
 
 ### 当前限制与取舍
 
-- 发送为同步执行：请求会等待所有渠道返回，受 `NOTIFY_DISPATCH_TIMEOUT` 限制
+- 发送为同步执行：请求会等待所有实际投递渠道返回，受 `NOTIFY_DISPATCH_TIMEOUT` 限制；`skipped` 投递不发起外呼
 - 进程在投递过程中崩溃时，下次启动会把遗留的 `processing` 通知收尾为 `success` / `partial` / `failed`，未完成的投递标记为失败；不会自动重新投递
 - 通知和投递记录默认保留 30 天，由 `NOTIFY_RETENTION_DAYS` 控制；清理会同时删除对应的幂等键和投递尝试，超期后用同一 key 重试会被视为新请求
-- 暂无自动重试/异步队列、模板、订阅和路由规则；失败渠道需管理员在通知详情中手动重试（同步执行，使用当前渠道配置）
-- 支持 `Idempotency-Key` 请求头：按应用作用域隔离，相同作用域内 key 且内容相同返回已有通知，内容不同返回 `409`；不同应用可复用同一 key；首次投递失败后用同一 key 重试会返回首次失败结果，不会重新投递
-- 通知历史支持时间范围、关键词、渠道和投递状态筛选；导出 CSV/JSON 不包含 `channel_config` 快照；删除通知会级联删除投递/尝试并释放对应幂等键
+- 暂无自动重试/异步队列、模板和订阅；任务路由仅支持按 `min_severity` 单调阈值过滤，失败渠道需管理员在通知详情中手动重试（同步执行，使用当前渠道配置；跳过投递不会重试）
+- 支持 `Idempotency-Key` 请求头：发送密钥按绑定路由作用域隔离（升级前旧通知兼容应用作用域），管理员/Web 会话共享空作用域；相同作用域内 key 且内容相同返回已有通知（路由禁用后仍可重放），内容不同返回 `409`；不同路由/应用可复用同一 key；首次投递失败后用同一 key 重试会返回首次失败结果，不会重新投递
+- 通知历史支持时间范围、关键词、应用、路由、渠道、通知状态和投递状态（含 `skipped`）筛选；导出 CSV/JSON 不包含 `channel_config` 快照；删除通知会级联删除投递/尝试并释放对应幂等键；路由绑定中的渠道禁止删除
 - 限流和鉴权失败计数都是单进程内存实现；多副本部署需要外部共享限流（当前 SQLite 设计也面向单实例）
 - 渠道配置与发信配置加密密钥丢失后无法恢复，需单独备份；加密密钥轮换需后续版本支持
 
@@ -489,7 +504,7 @@ SQLite 使用 WAL 模式，运行中直接复制文件可能丢失未检查点�
 
 1. 异步队列、失败重试和死信记录
 2. 通知模板与变量渲染
-3. 订阅偏好、路由规则和更细粒度限流
+3. 订阅偏好、更复杂的路由策略和更细粒度限流
 4. 多租户与权限角色（只读/分权）
 5. 渠道加密密钥轮换与多密钥解密支持
 

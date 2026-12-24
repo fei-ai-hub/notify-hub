@@ -422,8 +422,15 @@ func TestNotificationLifecycle(t *testing.T) {
 	if len(got.Deliveries) != 2 {
 		t.Fatalf("deliveries len = %d, want 2", len(got.Deliveries))
 	}
-	if got.Deliveries[1].Error != "boom" {
-		t.Fatalf("delivery error = %q, want boom", got.Deliveries[1].Error)
+	byID := make(map[string]model.Delivery, len(got.Deliveries))
+	for _, delivery := range got.Deliveries {
+		byID[delivery.ID] = delivery
+	}
+	if byID["dlv_1"].Status != model.DeliveryStatusSuccess {
+		t.Fatalf("dlv_1 = %+v, want success", byID["dlv_1"])
+	}
+	if byID["dlv_2"].Error != "boom" || byID["dlv_2"].Status != model.DeliveryStatusFailed {
+		t.Fatalf("dlv_2 = %+v, want failed with boom", byID["dlv_2"])
 	}
 
 	items, total, err := st.ListNotifications(ctx, model.NotificationFilter{
@@ -739,20 +746,23 @@ func TestNotificationIdempotencyScope(t *testing.T) {
 	if err := insert("ntf_a_dup", "app_a", "shared-key"); err == nil {
 		t.Fatal("duplicate idempotency key in same scope succeeded, want error")
 	}
-	for _, tc := range []struct{ appID, wantID string }{
-		{"app_a", "ntf_a"},
-		{"app_b", "ntf_b"},
-		{"", "ntf_admin"},
+	for _, tc := range []struct {
+		scope  model.IdempotencyScope
+		wantID string
+	}{
+		{model.IdempotencyScope{ApplicationID: "app_a"}, "ntf_a"},
+		{model.IdempotencyScope{ApplicationID: "app_b"}, "ntf_b"},
+		{model.IdempotencyScope{}, "ntf_admin"},
 	} {
-		got, err := st.GetNotificationByIdempotencyKey(ctx, tc.appID, "shared-key")
+		got, err := st.GetNotificationByIdempotencyKey(ctx, tc.scope, "shared-key")
 		if err != nil {
-			t.Fatalf("GetNotificationByIdempotencyKey(%q) error = %v", tc.appID, err)
+			t.Fatalf("GetNotificationByIdempotencyKey(%+v) error = %v", tc.scope, err)
 		}
 		if got.ID != tc.wantID {
-			t.Fatalf("GetNotificationByIdempotencyKey(%q) ID = %q, want %q", tc.appID, got.ID, tc.wantID)
+			t.Fatalf("GetNotificationByIdempotencyKey(%+v) ID = %q, want %q", tc.scope, got.ID, tc.wantID)
 		}
 	}
-	if _, err := st.GetNotificationByIdempotencyKey(ctx, "missing-app", "shared-key"); !errors.Is(err, ErrNotFound) {
+	if _, err := st.GetNotificationByIdempotencyKey(ctx, model.IdempotencyScope{ApplicationID: "missing-app"}, "shared-key"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing scope error = %v, want ErrNotFound", err)
 	}
 }

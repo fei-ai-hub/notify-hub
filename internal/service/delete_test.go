@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -72,7 +73,7 @@ func TestDeleteNotificationWaitsForManualRetry(t *testing.T) {
 	svc, st := newTestService(t, 2*time.Second)
 	ctx := t.Context()
 	createTestChannel(t, svc, "retry-delete-webhook", webhookConfig(t, server.URL, nil))
-	notification, err := svc.Send(ctx, service.SendInput{
+	notification, err := svc.Send(ctx, service.SendInput{Severity: model.SeverityInfo,
 		Title: "retry then delete", Content: "first fails", Channels: []string{"retry-delete-webhook"},
 	})
 	if err != nil {
@@ -133,7 +134,7 @@ func TestDeleteChannelWaitsForManualRetry(t *testing.T) {
 	svc, st := newTestService(t, 2*time.Second)
 	ctx := t.Context()
 	channelEntity := createTestChannel(t, svc, "retry-delete-channel-webhook", webhookConfig(t, server.URL, nil))
-	notification, err := svc.Send(ctx, service.SendInput{
+	notification, err := svc.Send(ctx, service.SendInput{Severity: model.SeverityInfo,
 		Title: "retry then delete channel", Content: "first fails", Channels: []string{"retry-delete-channel-webhook"},
 	})
 	if err != nil {
@@ -172,5 +173,55 @@ func TestDeleteChannelWaitsForManualRetry(t *testing.T) {
 	}
 	if _, err := st.GetNotification(ctx, notification.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("GetNotification(after channel delete) error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestDeleteChannelRouteBindingPrecedesProcessingNotification(t *testing.T) {
+	svc, st := newTestService(t, 2*time.Second)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	bound := createLogChannel(t, svc, "route-bound-log", true)
+	replacement := createLogChannel(t, svc, "replacement-log", true)
+	app, err := svc.CreateApplication(ctx, service.ApplicationInput{Name: "删除顺序"})
+	if err != nil {
+		t.Fatalf("CreateApplication(): %v", err)
+	}
+	route := createTestRoute(t, svc, app.ID, "alerts", routeChannel(bound.ID, model.SeverityInfo))
+
+	notificationID := "ntf_route_delete_precedence"
+	if err := st.CreateNotification(ctx, &model.Notification{
+		ID: notificationID, ApplicationID: app.ID, Title: "processing", Content: "body",
+		Severity: model.SeverityInfo, Metadata: json.RawMessage(`{}`),
+		Status: model.StatusProcessing, CreatedAt: now,
+	}, []model.Delivery{{
+		ID: "dlv_route_delete_precedence", NotificationID: notificationID,
+		ChannelID: bound.ID, ChannelName: bound.Name, ChannelType: bound.Type,
+		Status: model.DeliveryStatusPending, CreatedAt: now,
+	}}); err != nil {
+		t.Fatalf("seed processing notification: %v", err)
+	}
+
+	if err := svc.DeleteChannel(ctx, bound.ID); !errors.Is(err, service.ErrRouteChannelInUse) {
+		t.Fatalf("DeleteChannel(bound + processing) error = %v, want ErrRouteChannelInUse", err)
+	}
+	if _, err := st.GetChannel(ctx, bound.ID); err != nil {
+		t.Fatalf("channel disappeared after route-in-use rejection: %v", err)
+	}
+
+	replacementChannels := []service.RouteChannelInput{{ChannelID: replacement.ID, MinSeverity: model.SeverityInfo}}
+	if _, err := svc.UpdateRoute(ctx, route.ID, service.RoutePatch{Channels: &replacementChannels}); err != nil {
+		t.Fatalf("UpdateRoute(replace channel): %v", err)
+	}
+	if err := svc.DeleteChannel(ctx, bound.ID); !errors.Is(err, service.ErrNotificationProcessing) {
+		t.Fatalf("DeleteChannel(unbound + processing) error = %v, want ErrNotificationProcessing", err)
+	}
+	if err := st.RecordDeliveryAttempt(ctx, "dlv_route_delete_precedence", model.DeliveryStatusSuccess, "", now, now.Add(time.Second)); err != nil {
+		t.Fatalf("record delivery attempt: %v", err)
+	}
+	if err := st.UpdateNotificationResult(ctx, notificationID, model.StatusSuccess, now.Add(time.Second)); err != nil {
+		t.Fatalf("update notification result: %v", err)
+	}
+	if err := svc.DeleteChannel(ctx, bound.ID); err != nil {
+		t.Fatalf("DeleteChannel(unbound + completed) error = %v", err)
 	}
 }

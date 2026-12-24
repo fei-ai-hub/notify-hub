@@ -7,11 +7,18 @@
     success: '成功',
     partial: '部分成功',
     failed: '失败',
+    skipped: '已跳过',
   };
   const DELIVERY_STATUS_LABELS = {
     pending: '等待中',
     success: '成功',
     failed: '失败',
+    skipped: '已跳过',
+  };
+  const SKIP_REASON_LABELS = {
+    channel_unavailable: '渠道不可用',
+    channel_disabled: '渠道已禁用',
+    severity_below_minimum: '级别低于路由最低要求',
   };
   const SEVERITY_LABELS = {
     info: '信息',
@@ -36,7 +43,7 @@
     total: 0,
     limit: 20,
     offset: 0,
-    filters: { status: '', severity: '', applicationId: '', channel: '', deliveryStatus: '', from: '', to: '', q: '' },
+    filters: { status: '', severity: '', applicationId: '', routeId: '', channel: '', deliveryStatus: '', from: '', to: '', q: '' },
     loading: false,
     error: '',
   });
@@ -66,6 +73,8 @@
     applicationsError: '',
     expandedApplications: {},
     applicationEditor: null,
+    routes: [],
+    routeEditor: null,
     sendKeys: [],
     sendKeyEditor: null,
     newSendKey: null,
@@ -287,6 +296,8 @@
     state.applicationsError = '';
     state.expandedApplications = {};
     state.applicationEditor = null;
+    state.routeEditor = null;
+    state.routes = [];
     state.sendKeys = [];
     state.sendKeyEditor = null;
     state.newSendKey = null;
@@ -364,11 +375,12 @@
     state.applicationsLoading = true;
     if (routeAtStart === 'applications') render();
     try {
-      const [appData, keyData, channelData, senderData] = await Promise.all([
+      const [appData, keyData, channelData, senderData, routeData] = await Promise.all([
         apiRequest('/applications'),
         apiRequest('/send-keys'),
         apiRequest('/channels'),
         apiRequest('/senders'),
+        apiRequest('/routes'),
       ]);
       state.applications = (appData && appData.items) || [];
       state.applicationsError = '';
@@ -376,6 +388,7 @@
       state.sendKeys = (keyData && keyData.items) || [];
       state.channels = (channelData && channelData.items) || [];
       state.senders = (senderData && senderData.items) || [];
+      state.routes = (routeData && routeData.items) || [];
       state.channelsError = '';
       state.channelsLoaded = true;
     } catch (err) {
@@ -431,6 +444,7 @@
     if (f.status) params.set('status', f.status);
     if (f.severity) params.set('severity', f.severity);
     if (f.applicationId) params.set('application_id', f.applicationId);
+    if (f.routeId) params.set('route_id', f.routeId);
     if (f.channel) params.set('channel', f.channel);
     if (f.deliveryStatus) params.set('delivery_status', f.deliveryStatus);
     if (f.from) {
@@ -454,10 +468,11 @@
 
     const params = buildNotificationParams(true);
     try {
-      const [data, appData, channelData] = await Promise.all([
+      const [data, appData, channelData, routeData] = await Promise.all([
         apiRequest('/notifications?' + params.toString()),
         apiRequest('/applications'),
         apiRequest('/channels'),
+        apiRequest('/routes'),
       ]);
       if (seq !== notificationsSeq) return;
       state.applications = (appData && appData.items) || [];
@@ -466,6 +481,7 @@
       state.channels = (channelData && channelData.items) || [];
       state.channelsError = '';
       state.channelsLoaded = true;
+      state.routes = (routeData && routeData.items) || [];
       state.notifications.items = (data && Array.isArray(data.items)) ? data.items : [];
       state.notifications.total = Number(data && data.total) || 0;
       state.notifications.limit = Number(data && data.limit) || state.notifications.limit;
@@ -491,6 +507,7 @@
     state.adminKeyEditor = null;
     state.newAdminKey = null;
     state.applicationEditor = null;
+    state.routeEditor = null;
     state.detail = { id, loading: true, data: null, error: '' };
     renderModal();
     apiRequest('/notifications/' + encodeURIComponent(id))
@@ -515,6 +532,7 @@
     state.adminKeyEditor = null;
     state.newAdminKey = null;
     state.applicationEditor = null;
+    state.routeEditor = null;
     state.channelEditor = {
       mode: channel ? 'edit' : 'create',
       type: channel ? channel.type : 'webhook',
@@ -536,6 +554,7 @@
     state.adminKeyEditor = null;
     state.newAdminKey = null;
     state.applicationEditor = null;
+    state.routeEditor = null;
     state.senderEditor = {
       mode: sender ? 'edit' : 'create',
       sender: sender || null,
@@ -558,16 +577,79 @@
     state.adminKeyEditor = null;
     state.newAdminKey = null;
     state.applicationEditor = null;
+    state.routeEditor = null;
     state.sendKeyEditor = {
+      mode: sourceKey ? 'rotate' : 'create',
       applicationId: targetApplicationId,
+      routeId: sourceKey ? (sourceKey.route_id || '') : '',
       sourceKeyId: sourceKey ? sourceKey.id : '',
       sourceKeyName: sourceKey ? sourceKey.name : '',
-      prefillAllowedChannels: Array.isArray(sourceKey && sourceKey.allowed_channels) ? sourceKey.allowed_channels.slice() : [],
       error: '',
     };
     renderModal();
     window.requestAnimationFrame(() => {
       const name = byId('send-key-name');
+      if (name) name.focus();
+    });
+  }
+
+  function openSendKeyRouteEditor(applicationId, key) {
+    const targetApplicationId = (applicationId || '').trim();
+    if (!targetApplicationId || !key) return;
+    state.detail = { id: null, loading: false, data: null, error: '' };
+    state.channelEditor = null;
+    state.senderEditor = null;
+    state.newSendKey = null;
+    state.adminKeyEditor = null;
+    state.newAdminKey = null;
+    state.applicationEditor = null;
+    state.routeEditor = null;
+    state.sendKeyEditor = {
+      mode: 'rebind',
+      applicationId: targetApplicationId,
+      keyId: key.id,
+      keyName: key.name,
+      routeId: key.route_id || '',
+      error: '',
+    };
+    renderModal();
+    window.requestAnimationFrame(() => {
+      const routeSelect = byId('send-key-route-id');
+      if (routeSelect) routeSelect.focus();
+    });
+  }
+
+  function openRouteEditor(applicationId, route) {
+    const targetApplicationId = (applicationId || '').trim();
+    if (!targetApplicationId) return;
+    const application = (state.applications || []).find((app) => app.id === targetApplicationId);
+    state.detail = { id: null, loading: false, data: null, error: '' };
+    state.channelEditor = null;
+    state.senderEditor = null;
+    state.sendKeyEditor = null;
+    state.newSendKey = null;
+    state.adminKeyEditor = null;
+    state.newAdminKey = null;
+    state.applicationEditor = null;
+    const bindings = route && Array.isArray(route.channels) && route.channels.length
+      ? route.channels.map((binding) => ({
+          channel_id: binding.channel_id || '',
+          min_severity: binding.min_severity || 'info',
+        }))
+      : [{ channel_id: '', min_severity: 'info' }];
+    state.routeEditor = {
+      mode: route ? 'edit' : 'create',
+      applicationId: targetApplicationId,
+      applicationName: application ? application.name : (route && route.application_name) || '',
+      route: route || null,
+      draftName: route ? route.name || '' : '',
+      draftEnabled: route ? route.enabled !== false : true,
+      channels: bindings,
+      error: '',
+    };
+    renderModal();
+    window.requestAnimationFrame(() => {
+      const name = byId('route-name');
       if (name) name.focus();
     });
   }
@@ -580,6 +662,7 @@
     state.adminKeyEditor = null;
     state.newAdminKey = null;
     state.applicationEditor = null;
+    state.routeEditor = null;
     state.newSendKey = Object.assign({}, created, rotationSource ? {
       rotateFromId: rotationSource.id || '',
       rotateFromName: rotationSource.name || '',
@@ -595,6 +678,7 @@
     state.newSendKey = null;
     state.newAdminKey = null;
     state.applicationEditor = null;
+    state.routeEditor = null;
     state.adminKeyEditor = { error: '' };
     renderModal();
     window.requestAnimationFrame(() => {
@@ -611,6 +695,7 @@
     state.newSendKey = null;
     state.adminKeyEditor = null;
     state.applicationEditor = null;
+    state.routeEditor = null;
     state.newAdminKey = created;
     renderModal();
   }
@@ -623,6 +708,7 @@
     state.newSendKey = null;
     state.adminKeyEditor = null;
     state.newAdminKey = null;
+    state.routeEditor = null;
     state.applicationEditor = {
       mode: application ? 'edit' : 'create',
       application: application || null,
@@ -644,6 +730,7 @@
     state.adminKeyEditor = null;
     state.newAdminKey = null;
     state.applicationEditor = null;
+    state.routeEditor = null;
     renderModal();
   }
 
@@ -704,14 +791,19 @@
     return `${cfg.host || ''}:${cfg.port || 587} · ${cfg.from || '未设置发件人'} · ${tls}`;
   }
 
-  function allowedChannelLabel(value) {
-    const channel = (state.channels || []).find((item) => item.id === value || item.name === value);
-    return channel ? channel.name : value;
+  function summarizeRouteChannels(route) {
+    const bindings = route && Array.isArray(route.channels) ? route.channels : [];
+    if (!bindings.length) return '未绑定渠道';
+    return bindings.map((binding) => {
+      const name = binding.channel_name || binding.channel_id || '未知渠道';
+      const unavailable = binding.channel_enabled === false || !binding.channel_name ? '（不可用）' : '';
+      return `${name}${unavailable} >= ${SEVERITY_LABELS[binding.min_severity] || binding.min_severity || '信息'}`;
+    }).join('；');
   }
 
-  function summarizeAllowedChannels(allowed) {
-    if (!Array.isArray(allowed) || !allowed.length) return '全部启用渠道';
-    return allowed.map((item) => allowedChannelLabel(item)).join(', ');
+  function routeOptionLabel(route) {
+    const disabled = route.enabled === false ? '（已禁用）' : '';
+    return `${route.name}${disabled} · ${summarizeRouteChannels(route)}`;
   }
 
   function expiryBadge(expiresAt) {
@@ -910,10 +1002,10 @@
             <div class="form-row">
               <div class="field">
                 <label for="send-severity">严重级别</label>
-                <select id="send-severity">
+                <select id="send-severity" required>
                   ${option('info', '信息', 'info')}
-                  ${option('warning', '警告', 'warning')}
-                  ${option('critical', '严重', 'critical')}
+                  ${option('warning', '警告', 'info')}
+                  ${option('critical', '严重', 'info')}
                 </select>
               </div>
               <div class="field">
@@ -1008,6 +1100,7 @@
         <div class="meta-row">
           <span class="meta-item"><span class="meta-label">ID</span><code>${esc(notification.id)}</code></span>
           ${notification.application_name ? `<span class="meta-item"><span class="meta-label">应用</span>${esc(notification.application_name)}</span>` : ''}
+          ${notification.route_name || notification.route_id ? `<span class="meta-item"><span class="meta-label">任务路由</span>${esc(notification.route_name || notification.route_id)}</span>` : ''}
           <span class="meta-item"><span class="meta-label">级别</span>${severityBadge(notification.severity)}</span>
           <span class="meta-item"><span class="meta-label">创建时间</span>${esc(formatTime(notification.created_at))}</span>
         </div>
@@ -1043,6 +1136,7 @@
             <div class="cell-sub">${esc(truncate(item.content, 72))}</div>
           </td>
           <td>${item.application_name ? esc(item.application_name) : '—'}</td>
+          <td>${item.route_name || item.route_id ? esc(item.route_name || item.route_id) : '—'}</td>
           <td>${severityBadge(item.severity)}</td>
           <td>${statusBadge(item.status)}</td>
           <td class="nowrap">${esc(formatTime(item.created_at))}</td>
@@ -1059,6 +1153,7 @@
               <tr>
                 <th>标题</th>
                 <th>应用</th>
+                <th>任务路由</th>
                 <th>级别</th>
                 <th>状态</th>
                 <th>创建时间</th>
@@ -1084,6 +1179,7 @@
                 ${option('success', '成功', n.filters.status)}
                 ${option('partial', '部分成功', n.filters.status)}
                 ${option('failed', '失败', n.filters.status)}
+                ${option('skipped', '已跳过', n.filters.status)}
               </select>
             </div>
             <div class="field">
@@ -1103,6 +1199,17 @@
               </select>
             </div>
             <div class="field">
+              <label for="filter-route">任务路由</label>
+              <select id="filter-route">
+                ${option('', '全部任务路由', n.filters.routeId)}
+                ${(state.routes || []).map((route) => option(
+                  route.id,
+                  `${route.application_name || route.application_id || '未知应用'} / ${route.name}${route.enabled === false ? '（已禁用）' : ''}`,
+                  n.filters.routeId,
+                )).join('')}
+              </select>
+            </div>
+            <div class="field">
               <label for="filter-channel">渠道</label>
               <select id="filter-channel">
                 ${option('', '全部渠道', n.filters.channel)}
@@ -1116,6 +1223,7 @@
                 ${option('pending', '存在等待中投递', n.filters.deliveryStatus)}
                 ${option('success', '存在成功投递', n.filters.deliveryStatus)}
                 ${option('failed', '存在失败投递', n.filters.deliveryStatus)}
+                ${option('skipped', '存在已跳过投递', n.filters.deliveryStatus)}
               </select>
             </div>
             <div class="field">
@@ -1330,12 +1438,59 @@
     `;
   }
 
+  function renderApplicationRoutesPanel(app, routes) {
+    const rows = routes.map((route) => `
+      <tr>
+        <td>
+          <div class="cell-title">${esc(route.name)}</div>
+          <div class="cell-sub mono">${esc(truncate(route.id, 18))}</div>
+        </td>
+        <td><span class="badge ${route.enabled ? 'badge-success' : 'badge-muted'}">${route.enabled ? '已启用' : '已禁用'}</span></td>
+        <td><div class="config-summary">${esc(summarizeRouteChannels(route))}</div></td>
+        <td class="nowrap">${esc(formatTime(route.updated_at))}</td>
+        <td class="cell-actions">
+          <button class="btn btn-sm btn-ghost" type="button" data-action="edit-route" data-id="${esc(route.id)}" ${state.applicationsLoading ? 'disabled' : ''}>编辑</button>
+        </td>
+      </tr>
+    `).join('');
+    return `
+      <div class="app-routes-panel">
+        <div class="app-routes-panel-head">
+          <div>
+            <div class="cell-title">任务路由</div>
+            <div class="muted small">共 ${routes.length} 个任务路由；发送密钥必须绑定所属应用的路由，路由只可禁用，不可删除。</div>
+          </div>
+          <button class="btn btn-sm btn-ghost" type="button" data-action="new-application-route" data-id="${esc(app.id)}" ${state.applicationsLoading ? 'disabled' : ''}>新建路由</button>
+        </div>
+        ${routes.length
+          ? `<div class="table-wrap app-routes-table">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>路由名称</th>
+                    <th>状态</th>
+                    <th>渠道绑定</th>
+                    <th>更新时间</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>${rows}</tbody>
+              </table>
+            </div>`
+          : '<div class="empty-inline">该应用下还没有任务路由。请先创建任务路由，再新建或绑定发送密钥。</div>'}
+      </div>
+    `;
+  }
+
   function renderApplicationKeysPanel(app, keys) {
     const appEnabled = app.enabled !== false;
     const rows = keys.map((key) => {
       const lastUsed = key.last_used_at
         ? `${formatTime(key.last_used_at)} · ${Number(key.use_count) || 0} 次`
         : '从未使用';
+      const routeCell = key.route_id
+        ? `<div class="cell-title">${esc(key.route_name || key.route_id)}</div>${key.route_name ? '' : '<div class="cell-sub">路由不可用</div>'}`
+        : '<span class="badge badge-expired">未绑定路由</span><div class="cell-sub">旧密钥需调整路由后才能使用</div>';
       return `
       <tr>
         <td>
@@ -1343,11 +1498,12 @@
           <div class="cell-sub mono">${esc(truncate(key.id, 18))}</div>
         </td>
         <td><code class="key-hint">${esc(key.key_hint || '—')}</code></td>
-        <td><div class="config-summary">${esc(summarizeAllowedChannels(key.allowed_channels))}</div></td>
+        <td>${routeCell}</td>
         <td class="nowrap">${expiryBadge(key.expires_at)}</td>
         <td class="nowrap">${esc(lastUsed)}</td>
         <td class="nowrap">${esc(formatTime(key.created_at))}</td>
         <td class="cell-actions">
+          <button class="btn btn-sm btn-ghost" type="button" data-action="edit-send-key-route" data-id="${esc(key.id)}" ${state.applicationsLoading ? 'disabled' : ''}>调整路由</button>
           <button class="btn btn-sm btn-ghost" type="button" data-action="rotate-send-key" data-id="${esc(key.id)}" ${state.applicationsLoading || !appEnabled ? 'disabled' : ''}>轮换</button>
           <button class="btn btn-sm btn-danger-ghost" type="button" data-action="delete-send-key" data-id="${esc(key.id)}" ${state.applicationsLoading ? 'disabled' : ''}>删除</button>
         </td>
@@ -1359,7 +1515,7 @@
         <div class="app-keys-panel-head">
           <div>
             <div class="cell-title">发送密钥</div>
-            <div class="muted small">共 ${keys.length} 个发送密钥；同一应用内名称唯一，轮换时先创建新密钥、切换调用方后再删除旧密钥。</div>
+            <div class="muted small">共 ${keys.length} 个发送密钥；同一应用内名称唯一，创建和轮换时必须选择所属任务路由，轮换时先创建新密钥、切换调用方后再删除旧密钥。</div>
           </div>
         </div>
         ${keys.length
@@ -1369,7 +1525,7 @@
                   <tr>
                     <th>名称</th>
                     <th>密钥提示</th>
-                    <th>允许渠道</th>
+                    <th>所属路由</th>
                     <th>有效期</th>
                     <th>最近使用</th>
                     <th>创建时间</th>
@@ -1396,8 +1552,10 @@
     } else {
       const rows = applications.map((app) => {
         const appEnabled = app.enabled !== false;
+        const appRoutes = (state.routes || []).filter((route) => route.application_id === app.id);
         const appKeys = (state.sendKeys || []).filter((key) => key.application_id === app.id);
         const keyCount = appKeys.length;
+        const routeCount = appRoutes.length;
         const expanded = Boolean(state.expandedApplications && state.expandedApplications[app.id]);
         const appRow = `
           <tr>
@@ -1406,11 +1564,13 @@
               <div class="cell-sub mono">${esc(truncate(app.id, 18))}</div>
             </td>
             <td><span class="mono">${esc(app.id)}</span></td>
+            <td>${routeCount}</td>
             <td>${keyCount}</td>
             <td class="nowrap">${esc(formatTime(app.created_at))}</td>
             <td class="nowrap">${esc(formatTime(app.updated_at))}</td>
             <td class="cell-actions">
-              <button class="btn btn-sm btn-ghost" type="button" data-action="toggle-application-keys" data-id="${esc(app.id)}" aria-expanded="${expanded}">${expanded ? '收起密钥' : '查看密钥'}（${keyCount}）${expanded ? ' ▴' : ' ▾'}</button>
+              <button class="btn btn-sm btn-ghost" type="button" data-action="toggle-application-keys" data-id="${esc(app.id)}" aria-expanded="${expanded}">${expanded ? '收起路由与密钥' : '查看路由与密钥'}（${routeCount} 路由 / ${keyCount} 密钥）${expanded ? ' ▴' : ' ▾'}</button>
+              <button class="btn btn-sm btn-ghost" type="button" data-action="new-application-route" data-id="${esc(app.id)}" ${state.applicationsLoading ? 'disabled' : ''}>新建路由</button>
               <button class="btn btn-sm btn-ghost" type="button" data-action="new-application-key" data-id="${esc(app.id)}" ${state.applicationsLoading || !appEnabled ? 'disabled' : ''}>新建密钥</button>
               <button class="btn btn-sm btn-ghost" type="button" data-action="rename-application" data-id="${esc(app.id)}" ${state.applicationsLoading ? 'disabled' : ''}>重命名</button>
               <button class="btn btn-sm ${appEnabled ? 'btn-danger-ghost' : 'btn-ghost'}" type="button" data-action="toggle-application" data-id="${esc(app.id)}" ${state.applicationsLoading ? 'disabled' : ''}>${appEnabled ? '禁用' : '启用'}</button>
@@ -1420,7 +1580,12 @@
         if (!expanded) return appRow;
         return appRow + `
           <tr class="app-keys-row">
-            <td colspan="6">${renderApplicationKeysPanel(app, appKeys)}</td>
+            <td colspan="7">
+              <div class="app-expanded-stack">
+                ${renderApplicationRoutesPanel(app, appRoutes)}
+                ${renderApplicationKeysPanel(app, appKeys)}
+              </div>
+            </td>
           </tr>
         `;
       }).join('');
@@ -1432,6 +1597,7 @@
               <tr>
                 <th>名称</th>
                 <th>ID</th>
+                <th>路由数</th>
                 <th>密钥数</th>
                 <th>创建时间</th>
                 <th>更新时间</th>
@@ -1448,7 +1614,7 @@
         <div class="toolbar">
           <div>
             <h2>应用</h2>
-            <p class="muted small">共 ${applications.length} 个应用；展开应用行可管理其发送密钥，轮换密钥后仍可按应用查询历史通知。</p>
+            <p class="muted small">共 ${applications.length} 个应用；展开应用行可管理任务路由与发送密钥，密钥必须绑定所属应用的任务路由。</p>
           </div>
           <div class="toolbar-actions">
             <button class="btn btn-ghost" type="button" data-action="refresh-applications" ${state.applicationsLoading ? 'disabled' : ''}>刷新</button>
@@ -1556,12 +1722,16 @@
         html = renderDetailModal();
       } else if (state.applicationEditor) {
         html = renderApplicationEditorModal();
+      } else if (state.routeEditor) {
+        html = renderRouteEditorModal();
       } else if (state.channelEditor) {
         html = renderChannelEditorModal();
       } else if (state.senderEditor) {
         html = renderSenderEditorModal();
       } else if (state.sendKeyEditor) {
-        html = renderSendKeyEditorModal();
+        html = state.sendKeyEditor.mode === 'rebind'
+          ? renderSendKeyRouteEditorModal()
+          : renderSendKeyEditorModal();
       } else if (state.newSendKey) {
         html = renderNewSendKeyModal();
       } else if (state.adminKeyEditor) {
@@ -1578,6 +1748,9 @@
     const finished = delivery.finished_at ? formatTime(delivery.finished_at) : '';
     const error = delivery.error
       ? `<div class="delivery-error">${esc(delivery.error)}</div>`
+      : '';
+    const skip = delivery.skip_reason
+      ? `<div class="delivery-skip">跳过原因：${esc(SKIP_REASON_LABELS[delivery.skip_reason] || delivery.skip_reason)}</div>`
       : '';
     const config = includeConfig && delivery.channel_config
       ? `<details class="config-details"><summary>渠道配置快照</summary><pre class="code-block">${esc(prettyJSON(delivery.channel_config))}</pre></details>`
@@ -1609,6 +1782,7 @@
           ${statusBadge(delivery.status)}
         </div>
         ${error}
+        ${skip}
         ${attemptsHtml}
         ${config}
       </div>
@@ -1649,6 +1823,7 @@
           <div class="meta-row">
             <span class="meta-item"><span class="meta-label">ID</span><code>${esc(notification.id)}</code></span>
             ${notification.application_id || notification.application_name ? `<span class="meta-item"><span class="meta-label">应用</span>${esc(notification.application_name || notification.application_id)}${notification.application_id && notification.application_name ? ` <code>${esc(notification.application_id)}</code>` : ''}</span>` : ''}
+            ${notification.route_id || notification.route_name ? `<span class="meta-item"><span class="meta-label">任务路由</span>${esc(notification.route_name || notification.route_id)}${notification.route_id && notification.route_name ? ` <code>${esc(notification.route_id)}</code>` : ''}</span>` : ''}
             <span class="meta-item"><span class="meta-label">创建</span>${esc(formatTime(notification.created_at))}</span>
             ${notification.finished_at ? `<span class="meta-item"><span class="meta-label">完成</span>${esc(formatTime(notification.finished_at))}</span>` : ''}
           </div>
@@ -1810,29 +1985,90 @@
     `;
   }
 
+  function renderRouteEditorModal() {
+    const editor = state.routeEditor;
+    const isEdit = editor.mode === 'edit';
+    const channels = state.channels || [];
+    const bindings = editor.channels || [];
+    const channelOptions = (selectedId) => channels.length
+      ? channels.map((channel) => {
+          const label = `${channel.name}${channel.enabled ? '' : '（已禁用）'}`;
+          return option(channel.id, label, selectedId);
+        }).join('')
+      : option('', '暂无可用渠道', '');
+    const rows = bindings.map((binding, index) => `
+      <div class="route-binding-row" data-route-binding>
+        <div class="field">
+          <label for="route-channel-${index}">渠道</label>
+          <select id="route-channel-${index}" class="route-binding-channel" name="route-channel" ${channels.length ? '' : 'disabled'}>
+            ${option('', '请选择渠道', binding.channel_id || '')}
+            ${channelOptions(binding.channel_id)}
+          </select>
+        </div>
+        <div class="field">
+          <label for="route-min-severity-${index}">最低级别</label>
+          <select id="route-min-severity-${index}" class="route-binding-severity" name="route-min-severity">
+            ${['info', 'warning', 'critical'].map((value) => option(value, SEVERITY_LABELS[value] || value, binding.min_severity || 'info')).join('')}
+          </select>
+        </div>
+        <button class="btn btn-sm btn-danger-ghost route-binding-remove" type="button" data-action="remove-route-binding" ${bindings.length <= 1 ? 'disabled' : ''}>移除</button>
+      </div>
+    `).join('');
+    const disabled = channels.length === 0;
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-card modal-wide" role="dialog" aria-modal="true" aria-labelledby="route-modal-title">
+          <div class="modal-header">
+            <h2 id="route-modal-title">${isEdit ? '编辑任务路由' : '新建任务路由'}</h2>
+            <button class="icon-btn" type="button" data-action="close-modal" aria-label="关闭">×</button>
+          </div>
+          <form data-form="route" class="modal-body form-stack" novalidate>
+            <div class="field">
+              <label>所属应用</label>
+              <div class="cell-title">${esc(editor.applicationName || '—')}</div>
+            </div>
+            <div class="form-row">
+              <div class="field">
+                <label for="route-name">路由名称</label>
+                <input id="route-name" type="text" maxlength="100" value="${esc(editor.draftName || '')}" placeholder="例如：支付成功通知" required>
+                <p class="hint">同一应用内路由名称唯一；路由用于描述一个业务任务的消息投递策略。</p>
+              </div>
+              <div class="field checkbox-field align-end">
+                <label class="checkbox-label"><input id="route-enabled" type="checkbox" ${editor.draftEnabled !== false ? 'checked' : ''}> 启用该路由</label>
+              </div>
+            </div>
+            <div class="field">
+              <label>渠道绑定（至少一项，重复渠道需先移除）</label>
+              ${disabled ? '<div class="notice">还没有可用渠道，请先前往渠道管理创建渠道，再配置任务路由。</div>' : ''}
+              <div id="route-bindings" class="route-bindings">${rows}</div>
+              <div class="route-binding-actions">
+                <button class="btn btn-sm btn-ghost" type="button" data-action="add-route-binding" ${disabled ? 'disabled' : ''}>添加渠道绑定</button>
+                <span class="muted small">投递时按通知严重级别与渠道最低级别比较；低于最低级别、渠道禁用或不可用时记录为已跳过。</span>
+              </div>
+            </div>
+            <div class="form-error" id="route-error" ${editor.error ? '' : 'hidden'}>${esc(editor.error)}</div>
+            <div class="form-actions">
+              <button class="btn btn-ghost" type="button" data-action="close-modal">取消</button>
+              <button class="btn btn-primary" type="submit" ${disabled ? 'disabled' : ''}>${isEdit ? '保存修改' : '创建任务路由'}</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+  }
+
   function renderSendKeyEditorModal() {
     const editor = state.sendKeyEditor;
     const application = (state.applications || []).find((app) => app.id === editor.applicationId) || null;
-    const prefill = Array.isArray(editor.prefillAllowedChannels) ? editor.prefillAllowedChannels : [];
-    const channels = state.channels || [];
-    const channelOptions = channels.length
-      ? channels.map((channel) => {
-          const checked = prefill.includes(channel.id) || prefill.includes(channel.name);
-          return `
-          <label class="channel-option">
-            <input type="checkbox" name="send-key-channel" value="${esc(channel.id)}" ${checked ? 'checked' : ''}>
-            <span class="channel-option-main">
-              <span class="channel-option-name">${esc(channel.name)}</span>
-              <span class="muted small">${esc(CHANNEL_TYPE_LABELS[channel.type] || channel.type)}${channel.enabled ? '' : ' · 已禁用，启用后才可用'}</span>
-            </span>
-          </label>
-        `;
-        }).join('')
-      : '<div class="empty-inline">还没有渠道；不勾选允许渠道表示使用所有已启用渠道。</div>';
+    const routes = (state.routes || []).filter((route) => route.application_id === editor.applicationId);
+    const routeOptions = routes.length
+      ? `<option value="">请选择任务路由</option>${routes.map((route) => option(route.id, routeOptionLabel(route), editor.routeId || '')).join('')}`
+      : '<option value="">该应用暂无任务路由</option>';
     const isRotation = Boolean(editor.sourceKeyName);
+    const noRoutes = routes.length === 0;
     return `
       <div class="modal-backdrop">
-        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="send-key-modal-title">
+        <div class="modal-card modal-wide" role="dialog" aria-modal="true" aria-labelledby="send-key-modal-title">
           <div class="modal-header">
             <h2 id="send-key-modal-title">${isRotation ? '轮换发送密钥' : '新建发送密钥'}</h2>
             <button class="icon-btn" type="button" data-action="close-modal" aria-label="关闭">×</button>
@@ -1843,7 +2079,15 @@
               <div class="cell-title">${esc(application ? application.name : '—')}</div>
               <p class="hint">发送密钥将归属此应用；同一应用内名称唯一，可用于多密钥轮换。</p>
             </div>
-            ${isRotation ? `<div class="notice">正在轮换密钥「${esc(editor.sourceKeyName)}」：已带入允许渠道。旧密钥不会自动删除，请先切换调用方，再在创建结果中删除旧密钥。</div>` : ''}
+            ${isRotation ? `<div class="notice">正在轮换密钥「${esc(editor.sourceKeyName)}」：已带入原密钥的任务路由。旧密钥不会自动删除，请先切换调用方，再在创建结果中删除旧密钥。</div>` : ''}
+            ${noRoutes ? `<div class="notice notice-error">该应用下还没有任务路由，请先关闭此窗口并在应用下创建任务路由，再新建发送密钥。</div>` : ''}
+            <div class="field">
+              <label for="send-key-route">任务路由</label>
+              <select id="send-key-route" required ${noRoutes ? 'disabled' : ''}>
+                ${routeOptions}
+              </select>
+              <p class="hint">发送密钥的渠道与最低级别完全由绑定的任务路由决定；发送通知时不能指定渠道。</p>
+            </div>
             <div class="field">
               <label for="send-key-name">名称</label>
               <input id="send-key-name" type="text" maxlength="100" placeholder="${esc(isRotation ? editor.sourceKeyName + '-rotated' : '例如：primary')}" required>
@@ -1854,15 +2098,51 @@
               <input id="send-key-expires" type="datetime-local">
               <p class="hint">留空表示永不过期；按浏览器本地时区选择，保存为 UTC 时间。到期后该密钥请求返回 401，密钥记录仍保留供管理员查看或删除。</p>
             </div>
-            <div class="field">
-              <label>允许的渠道（可选）</label>
-              <div class="channel-picker scrollable">${channelOptions}</div>
-              <p class="hint">不勾选表示允许所有启用渠道；勾选后该密钥只能投递到选中的渠道，并且只能用其查询可用渠道。</p>
-            </div>
             <div class="form-error" id="send-key-error" ${editor.error ? '' : 'hidden'}>${esc(editor.error)}</div>
             <div class="form-actions">
               <button class="btn btn-ghost" type="button" data-action="close-modal">取消</button>
-              <button class="btn btn-primary" type="submit">创建发送密钥</button>
+              <button class="btn btn-primary" type="submit" ${noRoutes ? 'disabled' : ''}>创建发送密钥</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderSendKeyRouteEditorModal() {
+    const editor = state.sendKeyEditor;
+    const application = (state.applications || []).find((app) => app.id === editor.applicationId) || null;
+    const routes = (state.routes || []).filter((route) => route.application_id === editor.applicationId);
+    const noRoutes = routes.length === 0;
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="send-key-route-modal-title">
+          <div class="modal-header">
+            <h2 id="send-key-route-modal-title">调整发送密钥路由</h2>
+            <button class="icon-btn" type="button" data-action="close-modal" aria-label="关闭">×</button>
+          </div>
+          <form data-form="send-key-route" class="modal-body form-stack" novalidate>
+            <div class="field">
+              <label>所属应用</label>
+              <div class="cell-title">${esc(application ? application.name : '—')}</div>
+            </div>
+            <div class="field">
+              <label>发送密钥</label>
+              <div class="cell-title">${esc(editor.keyName || '—')}</div>
+            </div>
+            ${noRoutes ? `<div class="notice notice-error">该应用下还没有任务路由，请先创建任务路由再调整密钥绑定。</div>` : ''}
+            <div class="field">
+              <label for="send-key-route-id">任务路由</label>
+              <select id="send-key-route-id" required ${noRoutes ? 'disabled' : ''}>
+                <option value="">请选择任务路由</option>
+                ${routes.map((route) => option(route.id, routeOptionLabel(route), editor.routeId || '')).join('')}
+              </select>
+              <p class="hint">调整后该发送密钥立即改用新任务路由的渠道与最低级别；历史通知归属保持不变。</p>
+            </div>
+            <div class="form-error" id="send-key-route-error" ${editor.error ? '' : 'hidden'}>${esc(editor.error)}</div>
+            <div class="form-actions">
+              <button class="btn btn-ghost" type="button" data-action="close-modal">取消</button>
+              <button class="btn btn-primary" type="submit" ${noRoutes ? 'disabled' : ''}>保存路由</button>
             </div>
           </form>
         </div>
@@ -1891,9 +2171,13 @@
               <div class="cell-title">${esc(created.application_name || '—')}</div>
             </div>
             <div class="field">
+              <label>任务路由</label>
+              <div class="cell-title">${esc(created.route_name || created.route_id || '未绑定路由')}</div>
+            </div>
+            <div class="field">
               <label>发送密钥</label>
               <pre class="code-block key-secret">${esc(created.api_key)}</pre>
-              <p class="hint">允许的渠道：${esc(summarizeAllowedChannels(created.allowed_channels))} · 有效期：${created.expires_at ? esc(formatTime(created.expires_at)) : '永不过期'}</p>
+              <p class="hint">投递渠道由任务路由「${esc(created.route_name || created.route_id || '—')}」决定 · 有效期：${created.expires_at ? esc(formatTime(created.expires_at)) : '永不过期'}</p>
             </div>
             <div class="form-actions">
               ${created.rotateFromId && !created.rotateFromDeleted ? `<button class="btn btn-danger-ghost" type="button" data-action="delete-rotated-source-key" data-id="${esc(created.rotateFromId)}">删除旧密钥</button>` : ''}
@@ -2303,6 +2587,7 @@
       }
       const wasEdit = editor.mode === 'edit';
       state.applicationEditor = null;
+      state.routeEditor = null;
       renderModal();
       showToast(wasEdit ? '应用已重命名' : '应用已创建', 'success');
       await loadApplications();
@@ -2358,6 +2643,112 @@
     }
   }
 
+  function syncRouteBindingsFromModal() {
+    const editor = state.routeEditor;
+    if (!editor) return;
+    const nameInput = byId('route-name');
+    if (nameInput) editor.draftName = nameInput.value;
+    const enabledInput = byId('route-enabled');
+    if (enabledInput) editor.draftEnabled = enabledInput.checked;
+    const rows = Array.from(document.querySelectorAll('#route-bindings [data-route-binding]'));
+    if (!rows.length) return;
+    editor.channels = rows.map((row) => {
+      const channelSelect = row.querySelector('.route-binding-channel');
+      const severitySelect = row.querySelector('.route-binding-severity');
+      return {
+        channel_id: channelSelect ? channelSelect.value : '',
+        min_severity: severitySelect ? severitySelect.value : 'info',
+      };
+    });
+  }
+
+  function addRouteBinding() {
+    if (!state.routeEditor) return;
+    syncRouteBindingsFromModal();
+    state.routeEditor.channels.push({ channel_id: '', min_severity: 'info' });
+    state.routeEditor.error = '';
+    renderModal();
+  }
+
+  function removeRouteBinding(element) {
+    if (!state.routeEditor) return;
+    const row = element.closest('[data-route-binding]');
+    const rows = Array.from(document.querySelectorAll('#route-bindings [data-route-binding]'));
+    const index = rows.indexOf(row);
+    syncRouteBindingsFromModal();
+    if (index >= 0 && state.routeEditor.channels.length > 1) {
+      state.routeEditor.channels.splice(index, 1);
+      state.routeEditor.error = '';
+      renderModal();
+    }
+  }
+
+  async function handleRouteSubmit(form) {
+    const editor = state.routeEditor;
+    if (!editor) return;
+    const name = valueOf('route-name').trim();
+    if (!name) {
+      showFormError('route-error', '请输入任务路由名称');
+      return;
+    }
+    const rows = Array.from(form.querySelectorAll('#route-bindings [data-route-binding]'));
+    if (!rows.length) {
+      showFormError('route-error', '至少需要一个渠道绑定');
+      return;
+    }
+    const channels = [];
+    const seen = new Set();
+    for (let i = 0; i < rows.length; i += 1) {
+      const channelId = rows[i].querySelector('.route-binding-channel')?.value || '';
+      const minSeverity = rows[i].querySelector('.route-binding-severity')?.value || '';
+      if (!channelId) {
+        showFormError('route-error', `第 ${i + 1} 个渠道绑定尚未选择渠道`);
+        return;
+      }
+      if (seen.has(channelId)) {
+        showFormError('route-error', '同一任务路由不能重复绑定同一个渠道');
+        return;
+      }
+      seen.add(channelId);
+      if (!['info', 'warning', 'critical'].includes(minSeverity)) {
+        showFormError('route-error', `第 ${i + 1} 个渠道的最低级别无效`);
+        return;
+      }
+      channels.push({ channel_id: channelId, min_severity: minSeverity });
+    }
+    const body = {
+      name,
+      enabled: isChecked('route-enabled'),
+      channels,
+    };
+    const button = form.querySelector('button[type="submit"]');
+    setButtonLoading(button, true, editor.mode === 'edit' ? '保存中…' : '创建中…');
+    showFormError('route-error', '');
+    try {
+      if (editor.mode === 'edit') {
+        await apiRequest('/routes/' + encodeURIComponent(editor.route.id), {
+          method: 'PATCH',
+          body,
+        });
+      } else {
+        await apiRequest('/routes', {
+          method: 'POST',
+          body: Object.assign({ application_id: editor.applicationId }, body),
+        });
+      }
+      const wasEdit = editor.mode === 'edit';
+      state.routeEditor = null;
+      renderModal();
+      showToast(wasEdit ? '任务路由已更新' : '任务路由已创建', 'success');
+      await loadApplications();
+    } catch (err) {
+      setButtonLoading(button, false);
+      if (handleUnauthorized(err)) return;
+      showFormError('route-error', err.message);
+      showToast(err.message, 'error');
+    }
+  }
+
   async function handleSendKeySubmit(form) {
     const editor = state.sendKeyEditor;
     if (!editor) return;
@@ -2366,19 +2757,22 @@
       showFormError('send-key-error', '应用信息缺失，请关闭后重新打开');
       return;
     }
+    const routeId = valueOf('send-key-route');
+    if (!routeId) {
+      showFormError('send-key-error', '请选择所属任务路由；应用下没有任务路由时请先创建');
+      return;
+    }
     const name = valueOf('send-key-name').trim();
     if (!name) {
       showFormError('send-key-error', '请输入发送密钥名称');
       return;
     }
-    const allowedChannels = Array.from(form.querySelectorAll('input[name="send-key-channel"]:checked'))
-      .map((input) => input.value);
     const expiry = readOptionalExpiry('send-key-expires');
     if (expiry.error) {
       showFormError('send-key-error', expiry.error);
       return;
     }
-    const body = { application_id: applicationId, name, allowed_channels: allowedChannels };
+    const body = { application_id: applicationId, route_id: routeId, name };
     if (expiry.value) body.expires_at = expiry.value;
     const button = form.querySelector('button[type="submit"]');
     setButtonLoading(button, true, '创建中…');
@@ -2397,6 +2791,36 @@
       setButtonLoading(button, false);
       if (handleUnauthorized(err)) return;
       showFormError('send-key-error', err.message);
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function handleSendKeyRouteSubmit(form) {
+    const editor = state.sendKeyEditor;
+    if (!editor || editor.mode !== 'rebind') return;
+    const routeId = valueOf('send-key-route-id');
+    if (!routeId) {
+      showFormError('send-key-route-error', '请选择任务路由');
+      return;
+    }
+    const button = form.querySelector('button[type="submit"]');
+    setButtonLoading(button, true, '保存中…');
+    showFormError('send-key-route-error', '');
+    try {
+      await apiRequest('/send-keys/' + encodeURIComponent(editor.keyId), {
+        method: 'PATCH',
+        body: { route_id: routeId },
+      });
+      const applicationId = editor.applicationId;
+      state.expandedApplications[applicationId] = true;
+      state.sendKeyEditor = null;
+      renderModal();
+      showToast('发送密钥路由已调整', 'success');
+      await loadApplications();
+    } catch (err) {
+      setButtonLoading(button, false);
+      if (handleUnauthorized(err)) return;
+      showFormError('send-key-route-error', err.message);
       showToast(err.message, 'error');
     }
   }
@@ -2693,6 +3117,7 @@
       status: valueOf('filter-status'),
       severity: valueOf('filter-severity'),
       applicationId: valueOf('filter-application'),
+      routeId: valueOf('filter-route'),
       channel: valueOf('filter-channel'),
       deliveryStatus: valueOf('filter-delivery-status'),
       from: fromRaw,
@@ -2808,7 +3233,7 @@
         break;
       case 'reset-filters':
         state.notifications.filters = {
-          status: '', severity: '', applicationId: '', channel: '', deliveryStatus: '', from: '', to: '', q: '',
+          status: '', severity: '', applicationId: '', routeId: '', channel: '', deliveryStatus: '', from: '', to: '', q: '',
         };
         state.notifications.limit = 20;
         state.notifications.offset = 0;
@@ -2859,6 +3284,25 @@
       case 'new-application':
         openApplicationEditor(null);
         break;
+      case 'new-application-route':
+        openRouteEditor(element.dataset.id, null);
+        break;
+      case 'edit-route': {
+        const route = (state.routes || []).find((item) => item.id === element.dataset.id);
+        if (route) openRouteEditor(route.application_id, route);
+        break;
+      }
+      case 'add-route-binding':
+        addRouteBinding();
+        break;
+      case 'remove-route-binding':
+        removeRouteBinding(element);
+        break;
+      case 'edit-send-key-route': {
+        const key = (state.sendKeys || []).find((item) => item.id === element.dataset.id);
+        if (key) openSendKeyRouteEditor(key.application_id, key);
+        break;
+      }
       case 'toggle-application-keys': {
         const appId = element.dataset.id;
         if (appId) {
@@ -2944,7 +3388,9 @@
     else if (formType === 'channel') handleChannelSubmit(form);
     else if (formType === 'sender') handleSenderSubmit(form);
     else if (formType === 'application') handleApplicationSubmit(form);
+    else if (formType === 'route') handleRouteSubmit(form);
     else if (formType === 'send-key') handleSendKeySubmit(form);
+    else if (formType === 'send-key-route') handleSendKeyRouteSubmit(form);
     else if (formType === 'admin-key') handleAdminKeySubmit(form);
   });
 
@@ -2957,7 +3403,7 @@
   });
 
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && (state.detail.id !== null || state.channelEditor || state.senderEditor || state.sendKeyEditor || state.newSendKey || state.adminKeyEditor || state.newAdminKey || state.applicationEditor)) {
+    if (event.key === 'Escape' && (state.detail.id !== null || state.channelEditor || state.senderEditor || state.sendKeyEditor || state.newSendKey || state.adminKeyEditor || state.newAdminKey || state.applicationEditor || state.routeEditor)) {
       closeModal();
     }
   });

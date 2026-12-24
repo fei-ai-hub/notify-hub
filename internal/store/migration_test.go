@@ -151,7 +151,7 @@ func TestMigration010PreservesLegacyKeysWithoutExpiry(t *testing.T) {
 		t.Fatalf("GetSendKeyByHash(legacy) error = %v", err)
 	}
 	if sendKey.ID != "snd_legacy" || sendKey.Name != "legacy-send" || sendKey.KeyHint != "nh_send_…1234" ||
-		len(sendKey.AllowedChannels) != 1 || sendKey.AllowedChannels[0] != "ch_a" || sendKey.ExpiresAt != nil {
+		sendKey.RouteID != "" || sendKey.ExpiresAt != nil {
 		t.Fatalf("legacy send key after migration = %+v", sendKey)
 	}
 	adminKey, err := st.GetAdminKeyByHash(ctx, "legacy-admin-hash")
@@ -278,8 +278,7 @@ func TestMigration011MigratesLegacyKeysToApplications(t *testing.T) {
 	}
 	wantExpires, _ := time.Parse(time.RFC3339Nano, expiresAt)
 	if gotA.ApplicationID != "snd_legacy_a" || gotA.ApplicationName != "legacy-a" ||
-		gotA.Name != "legacy-a" || gotA.KeyHint != "nh_send_…aaaa" ||
-		len(gotA.AllowedChannels) != 1 || gotA.AllowedChannels[0] != "ch_a" ||
+		gotA.Name != "legacy-a" || gotA.KeyHint != "nh_send_…aaaa" || gotA.RouteID != "" ||
 		gotA.ExpiresAt == nil || !gotA.ExpiresAt.Equal(wantExpires) || !gotA.CreatedAt.Equal(wantFirstTime) {
 		t.Fatalf("migrated send key a = %+v", gotA)
 	}
@@ -396,7 +395,7 @@ func TestMigrationUpgradesInitialSchema(t *testing.T) {
 		t.Fatalf("legacy delivery channel_config = %s, want {}", got.Deliveries[0].ChannelConfig)
 	}
 
-	if _, err := st.GetNotificationByIdempotencyKey(ctx, "", "missing"); !errors.Is(err, ErrNotFound) {
+	if _, err := st.GetNotificationByIdempotencyKey(ctx, model.IdempotencyScope{}, "missing"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("idempotency lookup on upgraded database = %v, want ErrNotFound", err)
 	}
 
@@ -610,7 +609,7 @@ func TestMigration013ScopesIdempotencyKeys(t *testing.T) {
 	if err := insert("ntf_a_dup", "app_a"); err == nil {
 		t.Fatal("duplicate idempotency key in same scope succeeded, want error")
 	}
-	got, err := st.GetNotificationByIdempotencyKey(ctx, "app_a", "same-key")
+	got, err := st.GetNotificationByIdempotencyKey(ctx, model.IdempotencyScope{ApplicationID: "app_a"}, "same-key")
 	if err != nil || got.ID != "ntf_a" {
 		t.Fatalf("GetNotificationByIdempotencyKey(app_a) = %+v, %v", got, err)
 	}
@@ -670,5 +669,176 @@ func TestMigration014BackfillsDeliveryAttempts(t *testing.T) {
 		if delivery.FinishedAt == nil || attempt.FinishedAt == nil || !attempt.FinishedAt.Equal(*delivery.FinishedAt) {
 			t.Fatalf("delivery %s finished_at mismatch: attempt=%v delivery=%v", delivery.ID, attempt.FinishedAt, delivery.FinishedAt)
 		}
+	}
+}
+
+func TestMigration015AddsSendRoutesAndPreservesLegacyScopes(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "migration015.db")
+	db := createLegacyDatabaseBefore(t, path, "015_send_routes.sql")
+	createdAt := "2026-12-17T02:00:00.123456789Z"
+	finishedAt := "2026-12-17T02:00:01.123456789Z"
+	for _, app := range []struct{ id, name string }{
+		{"app_a", "A 应用"},
+		{"app_b", "B 应用"},
+	} {
+		if _, err := db.ExecContext(ctx, `
+			INSERT INTO applications (id, name, created_at, updated_at)
+			VALUES (?, ?, ?, ?)`, app.id, app.name, createdAt, createdAt); err != nil {
+			t.Fatalf("insert legacy application %s: %v", app.id, err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO channels (id, name, type, enabled, config, created_at, updated_at)
+		VALUES ('ch_log', 'log', 'log', 1, '{}', ?, ?)`, createdAt, createdAt); err != nil {
+		t.Fatalf("insert legacy channel: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO send_keys (id, application_id, name, key_hash, key_hint, allowed_channels, expires_at, created_at)
+		VALUES ('snd_legacy', 'app_a', 'legacy', 'legacy-hash', 'nh_send_…1234', '[]', NULL, ?)`,
+		createdAt); err != nil {
+		t.Fatalf("insert legacy send key: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO notifications
+			(id, application_id, title, content, severity, metadata, status, idempotency_key, idempotency_fingerprint, created_at, finished_at)
+		VALUES
+			('ntf_app_a', 'app_a', 'legacy a', 'body', 'info', '{}', 'success', 'old-key', 'fp', ?, ?),
+			('ntf_app_b', 'app_b', 'legacy b', 'body', 'info', '{}', 'success', 'old-key', 'fp', ?, ?),
+			('ntf_admin', NULL, 'legacy admin', 'body', 'info', '{}', 'success', 'old-key', 'fp', ?, ?)`,
+		createdAt, finishedAt, createdAt, finishedAt, createdAt, finishedAt); err != nil {
+		t.Fatalf("insert legacy notifications: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO deliveries
+			(id, notification_id, channel_id, channel_name, channel_type, channel_config, status, error, created_at, finished_at)
+		VALUES ('dlv_legacy', 'ntf_app_a', 'ch_log', 'log', 'log', '{}', 'success', '', ?, ?)`,
+		createdAt, finishedAt); err != nil {
+		t.Fatalf("insert legacy delivery: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close legacy database: %v", err)
+	}
+
+	st, err := Open(ctx, path, testStoreKey)
+	if err != nil {
+		t.Fatalf("open migrated database: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	var count int
+	if err := st.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM schema_migrations WHERE version = '015_send_routes.sql'`).Scan(&count); err != nil {
+		t.Fatalf("check migration 015: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("migration 015 count = %d, want 1", count)
+	}
+
+	legacyKey, err := st.GetSendKeyByID(ctx, "snd_legacy")
+	if err != nil {
+		t.Fatalf("GetSendKeyByID(legacy): %v", err)
+	}
+	if legacyKey.RouteID != "" || legacyKey.RouteName != "" {
+		t.Fatalf("legacy send key route = %q/%q, want empty", legacyKey.RouteID, legacyKey.RouteName)
+	}
+	var rawAllowed string
+	if err := st.db.QueryRowContext(ctx, `SELECT allowed_channels FROM send_keys WHERE id = 'snd_legacy'`).Scan(&rawAllowed); err != nil {
+		t.Fatalf("read preserved allowed_channels column: %v", err)
+	}
+	if rawAllowed != "[]" {
+		t.Fatalf("legacy allowed_channels column = %q, want unchanged []", rawAllowed)
+	}
+
+	legacyNotification, err := st.GetNotification(ctx, "ntf_app_a")
+	if err != nil {
+		t.Fatalf("GetNotification(legacy): %v", err)
+	}
+	if legacyNotification.RouteID != "" || legacyNotification.RouteName != "" {
+		t.Fatalf("legacy notification route = %q/%q, want empty", legacyNotification.RouteID, legacyNotification.RouteName)
+	}
+	if len(legacyNotification.Deliveries) != 1 || legacyNotification.Deliveries[0].SkipReason != "" ||
+		legacyNotification.Deliveries[0].Status != model.DeliveryStatusSuccess {
+		t.Fatalf("legacy deliveries = %+v", legacyNotification.Deliveries)
+	}
+
+	for _, tc := range []struct {
+		scope  model.IdempotencyScope
+		wantID string
+	}{
+		{model.IdempotencyScope{ApplicationID: "app_a"}, "ntf_app_a"},
+		{model.IdempotencyScope{ApplicationID: "app_b"}, "ntf_app_b"},
+		{model.IdempotencyScope{}, "ntf_admin"},
+	} {
+		got, err := st.GetNotificationByIdempotencyKey(ctx, tc.scope, "old-key")
+		if err != nil || got.ID != tc.wantID {
+			t.Fatalf("legacy lookup %+v = %+v, %v; want %s", tc.scope, got, err, tc.wantID)
+		}
+	}
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	for _, route := range []*model.SendRoute{
+		{ID: "route_a", ApplicationID: "app_a", Name: "alerts", Enabled: true, CreatedAt: now, UpdatedAt: now},
+		{ID: "route_b", ApplicationID: "app_b", Name: "alerts", Enabled: true, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := st.CreateRoute(ctx, route); err != nil {
+			t.Fatalf("CreateRoute(%s): %v", route.ID, err)
+		}
+	}
+	insertRouteNotification := func(id, appID, routeID, key string) error {
+		return st.CreateNotification(ctx, &model.Notification{
+			ID: id, ApplicationID: appID, RouteID: routeID,
+			Title: id, Content: "body", Severity: model.SeverityInfo,
+			Metadata: json.RawMessage(`{}`), Status: model.StatusSuccess,
+			IdempotencyKey: key, CreatedAt: now,
+		}, nil)
+	}
+	if err := insertRouteNotification("ntf_route_a", "app_a", "route_a", "old-key"); err != nil {
+		t.Fatalf("insert route_a notification reusing legacy app key: %v", err)
+	}
+	if err := insertRouteNotification("ntf_route_b", "app_b", "route_b", "old-key"); err != nil {
+		t.Fatalf("insert route_b notification reusing same key: %v", err)
+	}
+	if err := insertRouteNotification("ntf_route_a_dup", "app_a", "route_a", "old-key"); err == nil {
+		t.Fatal("duplicate route-scoped idempotency key succeeded")
+	}
+	for _, tc := range []struct {
+		scope  model.IdempotencyScope
+		wantID string
+	}{
+		{model.IdempotencyScope{RouteID: "route_a"}, "ntf_route_a"},
+		{model.IdempotencyScope{RouteID: "route_b"}, "ntf_route_b"},
+		// Legacy rows remain in their pre-upgrade application/admin scopes.
+		{model.IdempotencyScope{ApplicationID: "app_a"}, "ntf_app_a"},
+		{model.IdempotencyScope{}, "ntf_admin"},
+	} {
+		got, err := st.GetNotificationByIdempotencyKey(ctx, tc.scope, "old-key")
+		if err != nil || got.ID != tc.wantID {
+			t.Fatalf("post-migration lookup %+v = %+v, %v; want %s", tc.scope, got, err, tc.wantID)
+		}
+	}
+
+	if err := st.DeleteChannel(ctx, "ch_log"); err != nil {
+		t.Fatalf("DeleteChannel(unbound): %v", err)
+	}
+	// Keep the bindings table reachable by adding a new channel and route binding.
+	if err := st.CreateChannel(ctx, &model.Channel{
+		ID: "ch_new", Name: "new-log", Type: model.ChannelTypeLog, Enabled: true,
+		Config: json.RawMessage(`{}`), CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("CreateChannel(new): %v", err)
+	}
+	route, err := st.GetRoute(ctx, "route_a")
+	if err != nil {
+		t.Fatalf("GetRoute(route_a): %v", err)
+	}
+	route.Channels = []model.RouteChannel{{ChannelID: "ch_new", MinSeverity: model.SeverityInfo}}
+	route.UpdatedAt = now.Add(time.Minute)
+	if err := st.UpdateRoute(ctx, route, true); err != nil {
+		t.Fatalf("UpdateRoute(route_a bindings): %v", err)
+	}
+	inUse, err := st.RouteChannelInUse(ctx, "ch_new")
+	if err != nil || !inUse {
+		t.Fatalf("RouteChannelInUse(ch_new) = %v, %v, want true", inUse, err)
 	}
 }

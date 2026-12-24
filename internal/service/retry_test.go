@@ -55,7 +55,7 @@ func TestRetryNotificationSuccessAndMetrics(t *testing.T) {
 	deliveryFailedBefore := metricCounterValue(t, metrics.DeliveriesTotal.WithLabelValues(string(channelEntity.Type), string(model.DeliveryStatusFailed)))
 	deliverySuccessBefore := metricCounterValue(t, metrics.DeliveriesTotal.WithLabelValues(string(channelEntity.Type), string(model.DeliveryStatusSuccess)))
 
-	notification, err := svc.Send(ctx, service.SendInput{
+	notification, err := svc.Send(ctx, service.SendInput{Severity: model.SeverityInfo,
 		Title: "retry me", Content: "first attempt fails", Channels: []string{"retry-webhook"},
 	})
 	if err != nil {
@@ -181,7 +181,7 @@ func TestRetryUnavailableChannelRecordsFailedAttempt(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CreateChannel(): %v", err)
 	}
-	notification, err := svc.Send(ctx, service.SendInput{
+	notification, err := svc.Send(ctx, service.SendInput{Severity: model.SeverityInfo,
 		Title: "retry disabled", Content: "initial fails", Channels: []string{"retry-disabled-webhook"},
 	})
 	if err != nil {
