@@ -48,8 +48,8 @@ notify-hub 当前 `im_push_bridge` 渠道仅支持 `url`、`secret`、`timeout_s
 ```json
 {
   "text": "标题\n正文",
-  "target": "tgt_xxx",
-  "bot": "wechat-pf"
+  "target": "example-target",
+  "bot": "example-alias"
 }
 ```
 
@@ -61,10 +61,10 @@ notify-hub 当前 `im_push_bridge` 渠道仅支持 `url`、`secret`、`timeout_s
 
 IM 推送桥渠道表单新增两个可选输入：
 
-- `target`：placeholder `tgt_xxx 或 botId/tgt_xxx`，提示可从 DSH `/api/dsh-im-push/chats` 获取，留空时由上游在唯一会话下自动选择
-- `bot`：placeholder `wechat-pf`，提示用于同名 target 去歧义
+- `target`：placeholder `example-target 或 example-bot-id/example-target`，提示可从 DSH `/api/dsh-im-push/chats` 获取，留空时由上游在唯一会话下自动选择
+- `bot`：placeholder `example-alias`，提示用于同名 target 去歧义
 
-配置摘要格式示例：`<url> · target=tgt_xxx · bot=wechat-pf`，未设置时只显示 URL。
+配置摘要格式示例：`<url> · target=example-target · bot=example-alias`，未设置时只显示 URL。
 
 ### 兼容性与文档
 
