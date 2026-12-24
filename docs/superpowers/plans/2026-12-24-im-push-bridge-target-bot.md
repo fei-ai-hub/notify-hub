@@ -44,8 +44,8 @@
 
 ```go
 func TestIMPushBridgeSendIncludesTrimmedTargetAndBot(t *testing.T) {
-	// httptest server 捕获 payload；config 写 target: "  bot-ops/tgt_ops  "、bot: " wechat-pf "
-	// 断言 payload["target"] == "bot-ops/tgt_ops"、payload["bot"] == "wechat-pf"、payload["text"] 正确
+	// httptest server 捕获 payload；config 写 target: "  example-bot/example-target  "、bot: " example-alias "
+	// 断言 payload["target"] == "example-bot/example-target"、payload["bot"] == "example-alias"、payload["text"] 正确
 }
 
 func TestIMPushBridgeSendOmitsBlankTargetAndBot(t *testing.T) {
@@ -95,9 +95,9 @@ git commit -m "feat: support target/bot for im push bridge"
 
 在 `TestChannelSecretsAreRedactedAndPreserved` 的 IM push bridge 段：
 
-- 创建 config 带 `"target": "bot-ops/tgt_old"`、`"bot": "wechat-pf"`；断言响应/config 字段等于输入且 `secret == "***"`。
-- PATCH config 带 `"target": "tgt_new"`、不传 `bot`、`secret: "***"`、`timeout_seconds: 8`；断言 `storedBridgeConfig.Secret` 仍为原 `bridgeSecret`、`Target == "tgt_new"`、`Bot == ""`（键被清空）且响应中 secret 仍为 `***`。
-- PATCH 不带 `secret` 且传 `"target": "tgt_next"`；断言原 secret 仍保留、target 更新。
+- 创建 config 带 `"target": "example-bot/example-target-old"`、`"bot": "example-alias"`；断言响应/config 字段等于输入且 `secret == "***"`。
+- PATCH config 带 `"target": "example-target-new"`、不传 `bot`、`secret: "***"`、`timeout_seconds: 8`；断言 `storedBridgeConfig.Secret` 仍为原 `bridgeSecret`、`Target == "example-target-new"`、`Bot == ""`（键被清空）且响应中 secret 仍为 `***`。
+- PATCH 不带 `secret` 且传 `"target": "example-target-next"`；断言原 secret 仍保留、target 更新。
 
 - [ ] **Step 2: 运行测试确认失败**
 
@@ -134,8 +134,8 @@ git commit -m "test: cover im push bridge target/bot persistence"
 
 在 `scripts/ui_test.mjs` 的 IM 推送桥段：
 
-- 创建时填写 target `bot-ops/tgt_ops`、bot `wechat-pf`；断言响应 `config.target`、`config.bot` 和摘要包含 `target=bot-ops/tgt_ops`、`bot=wechat-pf`。
-- 编辑时断言两个输入回显原有值；把 target 改为 `tgt_new`、清空 bot、timeout 改 9；断言 PATCH 响应 `target == "tgt_new"`、`bot === undefined`、secret 仍为 `***`，且摘要显示 `target=tgt_new`、不包含 `bot=`。
+- 创建时填写 target `example-bot/example-target`、bot `example-alias`；断言响应 `config.target`、`config.bot` 和摘要包含 `target=example-bot/example-target`、`bot=example-alias`。
+- 编辑时断言两个输入回显原有值；把 target 改为 `example-target-new`、清空 bot、timeout 改 9；断言 PATCH 响应 `target == "example-target-new"`、`bot === undefined`、secret 仍为 `***`，且摘要显示 `target=example-target-new`、不包含 `bot=`。
 
 - [ ] **Step 2: 运行浏览器测试确认失败**
 

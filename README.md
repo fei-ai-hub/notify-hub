@@ -250,15 +250,15 @@ notify-hub/
   "name": "ops-im",
   "type": "im_push_bridge",
   "config": {
-    "url": "http://127.0.0.1:3179/api/dsh-im-push/send",
+    "url": "http://bridge.internal.example/api/dsh-im-push/send",
     "secret": "at-least-16-characters",
     "timeout_seconds": 10,
-    "alias": "wechat-pf"
+    "alias": "example-alias"
   }
 }
 ```
 
-- `url` 必填，填写上游桥的**完整发送端点**（默认 `http://127.0.0.1:3179/api/dsh-im-push/send`，上游 `path` 可配置）；仅支持 `http`/`https`，禁止在 URL 中携带用户信息
+- `url` 必填，填写上游桥的**完整发送端点**（默认 `http://bridge.internal.example/api/dsh-im-push/send`，上游 `path` 可配置）；仅支持 `http`/`https`，禁止在 URL 中携带用户信息
 - `secret` 必填，至少 16 个字符，通过 `x-push-secret` 请求头发送；API 响应中显示为 `***`，更新时省略或原样回传 `***` 保留旧密钥；数据库使用 `NOTIFY_SECRET_KEY` 加密存储
 - `timeout_seconds` 可选，默认 `10`，范围 1-120
 - `alias` 可选，推荐；填写上游 DSH Plugins 中 `im-push-bridge` 配置的别名（可从 `GET /api/dsh-im-push/chats` 返回的 `aliases` 查看）。去除首尾空白后为空视为未设置并从请求体省略，非空最多 256 个 Unicode 字符且不允许控制字符
@@ -277,13 +277,13 @@ notify-hub/
 
 ```json
 {
-  "name": "163 发件配置",
+  "name": "示例发件配置",
   "config": {
-    "host": "smtp.163.com",
+    "host": "smtp.example.com",
     "port": 465,
-    "username": "notify@163.com",
+    "username": "notify@example.com",
     "password": "smtp-auth-code",
-    "from": "notify@163.com",
+    "from": "notify@example.com",
     "tls_mode": "implicit"
   }
 }

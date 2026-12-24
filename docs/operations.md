@@ -72,7 +72,7 @@ NOTIFY_SECRET_KEY=<64 位十六进制密钥>
 
 - Webhook 与 IM 推送桥共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 出站白名单（精确主机、`*.example.com`、IP 或 CIDR，逗号分隔）；未配置时只允许公网目标，私网、CGNAT、回环、链路本地和其他保留地址在配置校验及拨号阶段都会被拒绝。
 - IM 推送桥 `secret` 以 AES-256-GCM 加密落库，API 响应显示为 `***`，PATCH 省略或回传 `***` 保留旧密钥。推送桥不跟随重定向，避免鉴权头泄露。
-- 若 IM 推送桥运行在本机或内网，例如 `http://127.0.0.1:3179/api/dsh-im-push/send`，除把对应主机/IP 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 外，还需确认容器能访问该地址；推荐在渠道配置中填写可选 `alias`（上游 DSH Plugins 中配置的别名，可从 `GET /api/dsh-im-push/chats` 返回的 `aliases` 查看），通常无需填写高级覆盖项 `target` / `bot`，必要时仅对可信内网开启 `allowRemote`。
+- 若 IM 推送桥运行在本机或内网，例如 `http://bridge.internal.example/api/dsh-im-push/send`，除把对应主机/IP 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 外，还需确认容器能访问该地址；推荐在渠道配置中填写可选 `alias`（上游 DSH Plugins 中配置的别名，可从 `GET /api/dsh-im-push/chats` 返回的 `aliases` 查看），通常无需填写高级覆盖项 `target` / `bot`，必要时仅对可信内网开启 `allowRemote`。
 
 ### 管理员密钥管理
 

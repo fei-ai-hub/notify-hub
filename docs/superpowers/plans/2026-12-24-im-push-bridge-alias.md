@@ -44,12 +44,12 @@
 
 ```go
 func TestIMPushBridgeSendIncludesTrimmedAlias(t *testing.T) {
-  // config target/bot 留空，alias: "  wechat-pf  "
-  // 断言 payload["alias"] == "wechat-pf"、payload["text"] 正确、len(payload) == 2
+  // config target/bot 留空，alias: "  example-alias  "
+  // 断言 payload["alias"] == "example-alias"、payload["text"] 正确、len(payload) == 2
 }
 
 func TestIMPushBridgeSendIncludesAliasWithTargetAndBot(t *testing.T) {
-  // config alias: "wechat-pf", target: "tgt_override", bot: "wx_override"
+  // config alias: "example-alias", target: "example-target", bot: "example-bot"
   // 断言三个字段都原样发送，证明发送层不做优先级裁剪
 }
 ```
@@ -92,8 +92,8 @@ git commit -m "feat: support alias for im push bridge"
 
 在 IM 推送桥测试段：
 
-- 创建 config 增加 `"alias": "wechat-pf"`，响应结构增加 `Alias string` 并断言等于 `wechat-pf`。
-- PATCH 更新 `"alias": "wechat-ops"`、保留或省略 secret 路径分开验证；断言响应/存储中 alias 更新、secret 正确。
+- 创建 config 增加 `"alias": "example-alias"`，响应结构增加 `Alias string` 并断言等于 `example-alias`。
+- PATCH 更新 `"alias": "example-alias-updated"`、保留或省略 secret 路径分开验证；断言响应/存储中 alias 更新、secret 正确。
 - 再 PATCH 省略 `alias`，断言存储配置中 alias 键不存在（用 `map[string]json.RawMessage` 或等价方式判断键缺失，而不仅是空字符串），secret 仍保留原值。
 - 现有 target/bot 创建/PATCH/清空断言继续保留。
 
@@ -132,8 +132,8 @@ git commit -m "test: cover im push bridge alias persistence"
 
 将 `scripts/ui_test.mjs` IM 推送桥段更新为：
 
-- 新渠道创建：只填写 `#channel-im-push-alias` = `wechat-pf`，不填 target/bot；断言高级 `<details>` 属性无 `open`，target/bot 输入为空；响应 config 有 `alias == "wechat-pf"` 且无 target/bot；摘要包含 `alias=wechat-pf`、不包含 `target=`/`bot=`。
-- 编辑：断言 alias 回显 `wechat-pf`；将 alias 改为 `wechat-ops`；保存后断言响应 alias 更新、summary 显示 `alias=wechat-ops`。
+- 新渠道创建：只填写 `#channel-im-push-alias` = `example-alias`，不填 target/bot；断言高级 `<details>` 属性无 `open`，target/bot 输入为空；响应 config 有 `alias == "example-alias"` 且无 target/bot；摘要包含 `alias=example-alias`、不包含 `target=`/`bot=`。
+- 编辑：断言 alias 回显 `example-alias`；将 alias 改为 `example-alias-updated`；保存后断言响应 alias 更新、summary 显示 `alias=example-alias-updated`。
 - 额外覆盖高级区：打开 `<details>` 填入 target/bot 并保存，断言响应/摘要包含对应字段；随后再次编辑清空 target/bot，断言键和摘要移除。并验证已有 target/bot 的渠道编辑时高级区带 `open`。
 
 - [ ] **Step 2: 运行浏览器测试确认失败**

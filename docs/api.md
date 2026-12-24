@@ -128,13 +128,13 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 ```json
 {
   "id": "0199c0a4-...",
-  "name": "163 发件配置",
+  "name": "示例发件配置",
   "config": {
-    "host": "smtp.163.com",
+    "host": "smtp.example.com",
     "port": 465,
-    "username": "notify@163.com",
+    "username": "notify@example.com",
     "password": "***",
-    "from": "notify@163.com",
+    "from": "notify@example.com",
     "tls_mode": "implicit"
   },
   "created_at": "2026-12-15T12:00:00Z",
@@ -161,13 +161,13 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 
 ```json
 {
-  "name": "163 发件配置",
+  "name": "示例发件配置",
   "config": {
-    "host": "smtp.163.com",
+    "host": "smtp.example.com",
     "port": 465,
-    "username": "notify@163.com",
+    "username": "notify@example.com",
     "password": "smtp-auth-code",
-    "from": "notify@163.com",
+    "from": "notify@example.com",
     "tls_mode": "implicit"
   }
 }

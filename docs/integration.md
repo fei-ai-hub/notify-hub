@@ -13,8 +13,8 @@
 生产环境地址（以管理员提供的实际地址为准）：
 
 ```text
-管理台：https://notify.pfei.online/
-API 基础地址：https://notify.pfei.online/api/v1
+管理台：https://notify.example.com/
+API 基础地址：https://notify.example.com/api/v1
 ```
 
 - 外部调用必须使用 HTTPS。
@@ -295,7 +295,7 @@ Idempotency-Key: payment-order-12345-failed-20261216-1
 设置环境变量（不要把真实密钥提交到仓库）：
 
 ```bash
-export NOTIFY_HUB_BASE='https://notify.pfei.online'
+export NOTIFY_HUB_BASE='https://notify.example.com'
 export NOTIFY_HUB_SEND_KEY='<由管理员安全提供的发送密钥>'
 ```
 
@@ -329,7 +329,7 @@ curl -sS -X POST "$NOTIFY_HUB_BASE/api/v1/notifications" \
 import os
 import requests
 
-BASE_URL = os.environ.get("NOTIFY_HUB_BASE", "https://notify.pfei.online").rstrip("/")
+BASE_URL = os.environ.get("NOTIFY_HUB_BASE", "https://notify.example.com").rstrip("/")
 SEND_KEY = os.environ["NOTIFY_HUB_SEND_KEY"]
 
 

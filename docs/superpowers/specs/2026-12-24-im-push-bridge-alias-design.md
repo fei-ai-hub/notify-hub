@@ -5,7 +5,7 @@
 上游 `feilewu/useful-tools` 的 `im-push-bridge` 新接口（提交 `c211245`）将 `alias` 作为推荐发送字段：
 
 - 插件配置维护 `aliases`（`name`/`bot`/`target`）
-- `POST /send` 支持 `{"text":"...","alias":"wechat-pf"}`
+- `POST /send` 支持 `{"text":"...","alias":"example-alias"}`
 - `target` / `bot` 仍保留为可选覆盖项；未提供时从 `alias` 补齐
 - `GET /chats` 返回 `aliases`
 
@@ -31,10 +31,10 @@ notify-hub 当前仅发送可选 `target` / `bot`，未支持新的推荐字段 
 
 ```json
 {
-  "url": "http://172.23.0.1:31790/api/dsh-im-push/send",
+  "url": "https://bridge.example.com/api/dsh-im-push/send",
   "secret": "at-least-16-characters",
   "timeout_seconds": 10,
-  "alias": "wechat-pf"
+  "alias": "example-alias"
 }
 ```
 
@@ -44,7 +44,7 @@ notify-hub 当前仅发送可选 `target` / `bot`，未支持新的推荐字段 
   ```json
   {
     "text": "标题\n正文",
-    "alias": "wechat-pf",
+    "alias": "example-alias",
     "target": "可选覆盖",
     "bot": "可选覆盖"
   }
@@ -56,7 +56,7 @@ notify-hub 当前仅发送可选 `target` / `bot`，未支持新的推荐字段 
 
 `im_push_bridge` 渠道表单在 URL 下增加：
 
-- `目标别名 alias（推荐，可选）` 文本框：placeholder `wechat-pf`，提示在 DSH Plugins 的 `im-push-bridge` 中配置别名，通常只填此项即可
+- `目标别名 alias（推荐，可选）` 文本框：placeholder `example-alias`，提示在 DSH Plugins 的 `im-push-bridge` 中配置别名，通常只填此项即可
 
 其下使用默认折叠的 `<details>`「高级覆盖：target / bot（通常无需填写）」：
 

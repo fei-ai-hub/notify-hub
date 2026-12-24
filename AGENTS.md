@@ -4,7 +4,7 @@
 
 ## 会话启动
 
-- 每次新会话或新任务开始时执行 `/home/xpf/.config/opencode/sync-skills.sh`，同步组织技能和文档；同步失败必须报告，不得静默跳过。
+- 每次新会话或新任务开始时执行 `~/.config/opencode/sync-skills.sh`，同步组织技能和文档；同步失败必须报告，不得静默跳过。
 - 修改共享技能仓库 `fei-ai-hub/ai-develop` 前必须取得用户明确确认。
 
 ## 项目概览
