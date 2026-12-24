@@ -1431,3 +1431,87 @@ body.modal-open {
     padding: 24px;
   }
 }
+
+
+/* Task routes */
+
+.badge-status.status-skipped {
+  background: #f1f5f9;
+  color: #475569;
+}
+
+.app-expanded-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.app-routes-panel {
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.app-routes-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.app-routes-table {
+  margin: 0;
+  padding: 0;
+}
+
+.route-bindings {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.route-binding-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 180px auto;
+  align-items: end;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-soft);
+}
+
+.route-binding-remove {
+  margin-bottom: 2px;
+}
+
+.route-binding-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.notice-error {
+  border-color: #fecaca;
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.delivery-skip {
+  margin-top: 6px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: #f1f5f9;
+  color: #475569;
+  font-size: 12px;
+}
+
+@media (max-width: 640px) {
+  .route-binding-row {
+    grid-template-columns: 1fr;
+  }
+}

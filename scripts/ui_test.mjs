@@ -14,7 +14,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium } from 'playwright';
+import { chromium, request } from 'playwright';
 
 const base = (process.env.NOTIFY_UI_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
 const initialUsername = process.env.NOTIFY_ADMIN_USERNAME || 'admin';
@@ -29,6 +29,14 @@ const channelName = `browser-log-${suffix}`;
 const imPushChannelName = `browser-im-push-${suffix}`;
 const imPushURL = 'https://bridge.example.com/api/dsh-im-push/send';
 const appName = `浏览器应用-${suffix}`;
+const routeName = `告警路由-${suffix}`;
+const routeNameEdited = `${routeName}-已编辑`;
+const route2Name = `审计路由-${suffix}`;
+const skippedTitle = `浏览器跳过通知-${suffix}`;
+const skippedKeyword = `browser-skipped-${suffix}`;
+const skippedContent = `路由级别过滤测试 ${skippedKeyword}`;
+const routeFailedTitle = `浏览器路由失败-${suffix}`;
+const routeFailedKeyword = `browser-route-failed-${suffix}`;
 const notificationTitle = `浏览器通知-${suffix}`;
 const notificationKeyword = `browser-e2e-keyword-${suffix}`;
 const notificationContent = `浏览器端到端测试内容 ${notificationKeyword}`;
@@ -36,6 +44,7 @@ const newPassword = `Browser-E2E-${Date.now()}-${Math.random().toString(36).slic
 
 let browser;
 let context;
+let apiClient;
 let page;
 const pageErrors = [];
 
@@ -108,6 +117,7 @@ try {
     viewport: { width: 1440, height: 960 },
     acceptDownloads: true,
   });
+  apiClient = await request.newContext({ baseURL: base });
   page = await context.newPage();
   page.on('pageerror', (err) => pageErrors.push(String(err)));
   page.on('console', (msg) => {
@@ -278,8 +288,8 @@ try {
   assert.ok(!clearedSummary.includes('target='));
   assert.ok(!clearedSummary.includes('bot='));
 
-  // 3. Applications: create app, create/rotate a send key, delete the old key
-  // from the creation modal, disable/re-enable the app.
+  // 3. Applications: create an app, task routes, route-bound send keys,
+  // rotation/rebinding, skipped route sends, and app enable/disable.
   await goNav('applications', 'button[data-action="new-application"]');
   await page.locator('button[data-action="new-application"]').click();
   await page.locator('#application-modal-title').waitFor({ state: 'visible' });
@@ -296,44 +306,133 @@ try {
   await appRow().waitFor({ state: 'visible' });
   assert.match(await appRow().textContent(), /已启用/);
   await appRow().locator('button[data-action="toggle-application-keys"]').click();
+  await page.locator('.app-routes-panel').waitFor({ state: 'visible' });
   await page.locator('.app-keys-panel').waitFor({ state: 'visible' });
+  assert.match(await page.locator('.app-routes-panel').textContent(), /该应用下还没有任务路由/);
   assert.match(await page.locator('.app-keys-panel').textContent(), /该应用下还没有发送密钥/);
 
+  // 3.1. Create route: duplicate-channel validation, add/remove binding, save.
+  const routeRow = (name) => page.locator('.app-routes-panel tbody tr', { hasText: name });
+  await page.locator('.app-routes-panel button[data-action="new-application-route"]').click();
+  await page.locator('#route-modal-title').waitFor({ state: 'visible' });
+  await page.fill('#route-name', routeName);
+  await page.selectOption('#route-channel-0', channelId);
+  await page.selectOption('#route-min-severity-0', 'warning');
+  await page.locator('button[data-action="add-route-binding"]').click();
+  await page.locator('#route-bindings [data-route-binding]').nth(1).waitFor({ state: 'visible' });
+  await page.locator('#route-bindings [data-route-binding]').nth(1)
+    .locator('.route-binding-channel').selectOption(channelId);
+  await page.locator('form[data-form="route"] button[type="submit"]').click();
+  await page.locator('#route-error', { hasText: '不能重复绑定同一个渠道' }).waitFor({ state: 'visible' });
+  await page.locator('#route-bindings [data-route-binding]').nth(1)
+    .locator('button[data-action="remove-route-binding"]').click();
+  assert.equal(await page.locator('#route-bindings [data-route-binding]').count(), 1);
+  assert.equal(await page.inputValue('#route-channel-0'), channelId, 'remaining binding must be preserved');
+  assert.equal(await page.inputValue('#route-min-severity-0'), 'warning', 'severity must be preserved');
+  const routeResponse = await submitAndWait('form[data-form="route"]', 'POST', '/api/v1/routes', 201);
+  const route1 = await routeResponse.json();
+  assert.ok(route1.id, 'created route must have an id');
+  assert.equal(route1.application_id, appId);
+  assert.equal(route1.name, routeName);
+  assert.equal(route1.enabled, true);
+  assert.equal(route1.channels.length, 1);
+  assert.equal(route1.channels[0].channel_id, channelId);
+  assert.equal(route1.channels[0].min_severity, 'warning');
+  await page.locator('#route-modal-title').waitFor({ state: 'detached' });
+  await routeRow(routeName).waitFor({ state: 'visible' });
+  const route1RowText = await routeRow(routeName).textContent();
+  assert.match(route1RowText, /已启用/);
+  assert.match(route1RowText, new RegExp(channelName));
+  assert.match(route1RowText, />=\s*警告/);
+
+  // 3.2. Edit route (rename), then create a second route from the app row action.
+  await routeRow(routeName).locator('button[data-action="edit-route"]').click();
+  await page.locator('#route-modal-title').waitFor({ state: 'visible' });
+  assert.equal((await page.locator('#route-modal-title').textContent()).trim(), '编辑任务路由');
+  assert.equal(await page.inputValue('#route-channel-0'), channelId);
+  assert.equal(await page.inputValue('#route-min-severity-0'), 'warning');
+  await page.fill('#route-name', routeNameEdited);
+  const routeEditResponse = await submitAndWait(
+    'form[data-form="route"]',
+    'PATCH',
+    `/api/v1/routes/${route1.id}`,
+    200,
+  );
+  const route1Edited = await routeEditResponse.json();
+  assert.equal(route1Edited.name, routeNameEdited);
+  assert.equal(route1Edited.channels[0].min_severity, 'warning');
+  await page.locator('#route-modal-title').waitFor({ state: 'detached' });
+  await routeRow(routeNameEdited).waitFor({ state: 'visible' });
+
+  await appRow().locator('button[data-action="new-application-route"]').click();
+  await page.locator('#route-modal-title').waitFor({ state: 'visible' });
+  await page.fill('#route-name', route2Name);
+  await page.selectOption('#route-channel-0', channelId);
+  await page.selectOption('#route-min-severity-0', 'info');
+  const route2Response = await submitAndWait('form[data-form="route"]', 'POST', '/api/v1/routes', 201);
+  const route2 = await route2Response.json();
+  assert.equal(route2.name, route2Name);
+  assert.equal(route2.channels[0].min_severity, 'info');
+  await page.locator('#route-modal-title').waitFor({ state: 'detached' });
+  await routeRow(route2Name).waitFor({ state: 'visible' });
+
+  // 3.3. Create a route-bound send key, send a skipped route notification,
+  // rotate and delete the old key, then rebind the rotated key to route 2.
   await appRow().locator('button[data-action="new-application-key"]').click();
   await page.locator('#send-key-modal-title').waitFor({ state: 'visible' });
   assert.equal((await page.locator('#send-key-modal-title').textContent()).trim(), '新建发送密钥');
-  assert.match(await page.locator('.modal-card').textContent(), new RegExp(appName));
-  await page.locator('.modal-card .channel-option', { hasText: channelName })
-    .locator('input[name="send-key-channel"]')
-    .check();
+  assert.equal(await page.locator('input[name="send-key-channel"]').count(), 0, 'send key UI must not show channel allowlist');
+  assert.equal(await page.locator('#send-key-route').inputValue(), '', 'route must be explicitly selected');
+  await page.selectOption('#send-key-route', route1.id);
   await page.fill('#send-key-name', 'primary');
   const keyResponse = await submitAndWait('form[data-form="send-key"]', 'POST', '/api/v1/send-keys', 201);
   const createdKey = await keyResponse.json();
   assert.match(createdKey.api_key, /^nh_send_/, 'new send key must be returned once in full');
+  assert.equal(createdKey.route_id, route1.id);
+  assert.equal(createdKey.route_name, routeNameEdited);
+  assert.equal('allowed_channels' in createdKey, false, 'send key response must not include allowed_channels');
   await page.locator('#new-send-key-title').waitFor({ state: 'visible' });
   assert.equal((await page.locator('.key-secret').textContent()).trim(), createdKey.api_key);
+  assert.match(await page.locator('.modal-card').textContent(), new RegExp(routeNameEdited));
+  assert.ok(!(await page.locator('.modal-card').textContent()).includes('允许的渠道'));
   await page.getByRole('button', { name: '我已保存，关闭' }).click();
   await page.locator('#new-send-key-title').waitFor({ state: 'detached' });
   const keyRow = (name) => page.locator('.app-keys-panel tbody tr', { hasText: name });
   await keyRow('primary').waitFor({ state: 'visible' });
-  assert.match(await page.locator('.app-keys-panel').textContent(), new RegExp(channelName));
-  assert.match(await keyRow('primary').textContent(), /从未使用/);
+  assert.match(await keyRow('primary').textContent(), new RegExp(routeNameEdited));
+
+  const skippedResponse = await apiClient.post('/api/v1/notifications', {
+    headers: { 'X-API-Key': createdKey.api_key, 'Content-Type': 'application/json' },
+    data: { title: skippedTitle, content: skippedContent, severity: 'info' },
+  });
+  assert.equal(skippedResponse.status(), 201, `route send failed: ${await skippedResponse.text()}`);
+  const skippedNotification = await skippedResponse.json();
+  assert.equal(skippedNotification.status, 'skipped');
+  assert.equal(skippedNotification.route_id, route1.id);
+  assert.equal(skippedNotification.route_name, routeNameEdited);
+  assert.equal(skippedNotification.deliveries.length, 1);
+  assert.equal(skippedNotification.deliveries[0].status, 'skipped');
+  assert.equal(skippedNotification.deliveries[0].skip_reason, 'severity_below_minimum');
+  assert.ok(!skippedNotification.deliveries[0].error, 'skipped delivery error must be empty');
+  assert.ok(!skippedNotification.deliveries[0].attempts || skippedNotification.deliveries[0].attempts.length === 0);
+  assert.ok(skippedNotification.deliveries[0].finished_at, 'skipped delivery must have finished_at');
+  assert.equal('channel_config' in skippedNotification.deliveries[0], false);
 
   await keyRow('primary').locator('button[data-action="rotate-send-key"]').click();
   await page.locator('#send-key-modal-title').waitFor({ state: 'visible' });
   assert.equal((await page.locator('#send-key-modal-title').textContent()).trim(), '轮换发送密钥');
   assert.equal(await page.inputValue('#send-key-name'), '', 'rotation must leave name empty');
-  assert.equal(
-    await page.locator(`input[name="send-key-channel"][value="${channelId}"]`).isChecked(),
-    true,
-    'rotation must preselect the original allowed channels',
-  );
+  assert.equal(await page.inputValue('#send-key-route'), route1.id, 'rotation must preselect the original route');
+  assert.equal(await page.locator('input[name="send-key-channel"]').count(), 0);
   await page.fill('#send-key-name', 'rotated');
   const rotatedResponse = await submitAndWait('form[data-form="send-key"]', 'POST', '/api/v1/send-keys', 201);
   const rotatedKey = await rotatedResponse.json();
   assert.match(rotatedKey.api_key, /^nh_send_/);
+  assert.equal(rotatedKey.route_id, route1.id);
+  assert.equal(rotatedKey.route_name, routeNameEdited);
   await page.locator('#new-send-key-title').waitFor({ state: 'visible' });
   assert.match(await page.locator('.modal-card').textContent(), /旧密钥「primary」仍然有效/);
+  assert.match(await page.locator('.modal-card').textContent(), new RegExp(routeNameEdited));
   const deleteOldButton = page.locator('button[data-action="delete-rotated-source-key"]');
   await deleteOldButton.waitFor({ state: 'visible' });
   await clickWithConfirm(
@@ -344,12 +443,53 @@ try {
     /删除旧密钥「primary」/,
   );
   await page.locator('#new-send-key-title').waitFor({ state: 'visible' });
-  assert.match(await page.locator('.modal-card').textContent(), /旧密钥「primary」已删除/);
+  await page.locator('.modal-card', { hasText: '旧密钥「primary」已删除' }).waitFor({ state: 'visible' });
   assert.equal(await page.locator('button[data-action="delete-rotated-source-key"]').count(), 0);
   await page.getByRole('button', { name: '我已保存，关闭' }).click();
   await page.locator('#new-send-key-title').waitFor({ state: 'detached' });
   await keyRow('rotated').waitFor({ state: 'visible' });
   assert.equal(await keyRow('primary').count(), 0, 'old send key must be removed after rotation');
+  assert.match(await keyRow('rotated').textContent(), new RegExp(routeNameEdited));
+
+  await keyRow('rotated').locator('button[data-action="edit-send-key-route"]').click();
+  await page.locator('#send-key-route-modal-title').waitFor({ state: 'visible' });
+  assert.equal((await page.locator('#send-key-route-modal-title').textContent()).trim(), '调整发送密钥路由');
+  assert.equal(await page.inputValue('#send-key-route-id'), route1.id);
+  await page.selectOption('#send-key-route-id', route2.id);
+  const rebindResponse = await submitAndWait(
+    'form[data-form="send-key-route"]',
+    'PATCH',
+    `/api/v1/send-keys/${rotatedKey.id}`,
+    200,
+  );
+  const reboundKey = await rebindResponse.json();
+  assert.equal(reboundKey.route_id, route2.id);
+  assert.equal(reboundKey.route_name, route2Name);
+  await page.locator('#send-key-route-modal-title').waitFor({ state: 'detached' });
+  await page.waitForFunction(({ route }) => {
+    const rows = [...document.querySelectorAll('.app-keys-panel tbody tr')];
+    const row = rows.find((item) => item.textContent.includes('rotated'));
+    return !!row && row.textContent.includes(route);
+  }, { route: route2Name });
+  const rotatedRowText = await keyRow('rotated').textContent();
+  assert.ok(rotatedRowText.includes(route2Name));
+  assert.ok(!rotatedRowText.includes(routeNameEdited), 'rebound key must no longer show old route');
+
+  const routeFailedResponse = await apiClient.post('/api/v1/notifications', {
+    headers: { 'X-API-Key': rotatedKey.api_key, 'Content-Type': 'application/json' },
+    data: {
+      title: routeFailedTitle,
+      content: `路由投递失败测试 ${routeFailedKeyword}`,
+      severity: 'info',
+    },
+  });
+  assert.equal(routeFailedResponse.status(), 201, `rebound route send failed: ${await routeFailedResponse.text()}`);
+  const routeFailedNotification = await routeFailedResponse.json();
+  assert.equal(routeFailedNotification.route_id, route2.id);
+  assert.equal(routeFailedNotification.route_name, route2Name);
+  assert.equal(routeFailedNotification.status, 'failed');
+  assert.equal(routeFailedNotification.deliveries[0].status, 'failed');
+  assert.equal(routeFailedNotification.deliveries[0].attempts.length, 1);
 
   await clickWithConfirm(
     appRow().locator('button[data-action="toggle-application"]'),
@@ -384,8 +524,10 @@ try {
     false,
   );
 
-  // 4. Send a notification through the UI; the debug log channel fails.
+  // 4. Admin manual send through the UI keeps explicit channel selection,
+  // required severity (default info) and the debug log channel fails.
   await goNav('send', '#send-title');
+  assert.equal(await page.inputValue('#send-severity'), 'info', 'manual send severity must default to info');
   await page.fill('#send-title', notificationTitle);
   await page.selectOption('#send-severity', 'warning');
   await page.fill('#send-idempotency', `browser-idempotency-${suffix}`);
@@ -401,10 +543,71 @@ try {
   await page.locator('.result-card').waitFor({ state: 'visible' });
   assert.equal((await page.locator('.result-card .badge-status').first().textContent()).trim(), '失败');
 
-  // 5. Notifications: filters, export downloads, attempts, retry and deletion.
+  // 5. Notifications: route/skipped filters and detail, then manual filters,
+  // exports, attempts, retry and deletion.
   await goNav('notifications', '#filter-q');
   await page.locator(`#filter-channel option[value="${channelId}"]`).waitFor({ state: 'attached' });
+  await page.locator(`#filter-route option[value="${route1.id}"]`).waitFor({ state: 'attached' });
+  await page.locator(`#filter-route option[value="${route2.id}"]`).waitFor({ state: 'attached' });
+  assert.ok(await page.locator('#filter-status option[value="skipped"]').count() === 1);
+  assert.ok(await page.locator('#filter-delivery-status option[value="skipped"]').count() === 1);
+  const routeFilterText = await page.locator(`#filter-route option[value="${route1.id}"]`).textContent();
+  assert.ok(routeFilterText.includes(appName) && routeFilterText.includes(routeNameEdited));
 
+  await page.fill('#filter-q', skippedKeyword);
+  await page.selectOption('#filter-status', 'skipped');
+  await page.selectOption('#filter-route', route1.id);
+  await page.selectOption('#filter-delivery-status', 'skipped');
+  const skippedFilterResponse = page.waitForResponse((response) => {
+    if (response.request().method() !== 'GET') return false;
+    const url = new URL(response.url());
+    return url.pathname === '/api/v1/notifications' &&
+      url.searchParams.get('q') === skippedKeyword &&
+      url.searchParams.get('status') === 'skipped' &&
+      url.searchParams.get('route_id') === route1.id &&
+      url.searchParams.get('delivery_status') === 'skipped';
+  });
+  await page.locator('form[data-form="notifications-filter"] button[type="submit"]').click();
+  assert.equal((await skippedFilterResponse).status(), 200);
+  const skippedRow = () => page.locator('.table-card tbody tr', { hasText: skippedTitle });
+  await skippedRow().waitFor({ state: 'visible' });
+  const skippedRowText = await skippedRow().textContent();
+  assert.match(skippedRowText, /已跳过/);
+  assert.ok(skippedRowText.includes(routeNameEdited));
+  await skippedRow().locator('button[data-action="open-notification"]').click();
+  await page.locator('.modal-card h3', { hasText: skippedTitle }).waitFor({ state: 'visible' });
+  const skippedDetailText = await page.locator('.modal-card').textContent();
+  assert.ok(skippedDetailText.includes(appName));
+  assert.ok(skippedDetailText.includes(routeNameEdited));
+  assert.match(skippedDetailText, /已跳过/);
+  assert.match(skippedDetailText, /跳过原因：级别低于路由最低要求/);
+  assert.ok(!skippedDetailText.includes('尝试记录'), 'skipped delivery must not have attempts');
+  assert.equal(await page.locator('button[data-action="retry-notification"]').count(), 0);
+  await page.locator('.modal-header button[data-action="close-modal"]').click();
+  await page.locator('#detail-modal-title').waitFor({ state: 'detached' });
+
+  await page.locator('button[data-action="reset-filters"]').click();
+  await page.waitForFunction(() => document.getElementById('filter-q')?.value === '');
+  assert.equal(await page.inputValue('#filter-route'), '');
+  await page.fill('#filter-q', routeFailedKeyword);
+  await page.selectOption('#filter-route', route2.id);
+  await page.selectOption('#filter-delivery-status', 'failed');
+  const routeFailedFilterResponse = page.waitForResponse((response) => {
+    if (response.request().method() !== 'GET') return false;
+    const url = new URL(response.url());
+    return url.pathname === '/api/v1/notifications' &&
+      url.searchParams.get('q') === routeFailedKeyword &&
+      url.searchParams.get('route_id') === route2.id &&
+      url.searchParams.get('delivery_status') === 'failed';
+  });
+  await page.locator('form[data-form="notifications-filter"] button[type="submit"]').click();
+  assert.equal((await routeFailedFilterResponse).status(), 200);
+  const routeFailedRow = page.locator('.table-card tbody tr', { hasText: routeFailedTitle });
+  await routeFailedRow.waitFor({ state: 'visible' });
+  assert.ok((await routeFailedRow.textContent()).includes(route2Name));
+
+  await page.locator('button[data-action="reset-filters"]').click();
+  await page.waitForFunction(() => document.getElementById('filter-q')?.value === '');
   const now = new Date();
   const validFrom = localDateTimeInput(new Date(now.getTime() - 60 * 60 * 1000));
   const validTo = localDateTimeInput(new Date(now.getTime() + 60 * 60 * 1000));
@@ -452,7 +655,7 @@ try {
   assert.match(csvDownload.suggestedFilename, /^notifications-\d{8}-\d{6}\.csv$/);
   assert.equal(
     csvDownload.text.split(/\r?\n/)[0],
-    'id,application_id,application_name,title,content,severity,status,created_at,finished_at,delivery_count,success_count,failed_count,pending_count,channels',
+    'id,application_id,application_name,route_id,route_name,title,content,severity,status,created_at,finished_at,delivery_count,success_count,failed_count,pending_count,skipped_count,channels',
   );
   assert.ok(csvDownload.text.includes(notificationTitle), 'CSV export must include notification title');
   assert.ok(!csvDownload.text.includes('channel_config'), 'CSV export must not include channel_config');
@@ -526,6 +729,7 @@ try {
   await page.waitForFunction(() => document.getElementById('filter-q')?.value === '');
   assert.equal(await page.inputValue('#filter-channel'), '');
   assert.equal(await page.inputValue('#filter-delivery-status'), '');
+  assert.equal(await page.inputValue('#filter-route'), '');
   assert.equal(await page.inputValue('#filter-from'), '');
   assert.equal(await page.inputValue('#filter-to'), '');
 
@@ -565,7 +769,7 @@ try {
   await mkdir(screenshotDir, { recursive: true, mode: 0o700 });
   await page.screenshot({ path: join(screenshotDir, 'ui-final.png'), fullPage: true });
   assert.deepEqual(pageErrors, [], `browser errors: ${pageErrors.join('\n')}`);
-  console.log(`Browser E2E passed: channel=${channelId} app=${appId} notification=${notificationId}`);
+  console.log(`Browser E2E passed: channel=${channelId} app=${appId} route1=${route1.id} route2=${route2.id} notification=${notificationId}`);
 } catch (err) {
   await mkdir(screenshotDir, { recursive: true, mode: 0o700 }).catch(() => {});
   if (page) {
@@ -574,6 +778,7 @@ try {
   }
   throw err;
 } finally {
+  if (apiClient) await apiClient.dispose().catch(() => {});
   if (context) await context.close().catch(() => {});
   if (browser) await browser.close().catch(() => {});
 }

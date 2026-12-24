@@ -20,7 +20,7 @@ X-API-Key: <管理员密钥或发送密钥>
 Authorization: Bearer <管理员密钥或发送密钥>
 ```
 
-管理员密钥可访问全部接口。发送密钥只能调用 `POST /notifications` 和 `GET /send/channels`；访问应用管理、渠道管理、发信配置、发送密钥管理、管理员密钥管理、通知列表/详情/导出/删除/重试或指标返回 `403`。发送密钥可配置每个密钥允许使用的渠道（`allowed_channels`），删除、过期或所属应用停用后立即失效（返回 `401`）；发送密钥指定未授权渠道时返回 `403`。使用发送密钥创建的通知记录会保存所属应用的 `application_id`，删除或过期单个密钥、或停用应用后历史通知仍归属该应用。删除管理员密钥同样立即生效。
+管理员密钥可访问全部接口。发送密钥只能调用 `POST /notifications` 和 `GET /send/channels`；访问应用管理、任务路由、渠道管理、发信配置、发送密钥管理、管理员密钥管理、通知列表/详情/导出/删除/重试或指标返回 `403`。发送密钥必须绑定所属应用下的任务路由，渠道与最低级别由路由决定（不再使用 `allowed_channels`）；删除、过期或所属应用停用后立即失效（返回 `401`）。使用发送密钥创建的通知记录保存所属应用的 `application_id` 与任务路由的 `route_id`，删除或过期单个密钥、或停用应用后历史通知仍归属该应用与路由。删除管理员密钥同样立即生效。
 
 ### 2. Web 管理台会话（用户名密码）
 
@@ -76,11 +76,11 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 
 | 状态码 | 场景 |
 | --- | --- |
-| `400` | 参数、查询条件或渠道配置校验失败；创建发送密钥缺少/不存在 `application_id` 或所属应用已停用；导出 `format` 非法 |
+| `400` | 参数、查询条件或渠道/路由配置校验失败；创建发送密钥缺少/不存在 `application_id`、`route_id` 不属于应用或所属应用已停用；发送密钥请求包含 `channels`；导出 `format` 非法 |
 | `401` | API Key/登录凭据缺失或错误、密钥已过期或已删除、发送密钥所属应用已停用、会话无效 |
-| `403` | 发送密钥访问了仅管理员可用的接口、使用了未授权渠道、会话需要先改密或 CSRF token 无效 |
-| `404` | 资源不存在；应用不存在返回 `application_not_found`；通知不存在返回 `not_found` |
-| `409` | 应用名称冲突、渠道/发信配置/发送密钥/管理员密钥名称冲突（发送密钥在同一应用内唯一）、发信配置仍被渠道引用（`sender_in_use`）、`Idempotency-Key` 被用于不同的请求内容，或手动重试遇到 `notification_processing` / `no_failed_deliveries` |
+| `403` | 发送密钥访问了仅管理员可用的接口、路由未绑定（`route_not_configured`）/不存在或不属所属应用（`route_unavailable`）/已禁用（`route_disabled`）、会话需要先改密或 CSRF token 无效 |
+| `404` | 资源不存在；应用不存在返回 `application_not_found`；路由不存在返回 `route_not_found`；发送密钥不存在返回 `send_key_not_found`；通知不存在返回 `not_found` |
+| `409` | 应用/路由/渠道/发信配置/发送密钥/管理员密钥名称或唯一约束冲突、发信配置仍被渠道引用（`sender_in_use`）、渠道仍被任务路由绑定（`channel_in_use`）、`Idempotency-Key` 被用于不同的请求内容，或手动重试/删除遇到 `notification_processing` / `no_failed_deliveries` |
 | `413` | 请求体过大 |
 | `429` | 超过请求速率限制，或同一 IP 的鉴权失败次数过多 |
 | `500` | 服务内部错误 |
@@ -113,9 +113,10 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 
 - `notify_hub_http_requests_total{method,route,status}`
 - `notify_hub_http_request_duration_seconds{method,route}`
-- `notify_hub_notifications_total{status}`：初次创建通知的最终状态计数；手动重试不重复增加该指标
-- `notify_hub_deliveries_total{type,status}`：各渠道投递尝试结果计数，包含手动重试产生的尝试
-- `notify_hub_deliveries_in_flight`：当前正在进行的投递数，包含手动重试
+- `notify_hub_notifications_total{status}`：初次创建通知的最终状态计数（`success`/`partial`/`failed`/`skipped`）；手动重试不重复增加该指标
+- `notify_hub_deliveries_total{type,status}`：各渠道实际投递尝试结果计数，包含手动重试产生的尝试；`skipped` 投递不发起外呼，不计入该指标
+- `notify_hub_deliveries_in_flight`：当前正在进行的实际投递数，包含手动重试；`skipped` 投递不计入
+- `notify_hub_deliveries_skipped_total{type,reason}`：按渠道类型与跳过原因统计的跳过投递数，`reason` 为 `severity_below_minimum`、`channel_disabled` 或 `channel_unavailable`
 - `notify_hub_notification_retries_total{status}`：手动重试完成后的通知状态计数
 
 ## 发信配置
@@ -204,7 +205,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 ```
 
 - `enabled` 表示应用是否启用，新建应用默认为 `true`
-- 停用应用后，其所属发送密钥的后续请求统一返回 `401`；已有密钥、通知历史和配置保留，仍可在 `GET /send-keys` 查看和删除
+- 停用应用后，其所属发送密钥的后续请求统一返回 `401`；已有密钥、通知历史和配置保留，仍可在 `GET /send-keys` 查看、删除，亦可通过 `PATCH /send-keys/{id}` 调整路由绑定
 - 停用期间禁止新建发送密钥（`POST /send-keys` 返回 `400 invalid_request`）；重新启用后未过期密钥恢复可用
 - 应用重命名或启停会写入审计日志（包含应用 ID、名称与启用状态，不含任何密钥或配置敏感信息）
 
@@ -244,6 +245,87 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 - 空请求体或未提供任何有效字段返回 `400`；不存在返回 `404 application_not_found`，重名返回 `409 conflict`
 - 成功返回 `200` 和更新后的应用对象并更新 `updated_at`
 - 历史通知通过 `application_id` 关联应用，响应中的 `application_name` 为当前应用名称
+
+## 任务路由
+
+任务路由属于应用，用于描述一个业务任务的渠道投递策略与最低级别过滤。应用可创建多个路由，发送密钥必须绑定一个所属应用的路由。路由支持创建、查看、编辑和启用/停用，**不提供删除**；仅管理员密钥或管理员会话可访问，发送密钥访问 `/routes` 返回 `403`。
+
+路由对象：
+
+```json
+{
+  "id": "0199c0d0-...",
+  "application_id": "0199c0b5-...",
+  "application_name": "支付系统",
+  "name": "payment-alerts",
+  "enabled": true,
+  "channels": [
+    {
+      "channel_id": "0199c0a1-...",
+      "channel_name": "ops-webhook",
+      "channel_type": "webhook",
+      "channel_enabled": true,
+      "min_severity": "warning"
+    }
+  ],
+  "created_at": "2026-12-24T08:00:00Z",
+  "updated_at": "2026-12-24T08:00:00Z"
+}
+```
+
+- `application_id` 必须引用已存在的应用，缺失或不存在返回 `400 invalid_request`
+- `name` 去除首尾空白后 1-100 个 Unicode 字符，同一应用内唯一；冲突返回 `409 conflict`，空白/超长返回 `400`
+- `enabled` 创建时可选，默认 `true`
+- `channels` 必填，1-100 项；每项 `{channel_id, min_severity}`，`channel_id` 去除空白后不能为空、不能重复，且必须引用已存在渠道（允许绑定已禁用渠道）；`min_severity` 为 `info`/`warning`/`critical`，创建时省略默认 `info`；PATCH 替换 `channels` 时每项都必须显式提供合法 `min_severity`
+- 响应中 `channels` 按渠道名称、渠道 ID 稳定排序，并包含渠道当前名称、类型、启用状态；不包含任何渠道配置
+- 未知字段（含 `channels` 内未知字段）返回 `400`；渠道绑定不存在返回 `400 invalid_request`
+
+### `GET /routes`
+
+返回全部路由（按应用名称、路由名称排序），可选查询参数 `application_id` 过滤：
+
+```json
+{"items": [/* 路由对象 */]}
+```
+
+### `POST /routes`
+
+```json
+{
+  "application_id": "0199c0b5-...",
+  "name": "payment-alerts",
+  "enabled": true,
+  "channels": [
+    {"channel_id": "0199c0a1-...", "min_severity": "info"},
+    {"channel_id": "0199c0a2-...", "min_severity": "warning"}
+  ]
+}
+```
+
+成功返回 `201 Created`、`Location: /api/v1/routes/{id}` 和路由对象。审计日志记录路由 ID、名称、应用、启用状态、渠道数与绑定摘要，不记录渠道配置。
+
+### `GET /routes/{id}`
+
+返回单个路由；不存在返回 `404 route_not_found`。
+
+### `PATCH /routes/{id}`
+
+部分更新，字段均可选但至少提供一个：`name`、`enabled`、`channels`：
+
+```json
+{
+  "name": "payment-alerts-prod",
+  "enabled": false,
+  "channels": [
+    {"channel_id": "0199c0a1-...", "min_severity": "info"}
+  ]
+}
+```
+
+- 提供 `channels` 时整体替换原有绑定列表，必须至少 1 项、最多 100 项且每项显式提供合法 `min_severity`；空数组、`null`、对象/字符串等非数组返回 `400`
+- 路由名称冲突返回 `409 conflict`，空请求或未知字段返回 `400`，不存在返回 `404 route_not_found`
+- 成功返回 `200` 和重新读取的路由对象（含最新渠道元数据）；审计日志记录修改事件与绑定摘要，不记录渠道配置
+- 无 `DELETE /routes/{id}`；调用返回 `405`
 
 ## 管理员密钥
 
@@ -306,9 +388,9 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 
 ## 发送密钥
 
-发送密钥用于外部程序调用发送接口和查询自身可用渠道，每个发送密钥必须归属一个应用。应用下可创建多个发送密钥用于轮换：在同一应用下新建密钥（管理台「轮换」会预填原密钥的允许渠道，但不会自动删除旧密钥）→ 业务切换到新密钥 → 删除旧密钥；删除、过期单个密钥或停用所属应用只影响鉴权，不会删除历史通知，历史通知仍通过 `application_id` 归属于该应用。
+发送密钥用于外部程序调用发送接口和查询自身可用渠道，每个发送密钥必须归属一个启用的应用并绑定该应用下的一个任务路由。应用下可创建多个发送密钥用于轮换：在同一应用下新建密钥（管理台「轮换」会预填原密钥的任务路由，但不会自动删除旧密钥）→ 业务切换到新密钥 → 删除旧密钥；删除、过期单个密钥或停用所属应用只影响鉴权，不会删除历史通知，历史通知仍通过 `application_id`、`route_id` 归属于该应用和路由。
 
-仅管理员密钥或管理员会话可管理；发送密钥访问 `/send-keys` 返回 `403`。发送密钥名称在所属应用内唯一，不同应用可以创建同名发送密钥。
+仅管理员密钥或管理员会话可管理；发送密钥访问 `/send-keys` 返回 `403`。发送密钥名称在所属应用内唯一，不同应用可以创建同名发送密钥。发送密钥接口不再读取或返回 `allowed_channels`；升级前旧密钥 `route_id` 为空，发送或访问 `/send/channels` 返回 `403 route_not_configured`，需创建任务路由后通过 `PATCH /send-keys/{id}` 补绑，不会把旧空 `allowed_channels` 自动转换为全渠道广播。
 
 发送密钥列表对象（不含完整密钥）：
 
@@ -317,9 +399,10 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
   "id": "0199c0b0-...",
   "application_id": "0199c0b5-...",
   "application_name": "支付系统",
+  "route_id": "0199c0d0-...",
+  "route_name": "payment-alerts",
   "name": "primary",
   "key_hint": "nh_send_…a1b2",
-  "allowed_channels": ["0199c0a1-..."],
   "expires_at": "2027-01-01T00:00:00Z",
   "last_used_at": "2026-12-16T09:30:00Z",
   "use_count": 12,
@@ -328,15 +411,16 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 ```
 
 - `application_id` 必填，必须引用已存在的应用且该应用处于启用状态；不存在或应用已停用返回 `400 invalid_request`
-- `name` 必填，最长 100 个字符；同一应用内唯一，冲突返回 `409 conflict`
-- `allowed_channels` 可省略或为空数组，表示允许所有已启用渠道；非空时按渠道 ID 或名称匹配，自动去重并忽略首尾空白；最多 100 项，不能包含空字符串或超过 200 字节的值
+- `route_id` 创建时必填（PATCH 时同样必填），必须引用属于该 `application_id` 的已存在路由；允许路由当前被禁用（实际发送时再返回 `403 route_disabled`）；缺失、不存在或属于其他应用返回 `400 invalid_request`
+- `name` 必填且去除首尾空白后最长 100 个字符；同一应用内唯一，冲突返回 `409 conflict`
 - `expires_at` 可选：RFC 3339 时间且必须晚于创建时的当前时间；省略或 `null` 表示永不过期，响应中为 `null` 或时间字符串
+- `route_name` 通过当前路由名称返回，路由重命名后反映最新名称；`route_id` 为空时 `route_name` 为空字符串
 - `last_used_at` 为最近一次发送密钥鉴权成功的时间；从未使用时为 `null`
 - `use_count` 为发送密钥鉴权成功次数，初始为 `0`；每次成功鉴权递增 1。统计写入失败只记录 warning，不阻塞鉴权
 - 完整发送密钥格式为 `nh_send_<随机值>`，只在创建响应中返回一次；数据库只保存 SHA-256 摘要和非敏感提示 `key_hint`
-- 到期、删除发送密钥或停用所属应用后，使用该密钥的后续请求立即返回 `401`；已创建的通知和投递记录不受影响，仍归属于原应用
-- 过期发送密钥、停用应用下的密钥不会自动从列表删除，仍可查看和删除；重新启用应用后未过期密钥恢复可用
-- 使用发送密钥创建的通知保存 `application_id`；管理员密钥或 Web 会话创建的通知不归属应用
+- 到期、删除发送密钥或停用所属应用后，使用该密钥的后续请求立即返回 `401`；已创建的通知和投递记录不受影响，仍归属于原应用与路由
+- 过期发送密钥、停用应用下的密钥不会自动从列表删除，仍可查看、删除和调整路由；重新启用应用后未过期密钥恢复可用
+- 使用发送密钥创建的通知保存 `application_id` 与 `route_id`；管理员密钥或 Web 会话创建的通知不归属应用或路由
 
 ### `GET /send-keys`
 
@@ -351,8 +435,8 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 ```json
 {
   "application_id": "0199c0b5-...",
+  "route_id": "0199c0d0-...",
   "name": "primary",
-  "allowed_channels": ["0199c0a1-...", "ops-webhook"],
   "expires_at": "2027-01-01T00:00:00Z"
 }
 ```
@@ -364,9 +448,10 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
   "id": "0199c0b0-...",
   "application_id": "0199c0b5-...",
   "application_name": "支付系统",
+  "route_id": "0199c0d0-...",
+  "route_name": "payment-alerts",
   "name": "primary",
   "key_hint": "nh_send_…a1b2",
-  "allowed_channels": ["0199c0a1-...", "ops-webhook"],
   "expires_at": "2027-01-01T00:00:00Z",
   "last_used_at": null,
   "use_count": 0,
@@ -376,9 +461,23 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 ```
 
 - 缺少/空白/不存在 `application_id`，或所属应用已停用返回 `400 invalid_request`
+- 缺少/空白/不存在 `route_id`，或路由不属于该应用返回 `400 invalid_request`
 - 同一应用名称重复返回 `409 conflict`；不同应用允许同名
-- `expires_at` 格式非 RFC 3339 或不在未来返回 `400`；其他请求体校验失败返回 `400`
-- 审计日志记录创建事件、密钥 ID、名称和 `application_id`，不记录完整密钥或摘要
+- `expires_at` 格式非 RFC 3339 或不在未来返回 `400`；其他请求体校验失败（含未知字段）返回 `400`
+- 审计日志记录创建事件、密钥 ID、名称、`application_id` 与 `route_id`，不记录完整密钥或摘要
+
+### `PATCH /send-keys/{id}`
+
+为旧密钥补绑路由或调整任务路由。请求体**只允许** `route_id`，且不能为空或未知字段：
+
+```json
+{"route_id": "0199c0d0-..."}
+```
+
+- `route_id` 必填，必须引用属于该密钥所属应用的已存在路由（允许禁用路由）；缺失、不存在或属于其他应用返回 `400 invalid_request`
+- `name`、`expires_at`、`allowed_channels` 等其他字段一律按未知字段返回 `400`；密钥名称和过期时间不可修改，需要时通过轮换新密钥
+- 密钥不存在返回 `404 send_key_not_found`；所属应用停用不阻止补绑/调整，但该密钥仍无法用于发送
+- 成功返回 `200` 和更新后的发送密钥列表对象（`route_id`/`route_name` 为最新绑定）；审计日志记录修改事件、密钥 ID、`application_id` 与 `route_id`，不记录完整密钥或摘要
 
 ### `DELETE /send-keys/{id}`
 
@@ -460,7 +559,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 
 ### `DELETE /channels/{id}`
 
-删除请求与手动重试串行执行。若任一包含该渠道投递记录的通知仍处于 `processing` 状态或存在 `pending` 投递，返回 `409 notification_processing` 且不删除任何记录；成功返回 `204 No Content`，在同一事务中删除所有包含该渠道投递记录的通知（以及这些通知的全部投递记录和尝试记录，即使通知同时投递到了其他渠道）并释放对应幂等键；不涉及该渠道的通知保留。重复删除返回 `404`。
+删除请求与手动重试串行执行。**先检查任务路由引用**：若渠道仍被任一 `send_route_channels` 路由绑定，返回 `409 channel_in_use`，需先从所有路由的渠道绑定中移除；该检查优先于 `notification_processing`。解除路由绑定后，若任一包含该渠道投递记录的通知仍处于 `processing` 状态或存在 `pending` 投递，返回 `409 notification_processing` 且不删除任何记录；成功返回 `204 No Content`，在同一事务中删除所有包含该渠道投递记录的通知（以及这些通知的全部投递记录和尝试记录，即使通知同时投递到了其他渠道）并释放对应幂等键；不涉及该渠道的通知保留。重复删除返回 `404`。
 
 ## 通知
 
@@ -476,6 +575,8 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
   "status": "success",
   "application_id": "0199c0b5-...",
   "application_name": "支付系统",
+  "route_id": "0199c0d0-...",
+  "route_name": "payment-alerts",
   "created_at": "2026-12-10T12:00:00Z",
   "finished_at": "2026-12-10T12:00:01Z",
   "deliveries": [
@@ -502,24 +603,44 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 }
 ```
 
-`application_id` / `application_name` 表示通知归属的应用，仅在使用发送密钥创建通知时出现；使用管理员密钥、Web 会话或升级前旧数据创建的通知不包含这些字段。`application_name` 通过当前应用名称返回，应用重命名后会反映最新名称。删除或过期发送密钥不会影响历史通知的应用归属。
+`application_id` / `application_name` 与 `route_id` / `route_name` 表示通知归属的应用与任务路由，仅在使用发送密钥创建通知时出现；使用管理员密钥、Web 会话或升级前旧数据创建的通知不包含这些字段（或为空）。`application_name`、`route_name` 通过当前应用/路由名称返回，重命名后反映最新名称。删除或过期发送密钥、停用应用不会影响历史通知的应用与路由归属。
 
 `status` 取值：
 
 - `processing`：正在投递
-- `success`：全部渠道成功
-- `partial`：部分渠道成功
-- `failed`：全部渠道失败
+- `success`：实际投递的渠道全部成功（`skipped` 渠道不影响整体状态）
+- `partial`：实际投递中部分成功、部分失败
+- `failed`：实际投递的渠道全部失败
+- `skipped`：路由绑定的所有渠道均被跳过，没有任何实际投递
 
-投递记录 `status` 为 `pending`、`success` 或 `failed`，失败时包含 `error`。`attempts` 记录该投递的尝试历史，按 `attempt` 升序排列（从 1 开始）：`attempt` 为序号，`status` 为 `success` 或 `failed`，`error` 为失败原因（成功时省略），`started_at` / `finished_at` 为本次尝试的开始/结束时间；升级前已有的投递记录会回填为第 1 次尝试。`channel_config` 是投递时的脱敏配置快照，渠道后续修改或删除后仍可追溯当时的 URL、收件人等目标信息；邮件渠道快照包含解析后的 SMTP 主机、发件人、收件人和脱敏密码 `***`，IM 推送桥快照中的 `secret` 同样脱敏为 `***`。使用发送密钥调用 `POST /notifications` 时，`deliveries` 中不包含 `channel_config`；管理员密钥始终可见。
+投递记录 `status` 为 `pending`、`success`、`failed` 或 `skipped`。`skipped` 投递来源及 `skip_reason`：
 
-服务启动时会收尾上次进程遗留的 `processing` 通知，并修复任何仍包含 `pending` 投递的通知：`pending` 投递标记为 `failed` 并写入中断原因并同步补记/更新失败尝试，通知状态根据已完成的投递重新汇总为 `success` / `partial` / `failed`。这些记录不会自动重新投递。
+- `channel_unavailable`：渠道记录不存在/不可读取或投递配置不可用（防御性兜底）
+- `channel_disabled`：渠道当前被禁用
+- `severity_below_minimum`：通知 `severity < min_severity`
+
+`skipped` 投递不发起外部调用、不创建 `delivery_attempts`（`attempts` 为空/省略），`error` 为空字符串，`finished_at` 等于通知创建时间，仍保存与其他投递一致的脱敏 `channel_config` 快照（发送密钥响应仍不返回该快照）。`attempts` 记录实际投递的尝试历史，按 `attempt` 升序排列（从 1 开始）：`attempt` 为序号，`status` 为 `success` 或 `failed`，`error` 为失败原因（成功时省略），`started_at` / `finished_at` 为本次尝试的开始/结束时间；升级前已有的投递记录会回填为第 1 次尝试。`channel_config` 是投递时的脱敏配置快照，渠道后续修改或删除后仍可追溯当时的 URL、收件人等目标信息；邮件渠道快照包含解析后的 SMTP 主机、发件人、收件人和脱敏密码 `***`，IM 推送桥快照中的 `secret` 同样脱敏为 `***`。使用发送密钥调用 `POST /notifications` 时，`deliveries` 中不包含 `channel_config`；管理员密钥始终可见。
+
+服务启动时会收尾上次进程遗留的 `processing` 通知，并修复任何仍包含 `pending` 投递的通知：`pending` 投递标记为 `failed` 并写入中断原因并同步补记/更新失败尝试，通知状态仅根据实际投递与 `skipped` 情况重新汇总为 `success` / `partial` / `failed` / `skipped`。这些记录不会自动重新投递。
 
 通知和投递记录默认保留 30 天，由 `NOTIFY_RETENTION_DAYS` 控制（`0` 表示永久保留）。服务启动时及之后每天清理一次过期记录；清理会同时删除对应的幂等键。升级前已存在的历史数据同样受该策略影响，需要保留时请先设为 `0`。
 
 ### `GET /send/channels`
 
-返回当前 API Key 可以投递的启用渠道，不包含任何渠道配置。管理员密钥（或管理员会话）返回全部启用渠道；发送密钥按创建时配置的 `allowed_channels` 过滤（为空表示全部启用渠道，按渠道 ID 或名称匹配）。
+返回当前凭据可投递的启用渠道，不包含任何渠道配置。管理员密钥（或管理员会话）返回全部启用渠道（字段 `id`/`name`/`type`，不含 `min_severity`）；发送密钥返回其绑定任务路由中已启用的渠道，并附带每项的最低级别 `min_severity`。
+
+发送密钥响应示例：
+
+```json
+{
+  "items": [
+    {"id": "0199c0a1-...", "name": "ops-mail", "type": "email", "min_severity": "warning"},
+    {"id": "0199c0a4-...", "name": "ops-webhook", "type": "webhook", "min_severity": "info"}
+  ]
+}
+```
+
+管理员响应示例：
 
 ```json
 {
@@ -530,16 +651,32 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 }
 ```
 
-- 只返回已启用的渠道；禁用渠道不能作为发送目标，不会出现在结果中
-- 结果按渠道名称排序，不含 `config`，可安全提供给外部程序用于选择或校验 `POST /notifications` 的 `channels`
+- 只返回已启用的渠道；禁用渠道不会出现在结果中
+- 发送密钥未绑定路由返回 `403 route_not_configured`，绑定路由不存在或不属于所属应用返回 `403 route_unavailable`，绑定路由已禁用返回 `403 route_disabled`（与 `POST /notifications` 一致）
+- 结果按渠道名称稳定排序，不含 `config`；发送密钥的 `min_severity` 表示该渠道在路由中的最低接收级别，仅用于排查，调用方发送时不需要也不能传渠道
 - 未鉴权返回 `401`；发送密钥访问 `GET /channels` 仍返回 `403`
 
 ### `POST /notifications`
 
+按凭据区分两条路径：发送密钥（`X-API-Key`/Bearer 为发送密钥）按绑定的任务路由投递，请求体不得包含 `channels`；管理员密钥和管理员 Web 会话为手动发送，必须显式提供非空 `channels`。两条路径的 `severity` 均必填（`info`/`warning`/`critical`，不再默认 `info`）。
+
+发送密钥请求体示例：
+
+```json
+{
+  "title": "支付回调失败",
+  "content": "订单 12345 连续重试 3 次仍失败",
+  "severity": "warning",
+  "metadata": {"service": "payment", "order_id": "12345"}
+}
+```
+
+管理员/Web 会话请求体示例：
+
 ```json
 {
   "title": "部署完成",
-  "content": "v0.9.1 已上线",
+  "content": "v0.11.0 已上线",
   "severity": "warning",
   "metadata": {"env": "prod", "service": "api"},
   "channels": ["ops-webhook", "ops-mail"]
@@ -552,20 +689,31 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 | --- | --- | --- |
 | `title` | 是 | 最长 200 字符 |
 | `content` | 是 | 最长 100000 字符 |
-| `severity` | 否 | `info`（默认）、`warning`、`critical` |
-| `metadata` | 否 | JSON 对象，最大 64KB |
-| `channels` | 是 | 至少一个渠道 ID 或名称；省略、`null` 或空数组返回 `400`，不会发送 |
+| `severity` | 是 | `info`、`warning` 或 `critical`；省略或非法返回 `400` |
+| `metadata` | 否 | JSON 对象，最大 64KB；省略记录为 `{}` |
+| `channels` | 视凭据而定 | 管理员/Web 会话手动发送必填，至少一个渠道 ID 或名称，省略、`null` 或空数组返回 `400`；发送密钥请求不得包含该字段 |
 
-约束：
+发送密钥路径规则与顺序：
 
-- 最多指定 100 个渠道，重复目标自动去重
-- 指定已禁用或不存在的渠道返回 `400`
-- 必须显式指定至少一个可用渠道，不会隐式广播到全部渠道
-- 发送密钥配置了允许渠道限制时（`allowed_channels`），只能使用允许且已启用的渠道；未授权渠道返回 `403`，可先调用 `GET /send/channels` 查询当前密钥可用渠道
+1. 鉴权与限流：密钥存在、未过期、所属应用启用，否则 `401`；访问 `/routes` 等管理接口返回 `403`
+2. 解析密钥绑定路由：`route_id` 为空返回 `403 route_not_configured`；路由不存在或不属于密钥所属应用返回 `403 route_unavailable`
+3. 校验请求体（`title`/`content`/必填 `severity`/metadata/幂等键）；请求体包含 `channels`（即使为 `null`、空数组或其他类型）返回 `400 invalid_request`；未知字段继续返回 `400`
+4. 按 `(route_id, Idempotency-Key)` 检查幂等重放：已有通知且内容指纹一致返回原结果（不要求路由当前启用）；指纹不同返回 `409 idempotency_conflict`
+5. 新请求要求路由启用，否则返回 `403 route_disabled`
+6. 按路由绑定逐渠道判定投递或跳过：渠道缺失/不可读/配置不可用 → `skipped`/`channel_unavailable`；渠道禁用 → `skipped`/`channel_disabled`；`severity < min_severity` → `skipped`/`severity_below_minimum`；否则实际投递
+7. 持久化通知与全部投递（`skipped` 也落库，无尝试记录）；仅对实际投递渠道并发发送
+8. 返回 `201 Created` 与最终通知对象（含全部 `deliveries`；发送密钥响应隐藏 `channel_config`）。全部跳过仍返回 `201` 且通知 `status=skipped`，`finished_at` 等于创建时间
+
+通知整体状态仅按实际投递计算：至少一个实际投递且全部成功为 `success`，实际投递有成功有失败为 `partial`，实际投递全部失败为 `failed`，全部渠道被跳过为 `skipped`。通知对象含 `route_id`/`route_name`，`route_name` 随路由当前名称变化；管理员/Web 会话发送的通知不归属应用或路由。
+
+管理员/Web 会话手动发送规则：
+
+- `channels` 必填且非空（至少一个渠道 ID 或名称），最多 100 个目标，重复目标自动去重；不会隐式广播到全部渠道
+- 指定已禁用或不存在的渠道返回 `400`；`severity` 同样必填
 - 目标包含 `im_push_bridge` 渠道时，投递文本为「标题 + 换行 + 正文」，按 JS UTF-16 长度最多 4000 字符；渠道配置了非空 `alias`/`target`/`bot` 时请求体同时携带对应字段（`alias` 推荐，`target`/`bot` 覆盖别名中的对应部分）；超限只会使该渠道投递失败（仍返回 `201`，对应 `delivery.status=failed`），不会截断或影响其他渠道
-- 使用发送密钥创建的通知自动保存该密钥的 `application_id`，响应中包含 `application_id` 和 `application_name`；管理员密钥或 Web 会话发送的通知不归属应用
+- 创建的通知 `application_id`、`route_id` 为空，响应不包含应用/路由字段
 
-请求会等待投递完成，返回 `201 Created` 和最终通知对象，`Location` 指向通知详情。渠道投递并发执行，整体受 `NOTIFY_DISPATCH_TIMEOUT` 限制；所有通知共用的并发出站投递数受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 限制。
+请求会等待投递完成，返回 `201 Created` 和最终通知对象，`Location` 指向通知详情。实际投递并发执行，整体受 `NOTIFY_DISPATCH_TIMEOUT` 限制；所有通知共用的并发出站投递数受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 限制；`skipped` 投递不占并发、不发外呼。
 
 可选请求头：
 
@@ -573,9 +721,14 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 Idempotency-Key: deploy-2026-12-10-api
 ```
 
-幂等键按应用作用域隔离：使用发送密钥时为该发送密钥所属应用的 `application_id`；管理员密钥、Web 会话和升级前无归属的通知共享空作用域。不同应用可独立使用同一 key，互不冲突也不互相重放；同一作用域内 key 且请求内容（标题、内容、严重级别、metadata 和目标渠道列表）相同，重复请求不会重复发送，而是返回首次创建的通知。key 最长 200 个字符；若同一作用域内同一 key 用于不同内容，返回 `409`（`idempotency_conflict`）。升级前创建的历史通知没有内容指纹，仍按“返回首次通知”处理。
+幂等键作用域：
 
-未知字段（例如把 `channels` 拼成 `chanels`）返回 `400`，不会被静默忽略。
+- 发送密钥提交：`route:<route_id>`；同一应用不同路由可使用相同 key 且互不冲突/重放；同一路由下密钥轮换共享作用域；路由停用后重放仍返回首次通知
+- 旧数据兼容：迁移前应用归属通知使用 `application:<application_id>` 作用域；管理员密钥、Web 会话共享空作用域
+- 内容指纹：发送密钥路径为 `title`、`content`、`severity`、`metadata`；管理员/Web 会话路径包含归一化后的显式渠道列表
+- 同一作用域内 key 且内容相同，重复请求不重复发送，返回首次创建的通知；内容不同返回 `409 idempotency_conflict`；key 最长 200 个字符；升级前创建的历史通知没有内容指纹，仍按“返回首次通知”处理
+
+未知字段（例如把 `channels` 拼成 `chanels`）返回 `400`，不会被静默忽略；发送密钥传入 `channels` 也返回 `400 invalid_request`。
 
 ### `GET /notifications`
 
@@ -587,14 +740,15 @@ Idempotency-Key: deploy-2026-12-10-api
 | --- | --- | --- |
 | `limit` | `20` | 1-100，超过 100 按 100 处理 |
 | `offset` | `0` | 非负整数 |
-| `status` | 空 | 按通知状态筛选：`processing`、`success`、`partial`、`failed`；其他值返回 `400` |
+| `status` | 空 | 按通知状态筛选：`processing`、`success`、`partial`、`failed`、`skipped`；其他值返回 `400` |
 | `severity` | 空 | 按严重级别筛选：`info`、`warning`、`critical`；其他值返回 `400` |
 | `application_id` | 空 | 按所属应用 ID 筛选；不存在的应用 ID 返回空列表；管理员密钥/会话及旧通知不归属应用 |
+| `route_id` | 空 | 按所属任务路由 ID 筛选；可与 `application_id`、`status`、`delivery_status` 等 AND 组合 |
 | `from` | 空 | RFC 3339 时间；匹配 `created_at >= from`（闭区间）；非法返回 `400` |
 | `to` | 空 | RFC 3339 时间；匹配 `created_at <= to`（闭区间）；非法或 `from` 晚于 `to` 返回 `400` |
 | `q` | 空 | 去除首尾空白后的关键词，最长 100 字符（按 Unicode 字符计）；在标题和内容中做 ASCII 大小写不敏感的子串匹配；超长返回 `400` |
 | `channel` | 空 | 渠道 ID 或名称；匹配存在对应投递记录（`channel_id` 或 `channel_name`）的通知 |
-| `delivery_status` | 空 | `pending`、`success` 或 `failed`；匹配存在该状态投递记录的通知；其他值返回 `400` |
+| `delivery_status` | 空 | `pending`、`success`、`failed` 或 `skipped`；匹配存在该状态投递记录的通知；其他值返回 `400` |
 
 同时提供 `channel` 与 `delivery_status` 时，两者必须匹配**同一条投递记录**：例如通知对渠道 A 投递成功、对渠道 B 投递失败，`channel=A&delivery_status=failed` 不匹配该通知，`channel=B&delivery_status=failed` 才匹配。
 
@@ -627,10 +781,10 @@ Idempotency-Key: deploy-2026-12-10-api
 CSV 表头固定为：
 
 ```text
-id,application_id,application_name,title,content,severity,status,created_at,finished_at,delivery_count,success_count,failed_count,pending_count,channels
+id,application_id,application_name,route_id,route_name,title,content,severity,status,created_at,finished_at,delivery_count,success_count,failed_count,pending_count,skipped_count,channels
 ```
 
-其中 `channels` 以 `渠道名:状态` 用 `;` 连接；通知未完成时 `finished_at` 为空。为避免表格软件公式注入，CSV 单元格若以 `=`、`+`、`-`、`@`（允许前导空白）或制表符/回车开头，会在输出值前加一个单引号 `'`；JSON 导出保留原始文本。导出采用分批流式读取与写出：按固定小批次读取通知并关闭查询结果后再加载该批投递与尝试，避免一次性将全部结果集载入内存，也避免并发导出占住外层数据库连接等待内层连接。
+其中 `skipped_count` 位于 `pending_count` 与 `channels` 之间；`channels` 以 `渠道名:状态` 用 `;` 连接（`状态` 包含 `success`/`failed`/`pending`/`skipped`）；通知未完成时 `finished_at` 为空。为避免表格软件公式注入，CSV 单元格若以 `=`、`+`、`-`、`@`（允许前导空白）或制表符/回车开头，会在输出值前加一个单引号 `'`；JSON 导出保留原始文本。导出采用分批流式读取与写出：按固定小批次读取通知并关闭查询结果后再加载该批投递与尝试，避免一次性将全部结果集载入内存，也避免并发导出占住外层数据库连接等待内层连接。
 
 JSON 响应结构：
 
@@ -646,6 +800,8 @@ JSON 响应结构：
       "status": "success",
       "application_id": "0199c0b5-...",
       "application_name": "支付系统",
+      "route_id": "0199c0d0-...",
+      "route_name": "payment-alerts",
       "created_at": "2026-12-10T12:00:00Z",
       "finished_at": "2026-12-10T12:00:01Z",
       "deliveries": [
@@ -673,7 +829,7 @@ JSON 响应结构：
 }
 ```
 
-CSV 与 JSON 导出均不包含投递的 `channel_config` 配置快照，避免批量导出敏感目标信息；JSON 包含完整 `deliveries` 与 `attempts`。
+CSV 与 JSON 导出均不包含投递的 `channel_config` 配置快照，避免批量导出敏感目标信息；JSON 包含完整 `deliveries`、`skip_reason` 与 `attempts`。
 
 ### `GET /notifications/{id}`
 
@@ -685,7 +841,7 @@ CSV 与 JSON 导出均不包含投递的 `channel_config` 配置快照，避免�
 
 通知状态为 `processing` 或仍存在 `pending` 投递时（包括初次发送或手动重试进行中）返回 `409 notification_processing`，避免与正在进行的投递竞争；删除请求与手动重试串行执行。
 
-删除在同一事务中级联删除通知的全部投递记录与投递尝试记录，并释放该通知在对应作用域（应用或空作用域）的幂等键，之后可使用同一 `Idempotency-Key` 重新创建通知。
+删除在同一事务中级联删除通知的全部投递记录与投递尝试记录，并释放该通知在对应作用域（路由、兼容应用或空作用域）的幂等键，之后可使用同一 `Idempotency-Key` 重新创建通知。
 
 ### `POST /notifications/{id}/retry`
 
@@ -695,12 +851,12 @@ CSV 与 JSON 导出均不包含投递的 `channel_config` 配置快照，避免�
 
 - 通知不存在返回 `404 not_found`
 - 通知状态为 `processing` 或仍存在 `pending` 投递时返回 `409 notification_processing`，避免与仍在进行的初次发送竞争
-- 没有 `failed` 投递时返回 `409 no_failed_deliveries`
-- 只重试失败渠道，不重试已成功渠道；已有尝试记录保留，新尝试以递增的 `attempt` 追加
+- 没有 `failed` 投递时返回 `409 no_failed_deliveries`（全部跳过的通知也返回该错误）
+- 只重试 `failed` 渠道，不重试 `success` 或 `skipped` 渠道；已有尝试记录保留，新尝试以递增的 `attempt` 追加
 - 重试复用当前投递超时、并发槽位和整体超时语义；`sent_at` 使用通知原创建时间，投递记录保留原渠道名称、类型与配置快照
-- 重试结束后按全部投递最新状态重新汇总通知状态（全部成功 `success`、部分成功 `partial`、全部失败 `failed`），更新 `finished_at`，返回 `200` 和最新通知对象（含 `deliveries` 与 `attempts`）
+- 重试结束后仅按实际投递（`success`/`failed`）最新状态重新汇总通知状态（全部成功 `success`、部分成功 `partial`、全部失败 `failed`；`skipped` 不参与汇总），更新 `finished_at`，返回 `200` 和最新通知对象（含 `deliveries` 与 `attempts`）
 - 渠道重试失败仍返回 `200` 和更新后的通知结果，不会返回 `5xx`
-- 每个重试的渠道尝试计入 `notify_hub_deliveries_total{type,status}` 与 `notify_hub_deliveries_in_flight`；重试完成计入 `notify_hub_notification_retries_total{status}`；**不重复增加** `notify_hub_notifications_total`
+- 每个重试的渠道尝试计入 `notify_hub_deliveries_total{type,status}` 与 `notify_hub_deliveries_in_flight`；重试完成计入 `notify_hub_notification_retries_total{status}`；**不重复增加** `notify_hub_notifications_total`；`skipped` 投递不计入重试投递指标
 
 同一通知的重试请求在服务内串行化，避免并发重试产生重复尝试。
 
@@ -716,11 +872,33 @@ curl -s -X POST "$BASE/channels" \
   -H 'Content-Type: application/json' \
   -d '{"name":"ops-webhook","type":"webhook","config":{"url":"https://example.com/hook"}}'
 
-# 发送通知
+# 创建任务路由（绑定上面创建的 ops-webhook，最低级别 warning）
+curl -s -X POST "$BASE/routes" \
+  -H "X-API-Key: $API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "application_id":"<应用 ID>",
+    "name":"ops-alerts",
+    "channels":[{"channel_id":"<ops-webhook 渠道 ID>","min_severity":"warning"}]
+  }'
+
+# 创建绑定路由的发送密钥（完整密钥只返回一次）
+curl -s -X POST "$BASE/send-keys" \
+  -H "X-API-Key: $API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"application_id":"<应用 ID>","route_id":"<路由 ID>","name":"primary"}'
+
+# 管理员手动发送：channels 必填、severity 必填
 curl -s -X POST "$BASE/notifications" \
   -H "X-API-Key: $API_KEY" \
   -H 'Content-Type: application/json' \
   -d '{"title":"告警","content":"CPU 使用率超过 90%","severity":"critical","channels":["ops-webhook"]}'
+
+# 发送密钥发送：不传 channels
+curl -s -X POST "$BASE/notifications" \
+  -H "X-API-Key: <发送密钥>" \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"告警","content":"CPU 使用率超过 90%","severity":"warning"}'
 
 # 查询失败记录
 curl -s "$BASE/notifications?status=failed&limit=20" \

@@ -76,7 +76,7 @@ func TestSendAggregatesDeliveryResults(t *testing.T) {
 	createTestChannel(t, svc, "ok", webhookConfig(t, okServer.URL, map[string]string{"Authorization": "Bearer secret"}))
 	createTestChannel(t, svc, "fail", webhookConfig(t, failServer.URL, nil))
 
-	notification, err := svc.Send(t.Context(), service.SendInput{
+	notification, err := svc.Send(t.Context(), service.SendInput{Severity: model.SeverityInfo,
 		Title:    "partial",
 		Content:  "one ok, one fail",
 		Channels: []string{"ok", "fail"},
@@ -137,7 +137,7 @@ func TestSendLimitsConcurrentDeliveries(t *testing.T) {
 		createTestChannel(t, svc, targets[i], webhookConfig(t, server.URL, nil))
 	}
 
-	notification, err := svc.Send(t.Context(), service.SendInput{
+	notification, err := svc.Send(t.Context(), service.SendInput{Severity: model.SeverityInfo,
 		Title:    "limited",
 		Content:  "fan out",
 		Channels: targets,
@@ -153,12 +153,13 @@ func TestSendLimitsConcurrentDeliveries(t *testing.T) {
 	}
 }
 
-func TestSendRestrictsAllowedChannels(t *testing.T) {
+func TestSendExplicitChannels(t *testing.T) {
 	svc, _ := newTestService(t, 2*time.Second)
+	ctx := t.Context()
 
 	createLog := func(name string) *model.Channel {
 		t.Helper()
-		created, err := svc.CreateChannel(t.Context(), service.ChannelInput{
+		created, err := svc.CreateChannel(ctx, service.ChannelInput{
 			Name:   name,
 			Type:   model.ChannelTypeLog,
 			Config: json.RawMessage(`{"level":"info"}`),
@@ -168,47 +169,35 @@ func TestSendRestrictsAllowedChannels(t *testing.T) {
 		}
 		return created
 	}
-	allowed := createLog("allowed")
-	blocked := createLog("blocked")
+	first := createLog("first")
+	second := createLog("second")
 
-	if _, err := svc.Send(t.Context(), service.SendInput{
-		Title:           "forbidden",
-		Content:         "explicit target",
-		Channels:        []string{blocked.ID},
-		AllowedChannels: []string{allowed.ID},
-	}); !errors.Is(err, service.ErrChannelForbidden) {
-		t.Fatalf("explicit forbidden channel error = %v, want ErrChannelForbidden", err)
-	}
-
-	notification, err := svc.Send(t.Context(), service.SendInput{
-		Title:           "allowed",
-		Content:         "explicit allowed channel",
-		Channels:        []string{allowed.Name},
-		AllowedChannels: []string{allowed.ID},
+	notification, err := svc.Send(ctx, service.SendInput{
+		Title:    "explicit",
+		Content:  "targets by id and name",
+		Severity: model.SeverityInfo,
+		Channels: []string{first.ID, second.Name},
 	})
 	if err != nil {
-		t.Fatalf("allowed channel: %v", err)
+		t.Fatalf("Send(): %v", err)
 	}
-	if len(notification.Deliveries) != 1 || notification.Deliveries[0].ChannelName != "allowed" {
-		t.Fatalf("allowed deliveries = %+v, want only allowed", notification.Deliveries)
+	if notification.Status != model.StatusSuccess || len(notification.Deliveries) != 2 {
+		t.Fatalf("notification = %+v", notification)
 	}
-
-	if _, err := svc.Send(t.Context(), service.SendInput{
-		Title:           "none",
-		Content:         "no allowed channels",
-		Channels:        []string{allowed.ID},
-		AllowedChannels: []string{"missing"},
-	}); !errors.Is(err, service.ErrChannelForbidden) {
-		t.Fatalf("explicit channel outside allowlist error = %v, want ErrChannelForbidden", err)
+	for _, delivery := range notification.Deliveries {
+		if delivery.ChannelID != first.ID && delivery.ChannelID != second.ID {
+			t.Fatalf("unexpected delivery channel %+v", delivery)
+		}
 	}
 }
 
-func TestListSupportedChannels(t *testing.T) {
+func TestListEnabledChannels(t *testing.T) {
 	svc, _ := newTestService(t, 2*time.Second)
+	ctx := t.Context()
 
 	create := func(name string, enabled bool) *model.Channel {
 		t.Helper()
-		created, err := svc.CreateChannel(t.Context(), service.ChannelInput{
+		created, err := svc.CreateChannel(ctx, service.ChannelInput{
 			Name:    name,
 			Type:    model.ChannelTypeLog,
 			Enabled: &enabled,
@@ -219,36 +208,23 @@ func TestListSupportedChannels(t *testing.T) {
 		}
 		return created
 	}
-	first := create("a-enabled", true)
-	second := create("b-enabled", true)
-	disabled := create("c-disabled", false)
+	create("b-enabled", true)
+	create("c-disabled", false)
+	create("a-enabled", true)
 
-	tests := []struct {
-		name    string
-		allowed []string
-		want    string
-	}{
-		{name: "all enabled without allowlist", allowed: nil, want: "a-enabled,b-enabled"},
-		{name: "allowlist by id", allowed: []string{first.ID}, want: "a-enabled"},
-		{name: "allowlist by name", allowed: []string{second.Name}, want: "b-enabled"},
-		{name: "disabled channel excluded", allowed: []string{disabled.ID}, want: ""},
-		{name: "unknown allowlist entry excluded", allowed: []string{"missing"}, want: ""},
-		{name: "blank allowlist entry ignored", allowed: []string{" "}, want: "a-enabled,b-enabled"},
+	channels, err := svc.ListEnabledChannels(ctx)
+	if err != nil {
+		t.Fatalf("ListEnabledChannels() error = %v", err)
 	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			channels, err := svc.ListSupportedChannels(t.Context(), tc.allowed)
-			if err != nil {
-				t.Fatalf("ListSupportedChannels() error = %v", err)
-			}
-			names := make([]string, 0, len(channels))
-			for _, channel := range channels {
-				names = append(names, channel.Name)
-			}
-			if got := strings.Join(names, ","); got != tc.want {
-				t.Fatalf("supported channels = %q, want %q", got, tc.want)
-			}
-		})
+	names := make([]string, 0, len(channels))
+	for _, channel := range channels {
+		if !channel.Enabled {
+			t.Fatalf("disabled channel returned: %+v", channel)
+		}
+		names = append(names, channel.Name)
+	}
+	if got := strings.Join(names, ","); got != "a-enabled,b-enabled" {
+		t.Fatalf("enabled channels = %q, want a-enabled,b-enabled", got)
 	}
 }
 
@@ -256,7 +232,7 @@ func TestPurgeExpired(t *testing.T) {
 	svc, _ := newTestService(t, 2*time.Second)
 	createTestChannel(t, svc, "log", json.RawMessage(`{"level":"info"}`))
 
-	if _, err := svc.Send(t.Context(), service.SendInput{
+	if _, err := svc.Send(t.Context(), service.SendInput{Severity: model.SeverityInfo,
 		Title:    "fresh",
 		Content:  "must not be purged",
 		Channels: []string{"log"},
@@ -287,7 +263,7 @@ func TestSendIsIdempotent(t *testing.T) {
 	svc, _ := newTestService(t, 2*time.Second)
 	createTestChannel(t, svc, "log", json.RawMessage(`{"level":"info"}`))
 
-	input := service.SendInput{
+	input := service.SendInput{Severity: model.SeverityInfo,
 		Title:          "idempotent",
 		Content:        "only once",
 		Channels:       []string{"log"},
@@ -320,61 +296,40 @@ func TestSendIsIdempotent(t *testing.T) {
 	}
 }
 
-func TestIdempotentReplayRespectsAllowedChannels(t *testing.T) {
+func TestIdempotentReplayIncludesChannelsInFingerprint(t *testing.T) {
 	svc, _ := newTestService(t, 2*time.Second)
-	createLog := func(name string) {
-		t.Helper()
-		if _, err := svc.CreateChannel(t.Context(), service.ChannelInput{
-			Name: name, Type: model.ChannelTypeLog,
-			Config: json.RawMessage(`{"level":"info"}`),
-		}); err != nil {
-			t.Fatalf("create channel %s: %v", name, err)
-		}
+	ctx := t.Context()
+	first, err := svc.CreateChannel(ctx, service.ChannelInput{Name: "first", Type: model.ChannelTypeLog, Config: json.RawMessage(`{"level":"info"}`)})
+	if err != nil {
+		t.Fatalf("create first channel: %v", err)
 	}
-	createLog("allowed")
-	createLog("blocked")
+	second, err := svc.CreateChannel(ctx, service.ChannelInput{Name: "second", Type: model.ChannelTypeLog, Config: json.RawMessage(`{"level":"info"}`)})
+	if err != nil {
+		t.Fatalf("create second channel: %v", err)
+	}
 
-	replayInput := service.SendInput{
+	input := service.SendInput{
 		Title:          "idempotent replay",
 		Content:        "same payload",
-		Channels:       []string{"blocked"},
-		IdempotencyKey: "shared-key",
+		Severity:       model.SeverityInfo,
+		Channels:       []string{first.ID},
+		IdempotencyKey: "channel-key",
 	}
-	adminNotification, err := svc.Send(t.Context(), replayInput)
+	firstNotification, err := svc.Send(ctx, input)
 	if err != nil {
-		t.Fatalf("admin send: %v", err)
+		t.Fatalf("first send: %v", err)
 	}
-
-	restricted := replayInput
-	restricted.AllowedChannels = []string{"allowed"}
-	if _, err := svc.Send(t.Context(), restricted); !errors.Is(err, service.ErrChannelForbidden) {
-		t.Fatalf("restricted replay error = %v, want ErrChannelForbidden", err)
-	}
-
-	allowedInput := service.SendInput{
-		Title:           "allowed replay",
-		Content:         "same payload",
-		Channels:        []string{"allowed"},
-		IdempotencyKey:  "allowed-key",
-		AllowedChannels: []string{"allowed"},
-	}
-	first, err := svc.Send(t.Context(), allowedInput)
+	replay, err := svc.Send(ctx, input)
 	if err != nil {
-		t.Fatalf("first allowed send: %v", err)
+		t.Fatalf("replay: %v", err)
 	}
-	second, err := svc.Send(t.Context(), allowedInput)
-	if err != nil {
-		t.Fatalf("allowed replay: %v", err)
+	if replay.ID != firstNotification.ID {
+		t.Fatalf("replay ID = %q, want %q", replay.ID, firstNotification.ID)
 	}
-	if first.ID != second.ID {
-		t.Fatalf("allowed replay IDs = %q / %q, want same", first.ID, second.ID)
-	}
-	if first.ID == adminNotification.ID {
-		t.Fatal("unexpected notification identity reuse")
-	}
-	_, total, err := svc.ListNotifications(t.Context(), model.NotificationFilter{})
-	if err != nil || total != 2 {
-		t.Fatalf("notification total = %d, err = %v, want 2", total, err)
+	changed := input
+	changed.Channels = []string{second.ID}
+	if _, err := svc.Send(ctx, changed); !errors.Is(err, service.ErrIdempotencyConflict) {
+		t.Fatalf("changed channels error = %v, want ErrIdempotencyConflict", err)
 	}
 }
 
@@ -382,7 +337,7 @@ func TestSendIdempotentConcurrent(t *testing.T) {
 	svc, _ := newTestService(t, 2*time.Second)
 	createTestChannel(t, svc, "log", json.RawMessage(`{"level":"info"}`))
 
-	input := service.SendInput{
+	input := service.SendInput{Severity: model.SeverityInfo,
 		Title:          "concurrent",
 		Content:        "same key",
 		Channels:       []string{"log"},
@@ -438,7 +393,7 @@ func TestSendConcurrentIdempotencyConflict(t *testing.T) {
 		wg.Add(1)
 		go func(index int) {
 			defer wg.Done()
-			_, errs[index] = svc.Send(context.Background(), service.SendInput{
+			_, errs[index] = svc.Send(context.Background(), service.SendInput{Severity: model.SeverityInfo,
 				Title:          "conflict",
 				Content:        fmt.Sprintf("payload %d", index),
 				Channels:       []string{"log"},
@@ -493,12 +448,12 @@ func TestSendValidation(t *testing.T) {
 	}{
 		{
 			name:    "missing title",
-			input:   service.SendInput{Content: "content", Channels: []string{"log"}},
+			input:   service.SendInput{Severity: model.SeverityInfo, Content: "content", Channels: []string{"log"}},
 			wantErr: service.ErrInvalidInput,
 		},
 		{
 			name:    "missing content",
-			input:   service.SendInput{Title: "title", Channels: []string{"log"}},
+			input:   service.SendInput{Severity: model.SeverityInfo, Title: "title", Channels: []string{"log"}},
 			wantErr: service.ErrInvalidInput,
 		},
 		{
@@ -507,23 +462,28 @@ func TestSendValidation(t *testing.T) {
 			wantErr: service.ErrInvalidInput,
 		},
 		{
+			name:    "missing severity",
+			input:   service.SendInput{Title: "title", Content: "content", Channels: []string{"log"}},
+			wantErr: service.ErrInvalidInput,
+		},
+		{
 			name:    "metadata is not an object",
-			input:   service.SendInput{Title: "title", Content: "content", Metadata: json.RawMessage(`[1]`), Channels: []string{"log"}},
+			input:   service.SendInput{Severity: model.SeverityInfo, Title: "title", Content: "content", Metadata: json.RawMessage(`[1]`), Channels: []string{"log"}},
 			wantErr: service.ErrInvalidInput,
 		},
 		{
 			name:    "unknown channel",
-			input:   service.SendInput{Title: "title", Content: "content", Channels: []string{"missing"}},
+			input:   service.SendInput{Severity: model.SeverityInfo, Title: "title", Content: "content", Channels: []string{"missing"}},
 			wantErr: service.ErrChannelNotFound,
 		},
 		{
 			name:    "disabled channel",
-			input:   service.SendInput{Title: "title", Content: "content", Channels: []string{disabled.ID}},
+			input:   service.SendInput{Severity: model.SeverityInfo, Title: "title", Content: "content", Channels: []string{disabled.ID}},
 			wantErr: service.ErrChannelUnavailable,
 		},
 		{
 			name:    "empty idempotency key is ignored",
-			input:   service.SendInput{Title: "title", Content: "content", Channels: []string{"log"}, IdempotencyKey: " "},
+			input:   service.SendInput{Severity: model.SeverityInfo, Title: "title", Content: "content", Channels: []string{"log"}, IdempotencyKey: " "},
 			wantErr: nil,
 		},
 	}
@@ -549,7 +509,7 @@ func TestSendRequiresChannels(t *testing.T) {
 	createTestChannel(t, svc, "log", json.RawMessage(`{"level":"info"}`))
 
 	for _, channels := range [][]string{nil, {}} {
-		_, err := svc.Send(context.Background(), service.SendInput{
+		_, err := svc.Send(context.Background(), service.SendInput{Severity: model.SeverityInfo,
 			Title:    "missing channels",
 			Content:  "must not send",
 			Channels: channels,
@@ -580,7 +540,7 @@ func TestSendDispatchTimeout(t *testing.T) {
 	svc, _ := newTestService(t, 50*time.Millisecond)
 	createTestChannel(t, svc, "slow", webhookConfig(t, slow.URL, nil))
 
-	notification, err := svc.Send(t.Context(), service.SendInput{
+	notification, err := svc.Send(t.Context(), service.SendInput{Severity: model.SeverityInfo,
 		Title:    "timeout",
 		Content:  "dispatch must give up",
 		Channels: []string{"slow"},
@@ -633,6 +593,23 @@ func TestChannelValidationAndImmutableType(t *testing.T) {
 	}
 }
 
+func createTestRoute(t *testing.T, svc *service.Service, applicationID, name string, channels ...service.RouteChannelInput) *model.SendRoute {
+	t.Helper()
+	created, err := svc.CreateRoute(t.Context(), service.RouteInput{
+		ApplicationID: applicationID,
+		Name:          name,
+		Channels:      channels,
+	})
+	if err != nil {
+		t.Fatalf("create route %s: %v", name, err)
+	}
+	return created
+}
+
+func routeChannel(channelID string, minSeverity model.Severity) service.RouteChannelInput {
+	return service.RouteChannelInput{ChannelID: channelID, MinSeverity: minSeverity}
+}
+
 func createTestChannel(t *testing.T, svc *service.Service, name string, config json.RawMessage) *model.Channel {
 	t.Helper()
 	kind := model.ChannelTypeWebhook
@@ -667,7 +644,7 @@ func TestSendIdempotencyScopedByApplication(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateApplication(B): %v", err)
 	}
-	base := service.SendInput{
+	base := service.SendInput{Severity: model.SeverityInfo,
 		Title:          "idempotent",
 		Content:        "first payload",
 		Channels:       []string{"log"},

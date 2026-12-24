@@ -21,16 +21,19 @@ func TestSendKeyLifecycleAndHashing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateApplication() error = %v", err)
 	}
+	channel := createTestChannel(t, svc, "log", json.RawMessage(`{"level":"info"}`))
+	route := createTestRoute(t, svc, app.ID, "alerts", routeChannel(channel.ID, model.SeverityInfo))
 
 	created, secret, err := svc.CreateSendKey(ctx, service.SendKeyInput{
-		ApplicationID:   app.ID,
-		Name:            " billing-system ",
-		AllowedChannels: []string{" channel-a ", "channel-a", "channel-b"},
+		ApplicationID: app.ID,
+		RouteID:       route.ID,
+		Name:          " billing-system ",
 	})
 	if err != nil {
 		t.Fatalf("CreateSendKey() error = %v", err)
 	}
-	if created.ID == "" || created.Name != "billing-system" || created.ApplicationID != app.ID || created.ApplicationName != "支付系统" {
+	if created.ID == "" || created.Name != "billing-system" || created.ApplicationID != app.ID ||
+		created.ApplicationName != "支付系统" || created.RouteID != route.ID || created.RouteName != "alerts" {
 		t.Fatalf("created send key = %+v", created)
 	}
 	if !strings.HasPrefix(secret, "nh_send_") || len(secret) < 32 {
@@ -44,9 +47,6 @@ func TestSendKeyLifecycleAndHashing(t *testing.T) {
 	if created.KeyHint == secret || strings.Contains(created.KeyHint, secret) || !strings.HasSuffix(secret, strings.TrimPrefix(created.KeyHint, "nh_send_…")) {
 		t.Fatalf("KeyHint = %q does not identify suffix of secret", created.KeyHint)
 	}
-	if got := strings.Join(created.AllowedChannels, ","); got != "channel-a,channel-b" {
-		t.Fatalf("AllowedChannels = %v, want normalized list", created.AllowedChannels)
-	}
 	encoded, err := json.Marshal(created)
 	if err != nil {
 		t.Fatalf("marshal send key: %v", err)
@@ -54,12 +54,15 @@ func TestSendKeyLifecycleAndHashing(t *testing.T) {
 	if strings.Contains(string(encoded), secret) || strings.Contains(string(encoded), wantHash) {
 		t.Fatalf("marshaled send key leaked secret or hash: %s", encoded)
 	}
+	if strings.Contains(string(encoded), "allowed_channels") {
+		t.Fatalf("marshaled send key still exposes allowed_channels: %s", encoded)
+	}
 
 	items, err := svc.ListSendKeys(ctx)
 	if err != nil {
 		t.Fatalf("ListSendKeys() error = %v", err)
 	}
-	if len(items) != 1 || items[0].ID != created.ID {
+	if len(items) != 1 || items[0].ID != created.ID || items[0].RouteID != route.ID || items[0].RouteName != "alerts" {
 		t.Fatalf("ListSendKeys() = %+v", items)
 	}
 
@@ -67,16 +70,20 @@ func TestSendKeyLifecycleAndHashing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FindSendKeyByHash() error = %v", err)
 	}
-	if found.ID != created.ID || strings.Join(found.AllowedChannels, ",") != "channel-a,channel-b" {
+	if found.ID != created.ID || found.RouteID != route.ID || found.RouteName != "alerts" {
 		t.Fatalf("FindSendKeyByHash() = %+v", found)
 	}
 
-	if _, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{ApplicationID: app.ID, Name: "billing-system"}); !errors.Is(err, store.ErrConflict) {
+	if _, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{
+		ApplicationID: app.ID, RouteID: route.ID, Name: "billing-system",
+	}); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("duplicate send key name error = %v, want store.ErrConflict", err)
 	}
 	for _, input := range []service.SendKeyInput{
-		{ApplicationID: app.ID, Name: " "},
-		{ApplicationID: app.ID, Name: "empty-channel", AllowedChannels: []string{""}},
+		{ApplicationID: app.ID, RouteID: route.ID, Name: " "},
+		{ApplicationID: app.ID, Name: "missing-route"},
+		{ApplicationID: app.ID, RouteID: "  ", Name: "blank-route"},
+		{ApplicationID: app.ID, RouteID: "missing-route", Name: "unknown-route"},
 	} {
 		if _, _, err := svc.CreateSendKey(ctx, input); !errors.Is(err, service.ErrInvalidInput) {
 			t.Fatalf("CreateSendKey(%+v) error = %v, want ErrInvalidInput", input, err)
@@ -94,6 +101,120 @@ func TestSendKeyLifecycleAndHashing(t *testing.T) {
 	}
 }
 
+func TestSendKeyRouteOwnershipAndDisabledRouteBinding(t *testing.T) {
+	svc, _ := newTestService(t, 2*time.Second)
+	ctx := t.Context()
+	channel := createTestChannel(t, svc, "log", json.RawMessage(`{"level":"info"}`))
+	appA, err := svc.CreateApplication(ctx, service.ApplicationInput{Name: "A 应用"})
+	if err != nil {
+		t.Fatalf("CreateApplication(A): %v", err)
+	}
+	appB, err := svc.CreateApplication(ctx, service.ApplicationInput{Name: "B 应用"})
+	if err != nil {
+		t.Fatalf("CreateApplication(B): %v", err)
+	}
+	routeA := createTestRoute(t, svc, appA.ID, "alerts", routeChannel(channel.ID, model.SeverityInfo))
+	routeA2 := createTestRoute(t, svc, appA.ID, "audit", routeChannel(channel.ID, model.SeverityWarning))
+	routeB := createTestRoute(t, svc, appB.ID, "alerts", routeChannel(channel.ID, model.SeverityInfo))
+
+	if _, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{
+		ApplicationID: appA.ID, RouteID: routeB.ID, Name: "cross-app",
+	}); !errors.Is(err, service.ErrInvalidInput) {
+		t.Fatalf("CreateSendKey(foreign route) error = %v, want ErrInvalidInput", err)
+	}
+
+	disabled := false
+	if _, err := svc.UpdateRoute(ctx, routeA2.ID, service.RoutePatch{Enabled: &disabled}); err != nil {
+		t.Fatalf("disable route: %v", err)
+	}
+	created, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{
+		ApplicationID: appA.ID, RouteID: routeA2.ID, Name: "bound-disabled-route",
+	})
+	if err != nil {
+		t.Fatalf("CreateSendKey(disabled route) error = %v", err)
+	}
+	if created.RouteID != routeA2.ID || created.RouteName != "audit" {
+		t.Fatalf("created key = %+v", created)
+	}
+
+	patched, err := svc.PatchSendKey(ctx, created.ID, routeA.ID)
+	if err != nil {
+		t.Fatalf("PatchSendKey() error = %v", err)
+	}
+	if patched.ID != created.ID || patched.ApplicationID != appA.ID || patched.RouteID != routeA.ID || patched.RouteName != "alerts" {
+		t.Fatalf("patched key = %+v", patched)
+	}
+	for _, routeID := range []string{"", "   ", "missing-route", routeB.ID} {
+		if _, err := svc.PatchSendKey(ctx, created.ID, routeID); !errors.Is(err, service.ErrInvalidInput) {
+			t.Fatalf("PatchSendKey(route=%q) error = %v, want ErrInvalidInput", routeID, err)
+		}
+	}
+	if _, err := svc.PatchSendKey(ctx, "missing-key", routeA.ID); !errors.Is(err, service.ErrSendKeyNotFound) {
+		t.Fatalf("PatchSendKey(missing key) error = %v, want ErrSendKeyNotFound", err)
+	}
+	items, err := svc.ListSendKeys(ctx)
+	if err != nil || len(items) != 1 || items[0].RouteID != routeA.ID || items[0].RouteName != "alerts" {
+		t.Fatalf("ListSendKeys(after failed patches) = %+v, %v", items, err)
+	}
+}
+
+func TestListRouteChannels(t *testing.T) {
+	svc, _ := newTestService(t, 2*time.Second)
+	ctx := t.Context()
+	enabled := true
+	disabled := false
+	create := func(name string, on *bool) *model.Channel {
+		t.Helper()
+		ch, err := svc.CreateChannel(ctx, service.ChannelInput{
+			Name: name, Type: model.ChannelTypeLog, Enabled: on, Config: json.RawMessage(`{"level":"info"}`),
+		})
+		if err != nil {
+			t.Fatalf("CreateChannel(%s): %v", name, err)
+		}
+		return ch
+	}
+	activeChannel := create("active", &enabled)
+	offChannel := create("off", &disabled)
+	app, err := svc.CreateApplication(ctx, service.ApplicationInput{Name: "支付系统"})
+	if err != nil {
+		t.Fatalf("CreateApplication(): %v", err)
+	}
+	other, err := svc.CreateApplication(ctx, service.ApplicationInput{Name: "其他"})
+	if err != nil {
+		t.Fatalf("CreateApplication(other): %v", err)
+	}
+	route := createTestRoute(t, svc, app.ID, "alerts",
+		routeChannel(activeChannel.ID, model.SeverityWarning),
+		routeChannel(offChannel.ID, model.SeverityInfo),
+	)
+	foreign := createTestRoute(t, svc, other.ID, "foreign", routeChannel(activeChannel.ID, model.SeverityInfo))
+
+	channels, err := svc.ListRouteChannels(ctx, app.ID, route.ID)
+	if err != nil {
+		t.Fatalf("ListRouteChannels() error = %v", err)
+	}
+	if len(channels) != 1 || channels[0].ChannelID != activeChannel.ID ||
+		channels[0].MinSeverity != model.SeverityWarning || !channels[0].ChannelEnabled {
+		t.Fatalf("ListRouteChannels() = %+v", channels)
+	}
+	if _, err := svc.ListRouteChannels(ctx, app.ID, ""); !errors.Is(err, service.ErrRouteNotConfigured) {
+		t.Fatalf("ListRouteChannels(unbound) error = %v, want ErrRouteNotConfigured", err)
+	}
+	if _, err := svc.ListRouteChannels(ctx, app.ID, "missing"); !errors.Is(err, service.ErrRouteUnavailable) {
+		t.Fatalf("ListRouteChannels(missing) error = %v, want ErrRouteUnavailable", err)
+	}
+	if _, err := svc.ListRouteChannels(ctx, app.ID, foreign.ID); !errors.Is(err, service.ErrRouteUnavailable) {
+		t.Fatalf("ListRouteChannels(foreign) error = %v, want ErrRouteUnavailable", err)
+	}
+	disabledRoute := createTestRoute(t, svc, app.ID, "disabled-route", routeChannel(activeChannel.ID, model.SeverityInfo))
+	if _, err := svc.UpdateRoute(ctx, disabledRoute.ID, service.RoutePatch{Enabled: &disabled}); err != nil {
+		t.Fatalf("disable route: %v", err)
+	}
+	if _, err := svc.ListRouteChannels(ctx, app.ID, disabledRoute.ID); !errors.Is(err, service.ErrRouteDisabled) {
+		t.Fatalf("ListRouteChannels(disabled route) error = %v, want ErrRouteDisabled", err)
+	}
+}
+
 func TestSendKeyExpiration(t *testing.T) {
 	svc, st := newTestService(t, 2*time.Second)
 	ctx := t.Context()
@@ -103,9 +224,12 @@ func TestSendKeyExpiration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateApplication() error = %v", err)
 	}
+	channel := createTestChannel(t, svc, "log", json.RawMessage(`{"level":"info"}`))
+	route := createTestRoute(t, svc, app.ID, "alerts", routeChannel(channel.ID, model.SeverityInfo))
 
 	created, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{
 		ApplicationID: app.ID,
+		RouteID:       route.ID,
 		Name:          "expiring",
 		ExpiresAt:     &future,
 	})
@@ -121,21 +245,23 @@ func TestSendKeyExpiration(t *testing.T) {
 	}
 
 	past := now.Add(-time.Minute)
-	if _, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{ApplicationID: app.ID, Name: "expired", ExpiresAt: &past}); !errors.Is(err, service.ErrInvalidInput) {
+	if _, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{
+		ApplicationID: app.ID, RouteID: route.ID, Name: "expired", ExpiresAt: &past,
+	}); !errors.Is(err, service.ErrInvalidInput) {
 		t.Fatalf("CreateSendKey(past expiry) error = %v, want ErrInvalidInput", err)
 	}
 
 	secret := "expired-send-secret"
 	sum := sha256.Sum256([]byte(secret))
 	if err := st.CreateSendKey(ctx, &model.SendKey{
-		ID:              "snd_expired",
-		ApplicationID:   app.ID,
-		Name:            "expired-seeded",
-		KeyHash:         hex.EncodeToString(sum[:]),
-		KeyHint:         "nh_send_…test",
-		AllowedChannels: []string{},
-		ExpiresAt:       &past,
-		CreatedAt:       now,
+		ID:            "snd_expired",
+		ApplicationID: app.ID,
+		RouteID:       route.ID,
+		Name:          "expired-seeded",
+		KeyHash:       hex.EncodeToString(sum[:]),
+		KeyHint:       "nh_send_…test",
+		ExpiresAt:     &past,
+		CreatedAt:     now,
 	}); err != nil {
 		t.Fatalf("seed expired send key: %v", err)
 	}
@@ -144,28 +270,30 @@ func TestSendKeyExpiration(t *testing.T) {
 	}
 }
 
-func TestSendKeyRotationPreservesApplicationHistory(t *testing.T) {
+func TestSendKeyRotationPreservesRouteHistory(t *testing.T) {
 	svc, _ := newTestService(t, 2*time.Second)
 	ctx := t.Context()
-	createTestChannel(t, svc, "log", json.RawMessage(`{"level":"info"}`))
+	channel := createTestChannel(t, svc, "log", json.RawMessage(`{"level":"info"}`))
 
 	app, err := svc.CreateApplication(ctx, service.ApplicationInput{Name: "支付系统"})
 	if err != nil {
 		t.Fatalf("CreateApplication() error = %v", err)
 	}
+	route := createTestRoute(t, svc, app.ID, "alerts", routeChannel(channel.ID, model.SeverityInfo))
 	firstKey, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{
-		ApplicationID:   app.ID,
-		Name:            "primary-20261216",
-		AllowedChannels: []string{"log"},
+		ApplicationID: app.ID,
+		RouteID:       route.ID,
+		Name:          "primary-20261216",
 	})
 	if err != nil {
 		t.Fatalf("CreateSendKey(first) error = %v", err)
 	}
-	first, err := svc.Send(ctx, service.SendInput{
+	first, err := svc.SendViaRoute(ctx, service.RouteSendInput{
 		Title:         "before rotation",
 		Content:       "first",
-		Channels:      []string{"log"},
+		Severity:      model.SeverityInfo,
 		ApplicationID: firstKey.ApplicationID,
+		RouteID:       firstKey.RouteID,
 	})
 	if err != nil {
 		t.Fatalf("Send(first) error = %v", err)
@@ -175,18 +303,19 @@ func TestSendKeyRotationPreservesApplicationHistory(t *testing.T) {
 	}
 
 	secondKey, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{
-		ApplicationID:   app.ID,
-		Name:            "primary-rotated",
-		AllowedChannels: []string{"log"},
+		ApplicationID: app.ID,
+		RouteID:       route.ID,
+		Name:          "primary-rotated",
 	})
 	if err != nil {
 		t.Fatalf("CreateSendKey(second) error = %v", err)
 	}
-	second, err := svc.Send(ctx, service.SendInput{
+	second, err := svc.SendViaRoute(ctx, service.RouteSendInput{
 		Title:         "after rotation",
 		Content:       "second",
-		Channels:      []string{"log"},
+		Severity:      model.SeverityInfo,
 		ApplicationID: secondKey.ApplicationID,
+		RouteID:       secondKey.RouteID,
 	})
 	if err != nil {
 		t.Fatalf("Send(second) error = %v", err)
@@ -194,6 +323,7 @@ func TestSendKeyRotationPreservesApplicationHistory(t *testing.T) {
 	unattributed, err := svc.Send(ctx, service.SendInput{
 		Title:    "admin send",
 		Content:  "no application",
+		Severity: model.SeverityInfo,
 		Channels: []string{"log"},
 	})
 	if err != nil {
@@ -212,9 +342,14 @@ func TestSendKeyRotationPreservesApplicationHistory(t *testing.T) {
 		t.Fatalf("application notifications ids = %+v, want first+second only", ids)
 	}
 	for _, item := range items {
-		if item.ApplicationID != app.ID || item.ApplicationName != "支付系统" {
-			t.Fatalf("notification application = %q/%q", item.ApplicationID, item.ApplicationName)
+		if item.ApplicationID != app.ID || item.ApplicationName != "支付系统" ||
+			item.RouteID != route.ID || item.RouteName != "alerts" {
+			t.Fatalf("notification application/route = %q/%q/%q/%q", item.ApplicationID, item.ApplicationName, item.RouteID, item.RouteName)
 		}
+	}
+	routeItems, routeTotal, err := svc.ListNotifications(ctx, model.NotificationFilter{RouteID: route.ID})
+	if err != nil || routeTotal != 2 || len(routeItems) != 2 {
+		t.Fatalf("ListNotifications(route) total=%d items=%+v err=%v", routeTotal, routeItems, err)
 	}
 }
 
@@ -226,7 +361,11 @@ func TestSendKeyUsageTracking(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateApplication() error = %v", err)
 	}
-	created, secret, err := svc.CreateSendKey(ctx, service.SendKeyInput{Name: "primary", ApplicationID: app.ID})
+	channel := createTestChannel(t, svc, "log", json.RawMessage(`{"level":"info"}`))
+	route := createTestRoute(t, svc, app.ID, "alerts", routeChannel(channel.ID, model.SeverityInfo))
+	created, secret, err := svc.CreateSendKey(ctx, service.SendKeyInput{
+		ApplicationID: app.ID, RouteID: route.ID, Name: "primary",
+	})
 	if err != nil {
 		t.Fatalf("CreateSendKey() error = %v", err)
 	}
@@ -245,9 +384,9 @@ func TestSendKeyUsageTracking(t *testing.T) {
 	expiredSecret := "expired-usage-secret"
 	expiredSum := sha256.Sum256([]byte(expiredSecret))
 	if err := st.CreateSendKey(ctx, &model.SendKey{
-		ID: "snd_expired_usage", ApplicationID: app.ID, Name: "expired",
+		ID: "snd_expired_usage", ApplicationID: app.ID, RouteID: route.ID, Name: "expired",
 		KeyHash: hex.EncodeToString(expiredSum[:]), KeyHint: "nh_send_…test",
-		AllowedChannels: []string{}, ExpiresAt: &past, CreatedAt: time.Now().UTC(),
+		ExpiresAt: &past, CreatedAt: time.Now().UTC(),
 	}); err != nil {
 		t.Fatalf("seed expired key: %v", err)
 	}

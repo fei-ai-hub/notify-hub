@@ -139,13 +139,39 @@ func createTestChannelID(t *testing.T, api *testAPI, name, kind string, config m
 	return id
 }
 
-func createTestSendKey(t *testing.T, api *testAPI, applicationID, name string, allowed []string) (string, string) {
+func createTestRoute(t *testing.T, api *testAPI, applicationID, name string, channels ...map[string]any) string {
 	t.Helper()
-	body := map[string]any{"application_id": applicationID, "name": name}
-	if allowed != nil {
-		body["allowed_channels"] = allowed
+	resp, data := api.do(http.MethodPost, "/api/v1/routes", map[string]any{
+		"application_id": applicationID,
+		"name":           name,
+		"channels":       channels,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create route %q status = %d, body = %s", name, resp.StatusCode, data)
 	}
-	resp, data := api.do(http.MethodPost, "/api/v1/send-keys", body)
+	id := decode[model.SendRoute](t, data).ID
+	if id == "" {
+		t.Fatalf("create route %q missing id: %s", name, data)
+	}
+	return id
+}
+
+func createTestRouteForChannel(t *testing.T, api *testAPI, applicationID, name, channelID, minSeverity string) string {
+	t.Helper()
+	binding := map[string]any{"channel_id": channelID}
+	if minSeverity != "" {
+		binding["min_severity"] = minSeverity
+	}
+	return createTestRoute(t, api, applicationID, name, binding)
+}
+
+func createTestSendKey(t *testing.T, api *testAPI, applicationID, routeID, name string) (string, string) {
+	t.Helper()
+	resp, data := api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
+		"application_id": applicationID,
+		"route_id":       routeID,
+		"name":           name,
+	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create send key %q status = %d, body = %s", name, resp.StatusCode, data)
 	}
@@ -403,6 +429,7 @@ func TestNotificationFlow(t *testing.T) {
 	resp, _ = api.do(http.MethodPost, "/api/v1/notifications", map[string]any{
 		"title":    "disabled",
 		"content":  "should fail",
+		"severity": "info",
 		"channels": []string{"local-log"},
 	})
 	if resp.StatusCode != http.StatusBadRequest {
@@ -749,7 +776,7 @@ func TestDeleteChannelRemovesAssociatedNotifications(t *testing.T) {
 	send := func(title string, channels []string) string {
 		t.Helper()
 		resp, data := api.do(http.MethodPost, "/api/v1/notifications", map[string]any{
-			"title": title, "content": "body", "channels": channels,
+			"title": title, "content": "body", "severity": "info", "channels": channels,
 		})
 		if resp.StatusCode != http.StatusCreated {
 			t.Fatalf("send %s status = %d, body = %s", title, resp.StatusCode, data)
@@ -852,9 +879,10 @@ func TestUnknownJSONFieldsAreRejected(t *testing.T) {
 	api := newTestAPI(t)
 
 	resp, data := api.do(http.MethodPost, "/api/v1/notifications", map[string]any{
-		"title":   "typo",
-		"content": "must not send",
-		"chanels": []string{"local-log"},
+		"title":    "typo",
+		"content":  "must not send",
+		"severity": "info",
+		"chanels":  []string{"local-log"},
 	})
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("misspelled channels status = %d, want 400, body = %s", resp.StatusCode, data)
@@ -886,6 +914,7 @@ func TestIdempotencyKeyPreventsDuplicateSends(t *testing.T) {
 	payload := map[string]any{
 		"title":    "deploy",
 		"content":  "only once",
+		"severity": "info",
 		"channels": []string{"local-log"},
 	}
 	headers := map[string]string{"X-API-Key": testAPIKey, "Idempotency-Key": "deploy-1"}
@@ -908,6 +937,7 @@ func TestIdempotencyKeyPreventsDuplicateSends(t *testing.T) {
 	resp, data = api.doWithHeaders(http.MethodPost, "/api/v1/notifications", map[string]any{
 		"title":    "deploy",
 		"content":  "a different payload",
+		"severity": "info",
 		"channels": []string{"local-log"},
 	}, headers)
 	if resp.StatusCode != http.StatusConflict {
@@ -932,36 +962,23 @@ func TestIdempotencyKeyPreventsDuplicateSends(t *testing.T) {
 func TestSendOnlyAPIKeyPermissions(t *testing.T) {
 	api := newTestAPI(t)
 
-	resp, data := api.do(http.MethodPost, "/api/v1/channels", map[string]any{
-		"name":   "local-log",
-		"type":   "log",
-		"config": map[string]string{"level": "info"},
-	})
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("admin create channel status = %d, body = %s", resp.StatusCode, data)
-	}
-
+	channelID := createTestChannelID(t, api, "local-log", "log", map[string]any{"level": "info"})
 	appID := createTestApplication(t, api, "send-only-app")
-	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{"application_id": appID, "name": "send-only"})
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("admin create send key status = %d, body = %s", resp.StatusCode, data)
-	}
-	sendKey := decode[struct {
-		APIKey string `json:"api_key"`
-	}](t, data).APIKey
-	if sendKey == "" {
-		t.Fatal("created send key missing api_key")
-	}
+	routeID := createTestRouteForChannel(t, api, appID, "main-route", channelID, "info")
+	_, sendKey := createTestSendKey(t, api, appID, routeID, "send-only")
 
-	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
+	resp, data := api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
 		"title":    "allowed",
 		"content":  "send key may send",
-		"channels": []string{"local-log"},
+		"severity": "info",
 	}, sendKey)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("send with send key status = %d, body = %s", resp.StatusCode, data)
 	}
 	notification := decode[model.Notification](t, data)
+	if notification.RouteID != routeID || notification.RouteName != "main-route" || notification.ApplicationID != appID {
+		t.Fatalf("route notification attribution = %+v", notification)
+	}
 
 	var sendView struct {
 		Deliveries []map[string]json.RawMessage `json:"deliveries"`
@@ -982,13 +999,15 @@ func TestSendOnlyAPIKeyPermissions(t *testing.T) {
 	}
 	supported := decode[struct {
 		Items []struct {
-			ID     string          `json:"id"`
-			Name   string          `json:"name"`
-			Type   string          `json:"type"`
-			Config json.RawMessage `json:"config"`
+			ID          string          `json:"id"`
+			Name        string          `json:"name"`
+			Type        string          `json:"type"`
+			MinSeverity string          `json:"min_severity"`
+			Config      json.RawMessage `json:"config"`
 		} `json:"items"`
 	}](t, data)
-	if len(supported.Items) != 1 || supported.Items[0].Name != "local-log" || supported.Items[0].Config != nil {
+	if len(supported.Items) != 1 || supported.Items[0].Name != "local-log" || supported.Items[0].MinSeverity != "info" ||
+		supported.Items[0].Config != nil {
 		t.Fatalf("send key supported channels = %+v", supported.Items)
 	}
 
@@ -1018,6 +1037,11 @@ func TestSendOnlyAPIKeyPermissions(t *testing.T) {
 		}},
 		{http.MethodGet, "/api/v1/notifications", nil},
 		{http.MethodGet, "/api/v1/notifications/" + notification.ID, nil},
+		{http.MethodGet, "/api/v1/routes", nil},
+		{http.MethodPost, "/api/v1/routes", map[string]any{
+			"application_id": appID, "name": "forbidden-route",
+			"channels": []map[string]any{{"channel_id": channelID}},
+		}},
 	} {
 		resp, data = api.doWithKey(tc.method, tc.path, tc.body, sendKey)
 		if resp.StatusCode != http.StatusForbidden {
@@ -1097,10 +1121,11 @@ func TestAuthFailureRateLimit(t *testing.T) {
 	}
 }
 
-func TestSendKeyChannelAllowlist(t *testing.T) {
+func TestSendKeyRouteChannelFiltering(t *testing.T) {
 	api := newTestAPI(t)
 	appID := createTestApplication(t, api, "allowlist-app")
 
+	channelIDs := make(map[string]string)
 	for _, tc := range []struct {
 		name    string
 		enabled bool
@@ -1121,40 +1146,34 @@ func TestSendKeyChannelAllowlist(t *testing.T) {
 		if resp.StatusCode != http.StatusCreated {
 			t.Fatalf("create channel %s status = %d, body = %s", tc.name, resp.StatusCode, data)
 		}
+		channelIDs[tc.name] = decode[model.Channel](t, data).ID
 	}
-
-	resp, data := api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
-		"application_id":   appID,
-		"name":             "allowlist",
-		"allowed_channels": []string{"allowed", "disabled-allowed"},
-	})
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create allowlisted send key status = %d, body = %s", resp.StatusCode, data)
-	}
-	sendKey := decode[struct {
-		APIKey string `json:"api_key"`
-	}](t, data).APIKey
-	if sendKey == "" {
-		t.Fatal("created allowlisted send key missing api_key")
-	}
+	routeID := createTestRoute(t, api, appID, "allowlist-route",
+		map[string]any{"channel_id": channelIDs["allowed"], "min_severity": "warning"},
+		map[string]any{"channel_id": channelIDs["disabled-allowed"], "min_severity": "info"},
+	)
+	_, sendKey := createTestSendKey(t, api, appID, routeID, "allowlist")
 
 	type supportedChannel struct {
-		ID     string          `json:"id"`
-		Name   string          `json:"name"`
-		Type   string          `json:"type"`
-		Config json.RawMessage `json:"config"`
+		ID          string          `json:"id"`
+		Name        string          `json:"name"`
+		Type        string          `json:"type"`
+		MinSeverity string          `json:"min_severity"`
+		Config      json.RawMessage `json:"config"`
 	}
 	type supportedList struct {
 		Items []supportedChannel `json:"items"`
 	}
 
-	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, sendKey)
+	resp, data := api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, sendKey)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("send key supported channels status = %d, want 200, body = %s", resp.StatusCode, data)
 	}
 	supportedView := decode[supportedList](t, data)
-	if len(supportedView.Items) != 1 || supportedView.Items[0].Name != "allowed" || supportedView.Items[0].Type != "log" || supportedView.Items[0].Config != nil {
-		t.Fatalf("send key supported channels = %+v, want only enabled allowed", supportedView.Items)
+	if len(supportedView.Items) != 1 || supportedView.Items[0].ID != channelIDs["allowed"] ||
+		supportedView.Items[0].Name != "allowed" || supportedView.Items[0].Type != "log" ||
+		supportedView.Items[0].MinSeverity != "warning" || supportedView.Items[0].Config != nil {
+		t.Fatalf("send key supported channels = %+v, want only enabled allowed with min_severity", supportedView.Items)
 	}
 
 	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, testAPIKey)
@@ -1166,55 +1185,51 @@ func TestSendKeyChannelAllowlist(t *testing.T) {
 		t.Fatalf("admin supported channels = %+v, want all enabled", supportedView.Items)
 	}
 	for _, item := range supportedView.Items {
-		if item.Config != nil {
-			t.Fatalf("supported channel leaked config: %+v", item)
+		if item.Config != nil || item.MinSeverity != "" {
+			t.Fatalf("admin supported channel leaked config or min_severity: %+v", item)
 		}
 	}
 
-	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
-		"title":    "blocked",
-		"content":  "send key must not use this channel",
-		"channels": []string{"blocked"},
-	}, sendKey)
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("explicit blocked channel status = %d, want 403, body = %s", resp.StatusCode, data)
+	// Send keys must not supply channels in any form.
+	for _, channels := range []any{[]string{"blocked"}, []string{}, nil, "blocked"} {
+		resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
+			"title": "blocked", "content": "send key must not submit channels", "severity": "info",
+			"channels": channels,
+		}, sendKey)
+		if resp.StatusCode != http.StatusBadRequest || errorCode(t, data) != "invalid_request" {
+			t.Fatalf("send key channels=%#v status = %d, body = %s, want 400 invalid_request", channels, resp.StatusCode, data)
+		}
 	}
 
-	resp, data = api.doWithHeaders(http.MethodPost, "/api/v1/notifications", map[string]any{
-		"title":    "replay",
-		"content":  "created by admin for blocked channel",
-		"channels": []string{"blocked"},
-	}, map[string]string{"X-API-Key": testAPIKey, "Idempotency-Key": "cross-key-replay"})
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("admin create replay notification status = %d, body = %s", resp.StatusCode, data)
-	}
-	resp, data = api.doWithHeaders(http.MethodPost, "/api/v1/notifications", map[string]any{
-		"title":    "replay",
-		"content":  "created by admin for blocked channel",
-		"channels": []string{"blocked"},
-	}, map[string]string{
-		"X-API-Key":       sendKey,
-		"Idempotency-Key": "cross-key-replay",
-	})
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("send key replay of unauthorized channel status = %d, want 403, body = %s", resp.StatusCode, data)
-	}
-
+	// A route-bound key sends using the route, skipping the disabled binding.
 	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
-		"title":   "missing-channels",
-		"content": "channels is required",
-	}, sendKey)
-	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(data), "channels is required") {
-		t.Fatalf("send key missing channels status = %d, body = %s; want 400", resp.StatusCode, data)
-	}
-
-	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
-		"title":    "allowed",
-		"content":  "send key may use this channel",
-		"channels": []string{"allowed"},
+		"title": "route send", "content": "delivered by route", "severity": "warning",
 	}, sendKey)
 	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("allowed channel status = %d, want 201, body = %s", resp.StatusCode, data)
+		t.Fatalf("route send status = %d, body = %s", resp.StatusCode, data)
+	}
+	notification := decode[model.Notification](t, data)
+	if notification.Status != model.StatusSuccess || len(notification.Deliveries) != 2 {
+		t.Fatalf("route send notification = %+v", notification)
+	}
+	seenSkipped := false
+	for _, delivery := range notification.Deliveries {
+		switch delivery.ChannelID {
+		case channelIDs["allowed"]:
+			if delivery.Status != model.DeliveryStatusSuccess {
+				t.Fatalf("allowed delivery = %+v", delivery)
+			}
+		case channelIDs["disabled-allowed"]:
+			seenSkipped = true
+			if delivery.Status != model.DeliveryStatusSkipped || delivery.SkipReason != model.SkipReasonChannelDisabled {
+				t.Fatalf("disabled delivery = %+v", delivery)
+			}
+		default:
+			t.Fatalf("unexpected delivery = %+v", delivery)
+		}
+	}
+	if !seenSkipped {
+		t.Fatal("disabled route binding was not recorded as skipped")
 	}
 }
 
@@ -1344,8 +1359,19 @@ func TestAdminKeyManagementAndPermissions(t *testing.T) {
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("admin key create channel status = %d, body = %s", resp.StatusCode, data)
 	}
+	adminChannelID := decode[model.Channel](t, data).ID
+	resp, data = api.doWithKey(http.MethodPost, "/api/v1/routes", map[string]any{
+		"application_id": appID,
+		"name":           "admin-route",
+		"channels":       []map[string]any{{"channel_id": adminChannelID}},
+	}, created.APIKey)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("admin key create route status = %d, body = %s", resp.StatusCode, data)
+	}
+	adminRouteID := decode[model.SendRoute](t, data).ID
 	resp, data = api.doWithKey(http.MethodPost, "/api/v1/send-keys", map[string]any{
 		"application_id": appID,
+		"route_id":       adminRouteID,
 		"name":           "from-admin-key",
 	}, created.APIKey)
 	if resp.StatusCode != http.StatusCreated {
@@ -1392,6 +1418,8 @@ func TestAdminKeyManagementAndPermissions(t *testing.T) {
 func TestKeyExpiryValidationAndEnforcement(t *testing.T) {
 	api := newTestAPI(t)
 	appID := createTestApplication(t, api, "expiry-app")
+	expiryChannelID := createTestChannelID(t, api, "expiry-log", "log", map[string]any{"level": "info"})
+	expiryRouteID := createTestRouteForChannel(t, api, appID, "expiry-route", expiryChannelID, "info")
 	future := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Second)
 	past := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
 
@@ -1445,6 +1473,7 @@ func TestKeyExpiryValidationAndEnforcement(t *testing.T) {
 
 	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
 		"application_id": appID,
+		"route_id":       expiryRouteID,
 		"name":           "future-send",
 		"expires_at":     future.Format(time.RFC3339),
 	})
@@ -1491,10 +1520,10 @@ func TestKeyExpiryValidationAndEnforcement(t *testing.T) {
 		{"/api/v1/admin-keys", map[string]any{"name": "empty-admin", "expires_at": ""}, "RFC 3339"},
 		{"/api/v1/admin-keys", map[string]any{"name": "blank-admin", "expires_at": "   "}, "RFC 3339"},
 		{"/api/v1/admin-keys", map[string]any{"name": "past-admin", "expires_at": past.Format(time.RFC3339)}, "future"},
-		{"/api/v1/send-keys", map[string]any{"application_id": appID, "name": "bad-send", "expires_at": "not-a-time"}, "RFC 3339"},
-		{"/api/v1/send-keys", map[string]any{"application_id": appID, "name": "empty-send", "expires_at": ""}, "RFC 3339"},
-		{"/api/v1/send-keys", map[string]any{"application_id": appID, "name": "blank-send", "expires_at": "   "}, "RFC 3339"},
-		{"/api/v1/send-keys", map[string]any{"application_id": appID, "name": "past-send", "expires_at": past.Format(time.RFC3339)}, "future"},
+		{"/api/v1/send-keys", map[string]any{"application_id": appID, "route_id": expiryRouteID, "name": "bad-send", "expires_at": "not-a-time"}, "RFC 3339"},
+		{"/api/v1/send-keys", map[string]any{"application_id": appID, "route_id": expiryRouteID, "name": "empty-send", "expires_at": ""}, "RFC 3339"},
+		{"/api/v1/send-keys", map[string]any{"application_id": appID, "route_id": expiryRouteID, "name": "blank-send", "expires_at": "   "}, "RFC 3339"},
+		{"/api/v1/send-keys", map[string]any{"application_id": appID, "route_id": expiryRouteID, "name": "past-send", "expires_at": past.Format(time.RFC3339)}, "future"},
 	} {
 		resp, data = api.do(http.MethodPost, tc.path, tc.body)
 		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(data), tc.wantMsg) {
@@ -1520,9 +1549,9 @@ func TestKeyExpiryValidationAndEnforcement(t *testing.T) {
 	expiredSendSecret := "expired-send-secret"
 	sendSum := sha256.Sum256([]byte(expiredSendSecret))
 	if err := api.st.CreateSendKey(t.Context(), &model.SendKey{
-		ID: "expired-send-key", ApplicationID: appID, Name: "expired-send-key",
+		ID: "expired-send-key", ApplicationID: appID, RouteID: expiryRouteID, Name: "expired-send-key",
 		KeyHash: hex.EncodeToString(sendSum[:]), KeyHint: "nh_send_…test",
-		AllowedChannels: []string{}, ExpiresAt: &past, CreatedAt: now,
+		ExpiresAt: &past, CreatedAt: now,
 	}); err != nil {
 		t.Fatalf("seed expired send key: %v", err)
 	}
@@ -1565,6 +1594,8 @@ func TestKeyExpiryValidationAndEnforcement(t *testing.T) {
 func TestKeyExpiryNullAndTimezoneNormalization(t *testing.T) {
 	api := newTestAPI(t)
 	appID := createTestApplication(t, api, "timezone-app")
+	tzChannelID := createTestChannelID(t, api, "timezone-log", "log", map[string]any{"level": "info"})
+	tzRouteID := createTestRouteForChannel(t, api, appID, "timezone-route", tzChannelID, "info")
 
 	resp, data := api.do(http.MethodPost, "/api/v1/admin-keys", map[string]any{
 		"name":       "null-expiry-admin",
@@ -1584,6 +1615,7 @@ func TestKeyExpiryNullAndTimezoneNormalization(t *testing.T) {
 
 	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
 		"application_id": appID,
+		"route_id":       tzRouteID,
 		"name":           "offset-expiry-send",
 		"expires_at":     "2099-01-01T08:00:00+08:00",
 	})
@@ -1622,8 +1654,11 @@ func TestApplicationsAndKeyRotationAttribution(t *testing.T) {
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create channel status = %d, body = %s", resp.StatusCode, data)
 	}
+	localLogID := decode[model.Channel](t, data).ID
 	appB := createTestApplication(t, api, "B 应用")
 	appA := createTestApplication(t, api, "A 应用")
+	routeAID := createTestRouteForChannel(t, api, appA, "app-a-route", localLogID, "info")
+	routeBID := createTestRouteForChannel(t, api, appB, "app-b-route", localLogID, "info")
 
 	resp, data = api.do(http.MethodGet, "/api/v1/applications", nil)
 	if resp.StatusCode != http.StatusOK {
@@ -1691,10 +1726,11 @@ func TestApplicationsAndKeyRotationAttribution(t *testing.T) {
 		}
 	}
 
-	createKey := func(applicationID, name string) (string, string) {
+	createKey := func(applicationID, routeID, name string) (string, string) {
 		t.Helper()
 		resp, data := api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
 			"application_id": applicationID,
+			"route_id":       routeID,
 			"name":           name,
 		})
 		if resp.StatusCode != http.StatusCreated {
@@ -1711,12 +1747,13 @@ func TestApplicationsAndKeyRotationAttribution(t *testing.T) {
 		}
 		return created.ID, created.APIKey
 	}
-	keyA, secretA := createKey(appA, "primary")
-	keyB, _ := createKey(appB, "primary")
+	keyA, secretA := createKey(appA, routeAID, "primary")
+	keyB, _ := createKey(appB, routeBID, "primary")
 	_ = keyB
 
 	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
 		"application_id": appA,
+		"route_id":       routeAID,
 		"name":           "primary",
 	})
 	if resp.StatusCode != http.StatusConflict {
@@ -1758,7 +1795,7 @@ func TestApplicationsAndKeyRotationAttribution(t *testing.T) {
 	send := func(secret, title string) model.Notification {
 		t.Helper()
 		resp, data := api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
-			"title": title, "content": "content", "channels": []string{"local-log"},
+			"title": title, "content": "content", "severity": "info",
 		}, secret)
 		if resp.StatusCode != http.StatusCreated {
 			t.Fatalf("send %q status = %d, body = %s", title, resp.StatusCode, data)
@@ -1766,8 +1803,9 @@ func TestApplicationsAndKeyRotationAttribution(t *testing.T) {
 		return decode[model.Notification](t, data)
 	}
 	first := send(secretA, "before rotation")
-	if first.ApplicationID != appA || first.ApplicationName != "A 应用" {
-		t.Fatalf("send response application = %q/%q, want %q/A 应用", first.ApplicationID, first.ApplicationName, appA)
+	if first.ApplicationID != appA || first.ApplicationName != "A 应用" ||
+		first.RouteID != routeAID || first.RouteName != "app-a-route" {
+		t.Fatalf("send response attribution = app %q/%q route %q/%q", first.ApplicationID, first.ApplicationName, first.RouteID, first.RouteName)
 	}
 	resp, data = api.do(http.MethodDelete, "/api/v1/send-keys/"+keyA, nil)
 	if resp.StatusCode != http.StatusNoContent {
@@ -1777,24 +1815,27 @@ func TestApplicationsAndKeyRotationAttribution(t *testing.T) {
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("deleted key A status = %d, want 401, body = %s", resp.StatusCode, data)
 	}
-	_, secretA2 := createKey(appA, "rotated")
+	_, secretA2 := createKey(appA, routeAID, "rotated")
 	second := send(secretA2, "after rotation")
-	if second.ApplicationID != appA || second.ApplicationName != "A 应用" {
-		t.Fatalf("rotated send response application = %q/%q", second.ApplicationID, second.ApplicationName)
+	if second.ApplicationID != appA || second.ApplicationName != "A 应用" ||
+		second.RouteID != routeAID || second.RouteName != "app-a-route" {
+		t.Fatalf("rotated send response attribution = app %q/%q route %q/%q", second.ApplicationID, second.ApplicationName, second.RouteID, second.RouteName)
 	}
 
 	resp, data = api.do(http.MethodPost, "/api/v1/notifications", map[string]any{
-		"title": "admin send", "content": "no app", "channels": []string{"local-log"},
+		"title": "admin send", "content": "no app", "severity": "info", "channels": []string{"local-log"},
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("admin send status = %d, body = %s", resp.StatusCode, data)
 	}
 	adminNotification := decode[model.Notification](t, data)
-	if adminNotification.ApplicationID != "" || adminNotification.ApplicationName != "" {
-		t.Fatalf("admin notification application = %q/%q, want empty", adminNotification.ApplicationID, adminNotification.ApplicationName)
+	if adminNotification.ApplicationID != "" || adminNotification.ApplicationName != "" ||
+		adminNotification.RouteID != "" || adminNotification.RouteName != "" {
+		t.Fatalf("admin notification attribution = app %q/%q route %q/%q, want empty", adminNotification.ApplicationID, adminNotification.ApplicationName, adminNotification.RouteID, adminNotification.RouteName)
 	}
-	if strings.Contains(string(data), `"application_id"`) || strings.Contains(string(data), `"application_name"`) {
-		t.Fatalf("admin notification response included application fields: %s", data)
+	if strings.Contains(string(data), `"application_id"`) || strings.Contains(string(data), `"application_name"`) ||
+		strings.Contains(string(data), `"route_id"`) || strings.Contains(string(data), `"route_name"`) {
+		t.Fatalf("admin notification response included attribution fields: %s", data)
 	}
 
 	resp, data = api.do(http.MethodGet, "/api/v1/notifications?application_id="+appA, nil)
@@ -1863,107 +1904,141 @@ func TestApplicationsAndKeyRotationAttribution(t *testing.T) {
 func TestSendKeyManagementAndAuthentication(t *testing.T) {
 	api := newTestAPI(t)
 	appID := createTestApplication(t, api, "billing-app")
+	otherAppID := createTestApplication(t, api, "other-app")
 
 	channelIDs := make(map[string]string)
 	for _, name := range []string{"allowed", "blocked", "other"} {
-		resp, data := api.do(http.MethodPost, "/api/v1/channels", map[string]any{
-			"name":   name,
-			"type":   "log",
-			"config": map[string]string{"level": "info"},
-		})
-		if resp.StatusCode != http.StatusCreated {
-			t.Fatalf("create channel %s status = %d, body = %s", name, resp.StatusCode, data)
+		channelIDs[name] = createTestChannelID(t, api, name, "log", map[string]any{"level": "info"})
+	}
+	routeID := createTestRouteForChannel(t, api, appID, "billing-main", channelIDs["allowed"], "warning")
+	otherRouteID := createTestRouteForChannel(t, api, appID, "billing-other", channelIDs["blocked"], "info")
+	foreignRouteID := createTestRouteForChannel(t, api, otherAppID, "other-main", channelIDs["other"], "info")
+
+	// route_id is required and must belong to the target application.
+	for _, body := range []map[string]any{
+		{"application_id": appID, "name": "missing-route"},
+		{"application_id": appID, "route_id": "missing", "name": "unknown-route"},
+		{"application_id": appID, "route_id": foreignRouteID, "name": "foreign-route"},
+		{"name": "missing-app"},
+		{"name": "blank-app", "application_id": "   "},
+		{"name": "unknown-app", "application_id": "missing", "route_id": routeID},
+	} {
+		resp, data := api.do(http.MethodPost, "/api/v1/send-keys", body)
+		if resp.StatusCode != http.StatusBadRequest || errorCode(t, data) != "invalid_request" {
+			t.Fatalf("create send key body=%v status = %d, body = %s, want 400 invalid_request", body, resp.StatusCode, data)
 		}
-		channelIDs[name] = decode[model.Channel](t, data).ID
 	}
 
 	resp, data := api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
-		"application_id":   appID,
-		"name":             "billing",
-		"allowed_channels": []string{channelIDs["allowed"]},
+		"application_id": appID,
+		"route_id":       routeID,
+		"name":           "billing",
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create send key status = %d, want 201, body = %s", resp.StatusCode, data)
 	}
-	if strings.Contains(string(data), "key_hash") {
-		t.Fatalf("create send key response leaked key hash: %s", data)
+	if strings.Contains(string(data), "key_hash") || strings.Contains(string(data), "allowed_channels") {
+		t.Fatalf("create send key response leaked forbidden fields: %s", data)
 	}
 	created := decode[struct {
 		ID              string   `json:"id"`
 		ApplicationID   string   `json:"application_id"`
 		ApplicationName string   `json:"application_name"`
+		RouteID         string   `json:"route_id"`
+		RouteName       string   `json:"route_name"`
 		Name            string   `json:"name"`
 		KeyHint         string   `json:"key_hint"`
 		AllowedChannels []string `json:"allowed_channels"`
 		APIKey          string   `json:"api_key"`
 	}](t, data)
 	if created.ID == "" || created.ApplicationID != appID || created.ApplicationName != "billing-app" ||
-		created.Name != "billing" || created.APIKey == "" || created.KeyHint == "" {
-		t.Fatal("created send key missing expected fields")
+		created.RouteID != routeID || created.RouteName != "billing-main" ||
+		created.Name != "billing" || created.APIKey == "" || created.KeyHint == "" || created.AllowedChannels != nil {
+		t.Fatalf("created send key fields = %+v", created)
 	}
 	if created.KeyHint == created.APIKey || !strings.HasPrefix(created.APIKey, "nh_send_") {
 		t.Fatal("send key secret/hint format unexpected")
-	}
-	if len(created.AllowedChannels) != 1 || created.AllowedChannels[0] != channelIDs["allowed"] {
-		t.Fatalf("created allowed_channels = %v", created.AllowedChannels)
 	}
 
 	resp, data = api.do(http.MethodGet, "/api/v1/send-keys", nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("list send keys status = %d, body = %s", resp.StatusCode, data)
 	}
-	if strings.Contains(string(data), created.APIKey) || strings.Contains(string(data), "api_key") {
-		t.Fatalf("list send keys leaked secret or api_key field: %s", data)
+	if strings.Contains(string(data), created.APIKey) || strings.Contains(string(data), "api_key") ||
+		strings.Contains(string(data), "allowed_channels") {
+		t.Fatalf("list send keys leaked secret or forbidden field: %s", data)
 	}
 	listed := decode[struct {
 		Items []struct {
-			ID              string   `json:"id"`
-			ApplicationID   string   `json:"application_id"`
-			ApplicationName string   `json:"application_name"`
-			Name            string   `json:"name"`
-			KeyHint         string   `json:"key_hint"`
-			AllowedChannels []string `json:"allowed_channels"`
+			ID              string `json:"id"`
+			ApplicationID   string `json:"application_id"`
+			ApplicationName string `json:"application_name"`
+			RouteID         string `json:"route_id"`
+			RouteName       string `json:"route_name"`
+			Name            string `json:"name"`
+			KeyHint         string `json:"key_hint"`
 		} `json:"items"`
 	}](t, data)
 	if len(listed.Items) != 1 || listed.Items[0].ID != created.ID || listed.Items[0].KeyHint != created.KeyHint ||
-		listed.Items[0].ApplicationID != appID || listed.Items[0].ApplicationName != "billing-app" {
+		listed.Items[0].ApplicationID != appID || listed.Items[0].ApplicationName != "billing-app" ||
+		listed.Items[0].RouteID != routeID || listed.Items[0].RouteName != "billing-main" {
 		t.Fatalf("listed send keys = %+v", listed.Items)
 	}
 
-	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{"application_id": appID, "name": "billing"})
+	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
+		"application_id": appID, "route_id": routeID, "name": "billing",
+	})
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("duplicate send key name status = %d, want 409, body = %s", resp.StatusCode, data)
 	}
-	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{"application_id": appID, "name": " "})
+	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
+		"application_id": appID, "route_id": routeID, "name": " ",
+	})
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("empty send key name status = %d, want 400, body = %s", resp.StatusCode, data)
 	}
-	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{"name": "missing-app"})
-	if resp.StatusCode != http.StatusBadRequest || errorCode(t, data) != "invalid_request" {
-		t.Fatalf("send key without application_id status = %d, body = %s, want 400 invalid_request", resp.StatusCode, data)
-	}
 
-	// Managed key can query only its allowed channels and send only there.
+	// Managed key queries only enabled channels in its route with min_severity.
 	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, created.APIKey)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("managed key supported channels status = %d, body = %s", resp.StatusCode, data)
 	}
 	supported := decode[struct {
 		Items []struct {
-			Name string `json:"name"`
+			ID          string `json:"id"`
+			Name        string `json:"name"`
+			MinSeverity string `json:"min_severity"`
 		} `json:"items"`
 	}](t, data)
-	if len(supported.Items) != 1 || supported.Items[0].Name != "allowed" {
-		t.Fatalf("managed key supported channels = %+v, want allowed only", supported.Items)
+	if len(supported.Items) != 1 || supported.Items[0].ID != channelIDs["allowed"] ||
+		supported.Items[0].Name != "allowed" || supported.Items[0].MinSeverity != "warning" {
+		t.Fatalf("managed key supported channels = %+v", supported.Items)
 	}
 
+	// The key may not submit channels (any form) and severity is required.
+	for _, body := range []map[string]any{
+		{"title": "managed-key", "content": "forbidden channels", "severity": "warning", "channels": []string{"allowed"}},
+		{"title": "managed-key", "content": "forbidden channels", "severity": "warning", "channels": []string{}},
+		{"title": "managed-key", "content": "forbidden channels", "severity": "warning", "channels": nil},
+		{"title": "managed-key", "content": "missing severity"},
+	} {
+		resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", body, created.APIKey)
+		if resp.StatusCode != http.StatusBadRequest || errorCode(t, data) != "invalid_request" {
+			t.Fatalf("managed key body=%v status = %d, body = %s, want 400 invalid_request", body, resp.StatusCode, data)
+		}
+	}
+
+	// Valid route send uses the bound route and hides channel_config.
 	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
-		"title":    "managed-key",
-		"content":  "allowed channel",
-		"channels": []string{"allowed"},
+		"title": "managed-key", "content": "allowed route", "severity": "warning",
 	}, created.APIKey)
 	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("managed key send allowed status = %d, body = %s", resp.StatusCode, data)
+		t.Fatalf("managed key send status = %d, body = %s", resp.StatusCode, data)
+	}
+	notification := decode[model.Notification](t, data)
+	if notification.RouteID != routeID || notification.RouteName != "billing-main" ||
+		len(notification.Deliveries) != 1 || notification.Deliveries[0].Status != model.DeliveryStatusSuccess {
+		t.Fatalf("managed key send response = %+v", notification)
 	}
 	var sendResponse struct {
 		Deliveries []map[string]json.RawMessage `json:"deliveries"`
@@ -1971,55 +2046,94 @@ func TestSendKeyManagementAndAuthentication(t *testing.T) {
 	if err := json.Unmarshal(data, &sendResponse); err != nil {
 		t.Fatalf("decode managed key send response: %v", err)
 	}
-	if len(sendResponse.Deliveries) != 1 {
-		t.Fatalf("managed key send deliveries = %+v", sendResponse.Deliveries)
-	}
 	if _, ok := sendResponse.Deliveries[0]["channel_config"]; ok {
 		t.Fatalf("managed key send response leaked channel_config: %s", data)
 	}
-	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
-		"title":    "managed-key-forbidden",
-		"content":  "blocked channel",
-		"channels": []string{"blocked"},
-	}, created.APIKey)
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("managed key send blocked status = %d, want 403, body = %s", resp.StatusCode, data)
+
+	// PATCH changes only route_id, validates ownership/fields, and audits.
+	for _, tc := range []struct {
+		path   string
+		body   any
+		status int
+		code   string
+	}{
+		{"/api/v1/send-keys/" + created.ID, map[string]any{"route_id": otherRouteID}, http.StatusOK, ""},
+		{"/api/v1/send-keys/" + created.ID, map[string]any{"route_id": routeID, "name": "rename"}, http.StatusBadRequest, "invalid_request"},
+		{"/api/v1/send-keys/" + created.ID, map[string]any{"route_id": routeID, "allowed_channels": []string{}}, http.StatusBadRequest, "invalid_request"},
+		{"/api/v1/send-keys/" + created.ID, map[string]any{}, http.StatusBadRequest, "invalid_request"},
+		{"/api/v1/send-keys/" + created.ID, map[string]any{"route_id": foreignRouteID}, http.StatusBadRequest, "invalid_request"},
+		{"/api/v1/send-keys/missing", map[string]any{"route_id": routeID}, http.StatusNotFound, "send_key_not_found"},
+	} {
+		var reqBody any = tc.body
+		resp, data = api.do(http.MethodPatch, tc.path, reqBody)
+		if resp.StatusCode != tc.status {
+			t.Fatalf("PATCH %s body=%v status = %d, body = %s, want %d", tc.path, reqBody, resp.StatusCode, data, tc.status)
+		}
+		if tc.code != "" && errorCode(t, data) != tc.code {
+			t.Fatalf("PATCH %s body=%v error code = %s, want %s", tc.path, reqBody, errorCode(t, data), tc.code)
+		}
+		if tc.status == http.StatusOK {
+			updated := decode[struct {
+				ID        string `json:"id"`
+				RouteID   string `json:"route_id"`
+				RouteName string `json:"route_name"`
+			}](t, data)
+			if updated.ID != created.ID || updated.RouteID != otherRouteID || updated.RouteName != "billing-other" {
+				t.Fatalf("patched send key = %+v", updated)
+			}
+		}
 	}
 
-	for _, path := range []string{"/api/v1/channels", "/api/v1/send-keys", "/api/v1/notifications"} {
+	// After rebinding, the same key delivers to the new route's channel.
+	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
+		"title": "managed-key-rebound", "content": "blocked route", "severity": "info",
+	}, created.APIKey)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("rebound key send status = %d, body = %s", resp.StatusCode, data)
+	}
+	rebound := decode[model.Notification](t, data)
+	if rebound.RouteID != otherRouteID || rebound.RouteName != "billing-other" ||
+		len(rebound.Deliveries) != 1 || rebound.Deliveries[0].ChannelID != channelIDs["blocked"] {
+		t.Fatalf("rebound key send = %+v", rebound)
+	}
+
+	for _, path := range []string{"/api/v1/channels", "/api/v1/send-keys", "/api/v1/notifications", "/api/v1/routes"} {
 		resp, data = api.doWithKey(http.MethodGet, path, nil, created.APIKey)
 		if resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("managed key GET %s status = %d, want 403, body = %s", path, resp.StatusCode, data)
 		}
 	}
 
-	// An unrestricted managed key can use every enabled channel.
-	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{"application_id": appID, "name": "all-channels"})
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create unrestricted send key status = %d, body = %s", resp.StatusCode, data)
+	// A legacy key without a route binding fails until patched.
+	legacySecret := "legacy-unbound-send-key"
+	legacySum := sha256.Sum256([]byte(legacySecret))
+	if err := api.st.CreateSendKey(t.Context(), &model.SendKey{
+		ID: "legacy-unbound", ApplicationID: appID, Name: "legacy-unbound",
+		KeyHash: hex.EncodeToString(legacySum[:]), KeyHint: "nh_send_…test", CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed legacy key: %v", err)
 	}
-	unrestricted := decode[struct {
-		ID              string   `json:"id"`
-		AllowedChannels []string `json:"allowed_channels"`
-		APIKey          string   `json:"api_key"`
-	}](t, data)
-	if len(unrestricted.AllowedChannels) != 0 || unrestricted.APIKey == "" {
-		t.Fatalf("unrestricted send key = %+v", unrestricted)
+	for _, req := range []struct {
+		method, path string
+		body         any
+	}{
+		{http.MethodGet, "/api/v1/send/channels", nil},
+		{http.MethodPost, "/api/v1/notifications", map[string]any{"title": "legacy", "content": "unbound", "severity": "info"}},
+	} {
+		resp, data = api.doWithKey(req.method, req.path, req.body, legacySecret)
+		if resp.StatusCode != http.StatusForbidden || errorCode(t, data) != "route_not_configured" {
+			t.Fatalf("legacy key %s %s = %d %s, want 403 route_not_configured", req.method, req.path, resp.StatusCode, data)
+		}
 	}
-	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, unrestricted.APIKey)
+	resp, data = api.do(http.MethodPatch, "/api/v1/send-keys/legacy-unbound", map[string]any{"route_id": routeID})
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("unrestricted key supported channels status = %d, body = %s", resp.StatusCode, data)
+		t.Fatalf("bind legacy key status = %d, body = %s", resp.StatusCode, data)
 	}
-	unrestrictedChannels := decode[struct {
-		Items []struct {
-			Name string `json:"name"`
-		} `json:"items"`
-	}](t, data)
-	if len(unrestrictedChannels.Items) != 3 ||
-		unrestrictedChannels.Items[0].Name != "allowed" ||
-		unrestrictedChannels.Items[1].Name != "blocked" ||
-		unrestrictedChannels.Items[2].Name != "other" {
-		t.Fatalf("unrestricted key supported channels = %+v, want all enabled", unrestrictedChannels.Items)
+	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
+		"title": "legacy bound", "content": "works", "severity": "warning",
+	}, legacySecret)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("bound legacy key send status = %d, body = %s", resp.StatusCode, data)
 	}
 
 	// A valid send key cannot delete send keys; admin deletion revokes it.
@@ -2059,6 +2173,7 @@ func TestSendKeysHaveIndependentRateLimits(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("create application: %v", err)
 	}
+	routeID := createTestRouteForChannel(t, api, "app_rate", "rate-route", "ch_rate", "info")
 	keys := []string{
 		"rate-limit-secret-key-one",
 		"rate-limit-secret-key-two",
@@ -2066,13 +2181,13 @@ func TestSendKeysHaveIndependentRateLimits(t *testing.T) {
 	for i, secret := range keys {
 		sum := sha256.Sum256([]byte(secret))
 		if err := api.st.CreateSendKey(ctx, &model.SendKey{
-			ID:              "send-key-rate-" + string(rune('0'+i)),
-			ApplicationID:   "app_rate",
-			Name:            "rate-key-" + string(rune('0'+i)),
-			KeyHash:         hex.EncodeToString(sum[:]),
-			KeyHint:         "nh_send_…test",
-			AllowedChannels: []string{},
-			CreatedAt:       now,
+			ID:            "send-key-rate-" + string(rune('0'+i)),
+			ApplicationID: "app_rate",
+			RouteID:       routeID,
+			Name:          "rate-key-" + string(rune('0'+i)),
+			KeyHash:       hex.EncodeToString(sum[:]),
+			KeyHint:       "nh_send_…test",
+			CreatedAt:     now,
 		}); err != nil {
 			t.Fatalf("create send key %d: %v", i, err)
 		}
@@ -2119,6 +2234,7 @@ func TestEmptyChannelListAndDeliverySnapshot(t *testing.T) {
 	resp, data = api.do(http.MethodPost, "/api/v1/notifications", map[string]any{
 		"title":    "snapshot",
 		"content":  "delivery keeps config",
+		"severity": "info",
 		"channels": []string{"local-log"},
 	})
 	if resp.StatusCode != http.StatusCreated {
@@ -2165,7 +2281,7 @@ func TestReadinessAndJSONErrors(t *testing.T) {
 
 func TestApplicationDisableAndUpdateAPI(t *testing.T) {
 	api := newTestAPI(t)
-	createTestChannelID(t, api, "local-log", "log", map[string]any{"level": "info"})
+	disableChannelID := createTestChannelID(t, api, "local-log", "log", map[string]any{"level": "info"})
 
 	resp, data := api.do(http.MethodPost, "/api/v1/applications", map[string]any{"name": "支付系统"})
 	if resp.StatusCode != http.StatusCreated {
@@ -2180,6 +2296,7 @@ func TestApplicationDisableAndUpdateAPI(t *testing.T) {
 		t.Fatalf("created application = %+v", created)
 	}
 	appID := created.ID
+	disableRouteID := createTestRouteForChannel(t, api, appID, "disable-route", disableChannelID, "info")
 
 	resp, data = api.do(http.MethodPatch, "/api/v1/applications/"+appID, map[string]any{"name": "支付系统-新"})
 	if resp.StatusCode != http.StatusOK {
@@ -2217,6 +2334,7 @@ func TestApplicationDisableAndUpdateAPI(t *testing.T) {
 
 	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
 		"application_id": appID,
+		"route_id":       disableRouteID,
 		"name":           "primary",
 	})
 	if resp.StatusCode != http.StatusCreated {
@@ -2261,7 +2379,7 @@ func TestApplicationDisableAndUpdateAPI(t *testing.T) {
 	}
 
 	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
-		"title": "before disable", "content": "body", "channels": []string{"local-log"},
+		"title": "before disable", "content": "body", "severity": "info",
 	}, sendKey)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("send before disable status = %d, body = %s", resp.StatusCode, data)
@@ -2283,13 +2401,13 @@ func TestApplicationDisableAndUpdateAPI(t *testing.T) {
 		t.Fatalf("disabled app send key channels status = %d, want 401, body = %s", resp.StatusCode, data)
 	}
 	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
-		"title": "blocked", "content": "body", "channels": []string{"local-log"},
+		"title": "blocked", "content": "body", "severity": "info",
 	}, sendKey)
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("disabled app send status = %d, want 401, body = %s", resp.StatusCode, data)
 	}
 	resp, data = api.do(http.MethodPost, "/api/v1/send-keys", map[string]any{
-		"application_id": appID, "name": "blocked-new",
+		"application_id": appID, "route_id": disableRouteID, "name": "blocked-new",
 	})
 	if resp.StatusCode != http.StatusBadRequest || errorCode(t, data) != "invalid_request" {
 		t.Fatalf("create send key under disabled app = %d %s", resp.StatusCode, data)
@@ -2442,7 +2560,7 @@ func TestNotificationSearchExportAndDeleteAPI(t *testing.T) {
 	resp, data := api.do(http.MethodGet, "/api/v1/notifications/export?format=csv&channel="+url.QueryEscape(channelB)+"&delivery_status=failed", nil)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "text/csv") ||
 		!strings.Contains(resp.Header.Get("Content-Disposition"), "attachment; filename=\"notifications-") ||
-		!strings.Contains(string(data), "id,application_id,application_name,title,content,severity,status,created_at,finished_at,delivery_count,success_count,failed_count,pending_count,channels") ||
+		!strings.Contains(string(data), "id,application_id,application_name,route_id,route_name,title,content,severity,status,created_at,finished_at,delivery_count,success_count,failed_count,pending_count,skipped_count,channels") ||
 		!strings.Contains(string(data), "ntf_ab") || !strings.Contains(string(data), "channel-b:failed") ||
 		strings.Contains(string(data), "channel_config") || strings.Contains(string(data), "level") {
 		t.Fatalf("export CSV status=%d headers=%v body=%s", resp.StatusCode, resp.Header, data)
@@ -2481,7 +2599,8 @@ func TestNotificationSearchExportAndDeleteAPI(t *testing.T) {
 		t.Fatalf("invalid export format status = %d, body = %s, want 400", resp.StatusCode, data)
 	}
 
-	_, sendKey := createTestSendKey(t, api, appA, "export-delete-perm", nil)
+	exportRouteID := createTestRouteForChannel(t, api, appA, "export-route", channelA, "info")
+	_, sendKey := createTestSendKey(t, api, appA, exportRouteID, "export-delete-perm")
 	for _, tc := range []struct {
 		method, path string
 		body         any
@@ -2499,7 +2618,7 @@ func TestNotificationSearchExportAndDeleteAPI(t *testing.T) {
 	// Delete notification, then same app/key can send again with released idempotency key.
 	sendWithKey := func(content string) (*http.Response, []byte) {
 		return api.doWithHeaders(http.MethodPost, "/api/v1/notifications", map[string]any{
-			"title": "idempotent", "content": content, "channels": []string{"channel-a"},
+			"title": "idempotent", "content": content, "severity": "info",
 		}, map[string]string{"X-API-Key": sendKey, "Idempotency-Key": "released-key"})
 	}
 	resp, data = sendWithKey("first payload")
@@ -2531,11 +2650,12 @@ func TestNotificationSearchExportAndDeleteAPI(t *testing.T) {
 func TestNotificationExportCSVNeutralizesFormulaCells(t *testing.T) {
 	api := newTestAPI(t)
 	appID := createTestApplication(t, api, "+恶意应用")
-	_, sendKey := createTestSendKey(t, api, appID, "formula-sender", nil)
 	channelID := createTestChannelID(t, api, "=公式渠道", "log", map[string]any{"level": "info"})
+	routeID := createTestRouteForChannel(t, api, appID, "formula-route", channelID, "info")
+	_, sendKey := createTestSendKey(t, api, appID, routeID, "formula-sender")
 	for _, body := range []map[string]any{
-		{"title": "=1+1", "content": "  @SUM(A1:A2)", "channels": []string{channelID}},
-		{"title": "-2+3", "content": "+cmd|' /C calc'!A0", "channels": []string{channelID}},
+		{"title": "=1+1", "content": "  @SUM(A1:A2)", "severity": "info"},
+		{"title": "-2+3", "content": "+cmd|' /C calc'!A0", "severity": "info"},
 	} {
 		resp, data := api.doWithKey(http.MethodPost, "/api/v1/notifications", body, sendKey)
 		if resp.StatusCode != http.StatusCreated {
@@ -2622,7 +2742,7 @@ func TestRetryNotificationAPI(t *testing.T) {
 	channelName := "retry-log"
 
 	resp, data := api.do(http.MethodPost, "/api/v1/notifications", map[string]any{
-		"title": "retry api", "content": "first fails", "channels": []string{channelName},
+		"title": "retry api", "content": "first fails", "severity": "info", "channels": []string{channelName},
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("send failing notification status = %d, body = %s", resp.StatusCode, data)
@@ -2681,44 +2801,59 @@ func TestRetryNotificationAPI(t *testing.T) {
 
 func TestIdempotencyScopeHTTP(t *testing.T) {
 	api := newTestAPI(t)
-	createTestChannelID(t, api, "local-log", "log", map[string]any{"level": "info"})
+	channelID := createTestChannelID(t, api, "local-log", "log", map[string]any{"level": "info"})
 	appA := createTestApplication(t, api, "A 应用")
 	appB := createTestApplication(t, api, "B 应用")
-	_, keyA := createTestSendKey(t, api, appA, "key-a", nil)
-	_, keyB := createTestSendKey(t, api, appB, "key-b", nil)
+	routeA := createTestRouteForChannel(t, api, appA, "route-a", channelID, "info")
+	routeA2 := createTestRouteForChannel(t, api, appA, "route-a2", channelID, "warning")
+	routeB := createTestRouteForChannel(t, api, appB, "route-b", channelID, "info")
+	_, keyA := createTestSendKey(t, api, appA, routeA, "key-a")
+	_, keyA2 := createTestSendKey(t, api, appA, routeA2, "key-a2")
+	_, keyB := createTestSendKey(t, api, appB, routeB, "key-b")
 
 	send := func(apiKey, content string) (*http.Response, []byte) {
+		headers := map[string]string{"Idempotency-Key": "shared-http-key"}
+		body := map[string]any{
+			"title": "idempotent http", "content": content, "severity": "warning",
+		}
 		if apiKey == "" {
 			apiKey = testAPIKey
+			body["channels"] = []string{channelID}
 		}
-		headers := map[string]string{"Idempotency-Key": "shared-http-key", "X-API-Key": apiKey}
-		return api.doWithHeaders(http.MethodPost, "/api/v1/notifications", map[string]any{
-			"title": "idempotent http", "content": content, "channels": []string{"local-log"},
-		}, headers)
+		headers["X-API-Key"] = apiKey
+		return api.doWithHeaders(http.MethodPost, "/api/v1/notifications", body, headers)
 	}
 	resp, data := send(keyA, "payload A")
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("send A status = %d, body = %s", resp.StatusCode, data)
 	}
 	idA := decode[model.Notification](t, data).ID
+	resp, data = send(keyA2, "payload A route 2")
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("send A route 2 same key status = %d, body = %s", resp.StatusCode, data)
+	}
+	idA2 := decode[model.Notification](t, data).ID
+	if idA2 == idA {
+		t.Fatal("different routes in same application shared idempotency key")
+	}
 	resp, data = send(keyB, "payload B")
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("send B same key status = %d, body = %s", resp.StatusCode, data)
 	}
 	idB := decode[model.Notification](t, data).ID
-	if idA == idB {
-		t.Fatal("different apps with same idempotency key got same notification")
+	if idA == idB || idA2 == idB {
+		t.Fatal("different applications with same idempotency key got same notification")
 	}
 	resp, data = send(keyA, "payload A changed")
 	if resp.StatusCode != http.StatusConflict || errorCode(t, data) != "idempotency_conflict" {
-		t.Fatalf("same app conflict = %d %s", resp.StatusCode, data)
+		t.Fatalf("same route conflict = %d %s", resp.StatusCode, data)
 	}
 	resp, data = send("", "payload admin")
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("admin scope same key status = %d, body = %s", resp.StatusCode, data)
 	}
 	idAdmin := decode[model.Notification](t, data).ID
-	if idAdmin == idA || idAdmin == idB {
-		t.Fatal("admin scope reused app notification id")
+	if idAdmin == idA || idAdmin == idA2 || idAdmin == idB {
+		t.Fatal("admin scope reused route notification id")
 	}
 }

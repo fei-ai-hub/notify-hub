@@ -3,11 +3,13 @@ package service_test
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"notify-hub/internal/model"
 	"notify-hub/internal/service"
 	"notify-hub/internal/store"
 )
@@ -88,12 +90,14 @@ func TestSendKeyApplicationValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateApplication() error = %v", err)
 	}
-	created, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{Name: "primary", ApplicationID: app.ID})
+	channel := createTestChannel(t, svc, "log", json.RawMessage(`{"level":"info"}`))
+	route := createTestRoute(t, svc, app.ID, "alerts", routeChannel(channel.ID, model.SeverityInfo))
+	created, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{Name: "primary", ApplicationID: app.ID, RouteID: route.ID})
 	if err != nil {
 		t.Fatalf("CreateSendKey() error = %v", err)
 	}
-	if created.ApplicationID != app.ID || created.ApplicationName != "支付系统" {
-		t.Fatalf("created send key application = %q/%q, want %q/支付系统", created.ApplicationID, created.ApplicationName, app.ID)
+	if created.ApplicationID != app.ID || created.ApplicationName != "支付系统" || created.RouteID != route.ID {
+		t.Fatalf("created send key application/route = %q/%q/%q, want %q/支付系统/%q", created.ApplicationID, created.ApplicationName, created.RouteID, app.ID, route.ID)
 	}
 }
 
@@ -161,7 +165,9 @@ func TestSendKeyUnderDisabledApplication(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateApplication() error = %v", err)
 	}
-	created, secret, err := svc.CreateSendKey(ctx, service.SendKeyInput{Name: "primary", ApplicationID: app.ID})
+	channel := createTestChannel(t, svc, "log", json.RawMessage(`{"level":"info"}`))
+	route := createTestRoute(t, svc, app.ID, "alerts", routeChannel(channel.ID, model.SeverityInfo))
+	created, secret, err := svc.CreateSendKey(ctx, service.SendKeyInput{Name: "primary", ApplicationID: app.ID, RouteID: route.ID})
 	if err != nil {
 		t.Fatalf("CreateSendKey() error = %v", err)
 	}
@@ -177,7 +183,7 @@ func TestSendKeyUnderDisabledApplication(t *testing.T) {
 	if _, err := svc.FindSendKeyByHash(ctx, hash); !errors.Is(err, service.ErrSendKeyNotFound) {
 		t.Fatalf("FindSendKeyByHash(disabled app) error = %v, want ErrSendKeyNotFound", err)
 	}
-	if _, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{Name: "blocked", ApplicationID: app.ID}); !errors.Is(err, service.ErrInvalidInput) {
+	if _, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{Name: "blocked", ApplicationID: app.ID, RouteID: route.ID}); !errors.Is(err, service.ErrInvalidInput) {
 		t.Fatalf("CreateSendKey(disabled app) error = %v, want ErrInvalidInput", err)
 	}
 	enabled := true

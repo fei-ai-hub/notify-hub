@@ -33,8 +33,16 @@ var (
 	ErrChannelUnavailable = errors.New("channel unavailable")
 	// ErrIdempotencyConflict marks a key that was reused with a different payload.
 	ErrIdempotencyConflict = errors.New("idempotency key was already used for a different request")
-	// ErrChannelForbidden marks a channel that the caller's scope may not use.
-	ErrChannelForbidden = errors.New("channel is not allowed for this API key")
+	// ErrRouteNotFound marks an unknown task route resource.
+	ErrRouteNotFound = errors.New("route not found")
+	// ErrRouteNotConfigured marks a send key that has no route binding.
+	ErrRouteNotConfigured = errors.New("send key is not bound to a route")
+	// ErrRouteUnavailable marks a missing or foreign route.
+	ErrRouteUnavailable = errors.New("route unavailable")
+	// ErrRouteDisabled marks a disabled route on a new submission.
+	ErrRouteDisabled = errors.New("route is disabled")
+	// ErrRouteChannelInUse marks a channel still bound to a route.
+	ErrRouteChannelInUse = errors.New("channel is bound to a route")
 	// ErrSenderNotFound marks an unknown reusable email sender.
 	ErrSenderNotFound = errors.New("sender not found")
 	// ErrSenderInUse marks a sender still referenced by one or more channels.
@@ -94,7 +102,8 @@ func New(st store.Store, channels *channel.Registry, logger *slog.Logger, dispat
 	}
 }
 
-// SendInput is a validated notification submission.
+// SendInput is a validated administrator/session manual notification
+// submission. Send-key submissions use RouteSendInput instead.
 type SendInput struct {
 	Title          string
 	Content        string
@@ -102,11 +111,8 @@ type SendInput struct {
 	Metadata       json.RawMessage
 	Channels       []string
 	IdempotencyKey string
-	// AllowedChannels optionally restricts which channel IDs or names the
-	// caller may target. It is used to scope send-only API keys.
-	AllowedChannels []string
-	// ApplicationID attributes the notification to a caller application. It is
-	// set for send-key requests and empty for admin or session requests.
+	// ApplicationID attributes legacy application-scoped sends. It is empty
+	// for admin or session requests.
 	ApplicationID string
 }
 
@@ -139,7 +145,7 @@ func (s *Service) Send(ctx context.Context, in SendInput) (*model.Notification, 
 
 	severity := in.Severity
 	if severity == "" {
-		severity = model.SeverityInfo
+		return nil, fmt.Errorf("%w: severity is required (info, warning or critical)", ErrInvalidInput)
 	}
 	if !severity.Valid() {
 		return nil, fmt.Errorf("%w: severity must be info, warning or critical", ErrInvalidInput)
@@ -150,19 +156,21 @@ func (s *Service) Send(ctx context.Context, in SendInput) (*model.Notification, 
 		return nil, err
 	}
 
+	appID := strings.TrimSpace(in.ApplicationID)
+	scope := model.IdempotencyScope{ApplicationID: appID}
 	var fingerprint string
 	if idempotencyKey != "" {
 		fingerprint = idempotencyFingerprint(title, in.Content, severity, metadata, in.Channels)
-		existing, err := s.store.GetNotificationByIdempotencyKey(ctx, in.ApplicationID, idempotencyKey)
+		existing, err := s.store.GetNotificationByIdempotencyKey(ctx, scope, idempotencyKey)
 		if err == nil {
-			return replayExisting(existing, fingerprint, in.AllowedChannels)
+			return replayExisting(existing, fingerprint)
 		}
 		if !errors.Is(err, store.ErrNotFound) {
 			return nil, fmt.Errorf("lookup idempotency key: %w", err)
 		}
 	}
 
-	channels, err := s.resolveChannels(ctx, in.Channels, in.AllowedChannels)
+	channels, err := s.resolveChannels(ctx, in.Channels)
 	if err != nil {
 		return nil, err
 	}
@@ -179,7 +187,7 @@ func (s *Service) Send(ctx context.Context, in SendInput) (*model.Notification, 
 		Severity:               severity,
 		Metadata:               metadata,
 		Status:                 model.StatusProcessing,
-		ApplicationID:          in.ApplicationID,
+		ApplicationID:          appID,
 		IdempotencyKey:         idempotencyKey,
 		IdempotencyFingerprint: fingerprint,
 		CreatedAt:              now,
@@ -200,8 +208,8 @@ func (s *Service) Send(ctx context.Context, in SendInput) (*model.Notification, 
 
 	if err := s.store.CreateNotification(ctx, notification, deliveries); err != nil {
 		if idempotencyKey != "" {
-			if existing, lookupErr := s.store.GetNotificationByIdempotencyKey(context.WithoutCancel(ctx), in.ApplicationID, idempotencyKey); lookupErr == nil {
-				return replayExisting(existing, fingerprint, in.AllowedChannels)
+			if existing, lookupErr := s.store.GetNotificationByIdempotencyKey(context.WithoutCancel(ctx), scope, idempotencyKey); lookupErr == nil {
+				return replayExisting(existing, fingerprint)
 			}
 		}
 		return nil, fmt.Errorf("persist notification: %w", err)
@@ -431,15 +439,7 @@ func (s *Service) resolveDeliveryConfigs(ctx context.Context, channels []model.C
 	return resolved, nil
 }
 
-func (s *Service) resolveChannels(ctx context.Context, targets, allowed []string) ([]model.Channel, error) {
-	allowedSet := buildAllowedChannelSet(allowed)
-	checkAllowed := func(target *model.Channel) error {
-		if channelAllowed(target, allowedSet) {
-			return nil
-		}
-		return fmt.Errorf("%w: %q", ErrChannelForbidden, target.Name)
-	}
-
+func (s *Service) resolveChannels(ctx context.Context, targets []string) ([]model.Channel, error) {
 	seen := make(map[string]struct{}, len(targets))
 	channels := make([]model.Channel, 0, len(targets))
 	for _, rawTarget := range targets {
@@ -461,9 +461,6 @@ func (s *Service) resolveChannels(ctx context.Context, targets, allowed []string
 		if !found.Enabled {
 			return nil, fmt.Errorf("%w: %q is disabled", ErrChannelUnavailable, found.Name)
 		}
-		if err := checkAllowed(found); err != nil {
-			return nil, err
-		}
 		if _, ok := seen[found.ID]; ok {
 			continue
 		}
@@ -474,28 +471,6 @@ func (s *Service) resolveChannels(ctx context.Context, targets, allowed []string
 		return nil, fmt.Errorf("%w: no channels selected", ErrInvalidInput)
 	}
 	return channels, nil
-}
-
-func buildAllowedChannelSet(allowed []string) map[string]struct{} {
-	allowedSet := make(map[string]struct{}, len(allowed))
-	for _, raw := range allowed {
-		value := strings.TrimSpace(raw)
-		if value != "" {
-			allowedSet[value] = struct{}{}
-		}
-	}
-	return allowedSet
-}
-
-func channelAllowed(target *model.Channel, allowedSet map[string]struct{}) bool {
-	if len(allowedSet) == 0 {
-		return true
-	}
-	if _, ok := allowedSet[target.ID]; ok {
-		return true
-	}
-	_, ok := allowedSet[target.Name]
-	return ok
 }
 
 func normalizeMetadata(raw json.RawMessage) (json.RawMessage, error) {
@@ -552,37 +527,13 @@ func idempotencyFingerprint(title, content string, severity model.Severity, meta
 	return hex.EncodeToString(sum[:])
 }
 
-func replayExisting(existing *model.Notification, fingerprint string, allowedChannels []string) (*model.Notification, error) {
+func replayExisting(existing *model.Notification, fingerprint string) (*model.Notification, error) {
 	// Rows created before payload fingerprints were introduced have no value;
 	// they keep the historical "return the first notification" behavior.
 	if existing.IdempotencyFingerprint != "" && existing.IdempotencyFingerprint != fingerprint {
 		return nil, ErrIdempotencyConflict
 	}
-	if err := authorizeReplayChannels(existing, allowedChannels); err != nil {
-		return nil, err
-	}
 	return existing, nil
-}
-
-// authorizeReplayChannels prevents a restricted send key from replaying an
-// existing notification that was created for channels outside its allowlist.
-// Without this check the idempotency lookup (which intentionally happens
-// before resolving targets) would bypass per-key channel authorization.
-func authorizeReplayChannels(existing *model.Notification, allowedChannels []string) error {
-	allowedSet := buildAllowedChannelSet(allowedChannels)
-	if len(allowedSet) == 0 {
-		return nil
-	}
-	for _, delivery := range existing.Deliveries {
-		if _, ok := allowedSet[delivery.ChannelID]; ok {
-			continue
-		}
-		if _, ok := allowedSet[delivery.ChannelName]; ok {
-			continue
-		}
-		return fmt.Errorf("%w: %q", ErrChannelForbidden, delivery.ChannelName)
-	}
-	return nil
 }
 
 func newID() string {

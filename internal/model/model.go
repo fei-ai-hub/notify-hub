@@ -55,6 +55,32 @@ func (s Severity) Valid() bool {
 	}
 }
 
+// Meets reports whether the severity is at least minSeverity. Unknown values
+// never meet a threshold.
+func (s Severity) Meets(minSeverity Severity) bool {
+	rank := func(value Severity) (int, bool) {
+		switch value {
+		case SeverityInfo:
+			return 0, true
+		case SeverityWarning:
+			return 1, true
+		case SeverityCritical:
+			return 2, true
+		default:
+			return 0, false
+		}
+	}
+	currentRank, ok := rank(s)
+	if !ok {
+		return false
+	}
+	minRank, ok := rank(minSeverity)
+	if !ok {
+		return false
+	}
+	return currentRank >= minRank
+}
+
 // NotificationStatus is the overall status of a notification.
 type NotificationStatus string
 
@@ -63,12 +89,13 @@ const (
 	StatusSuccess    NotificationStatus = "success"
 	StatusPartial    NotificationStatus = "partial"
 	StatusFailed     NotificationStatus = "failed"
+	StatusSkipped    NotificationStatus = "skipped"
 )
 
 // Valid reports whether the notification status is known.
 func (s NotificationStatus) Valid() bool {
 	switch s {
-	case StatusProcessing, StatusSuccess, StatusPartial, StatusFailed:
+	case StatusProcessing, StatusSuccess, StatusPartial, StatusFailed, StatusSkipped:
 		return true
 	default:
 		return false
@@ -82,25 +109,75 @@ const (
 	DeliveryStatusPending DeliveryStatus = "pending"
 	DeliveryStatusSuccess DeliveryStatus = "success"
 	DeliveryStatusFailed  DeliveryStatus = "failed"
+	DeliveryStatusSkipped DeliveryStatus = "skipped"
 )
 
 // Valid reports whether the delivery status is known.
 func (s DeliveryStatus) Valid() bool {
 	switch s {
-	case DeliveryStatusPending, DeliveryStatusSuccess, DeliveryStatusFailed:
+	case DeliveryStatusPending, DeliveryStatusSuccess, DeliveryStatusFailed, DeliveryStatusSkipped:
 		return true
 	default:
 		return false
 	}
 }
 
-// Application is a stable caller identity that owns one or more send keys.
+// Delivery skip reasons explain why a route target was not attempted.
+const (
+	SkipReasonSeverityBelowMinimum = "severity_below_minimum"
+	SkipReasonChannelDisabled      = "channel_disabled"
+	SkipReasonChannelUnavailable   = "channel_unavailable"
+)
+
+// Application is a stable caller identity that owns send keys, routes and
+// notification history.
 type Application struct {
 	ID        string    `json:"id"`
 	Name      string    `json:"name"`
 	Enabled   bool      `json:"enabled"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// RouteChannel is one channel binding inside a task route.
+type RouteChannel struct {
+	ChannelID      string      `json:"channel_id"`
+	ChannelName    string      `json:"channel_name"`
+	ChannelType    ChannelType `json:"channel_type"`
+	ChannelEnabled bool        `json:"channel_enabled"`
+	MinSeverity    Severity    `json:"min_severity"`
+}
+
+// SendRoute is an application-owned delivery policy for one business task.
+type SendRoute struct {
+	ID              string         `json:"id"`
+	ApplicationID   string         `json:"application_id"`
+	ApplicationName string         `json:"application_name"`
+	Name            string         `json:"name"`
+	Enabled         bool           `json:"enabled"`
+	Channels        []RouteChannel `json:"channels"`
+	CreatedAt       time.Time      `json:"created_at"`
+	UpdatedAt       time.Time      `json:"updated_at"`
+}
+
+// IdempotencyScope identifies the namespace for an idempotency key. Route
+// scope takes precedence so route-bound notifications remain isolated even
+// though they also carry application attribution.
+type IdempotencyScope struct {
+	RouteID       string
+	ApplicationID string
+}
+
+// Value returns the normalized scope expression stored in the idempotency
+// unique index.
+func (s IdempotencyScope) Value() string {
+	if s.RouteID != "" {
+		return "route:" + s.RouteID
+	}
+	if s.ApplicationID != "" {
+		return "application:" + s.ApplicationID
+	}
+	return ""
 }
 
 // Notification is one notification submission and its delivery results.
@@ -113,6 +190,8 @@ type Notification struct {
 	Status                 NotificationStatus `json:"status"`
 	ApplicationID          string             `json:"application_id,omitempty"`
 	ApplicationName        string             `json:"application_name,omitempty"`
+	RouteID                string             `json:"route_id,omitempty"`
+	RouteName              string             `json:"route_name,omitempty"`
 	IdempotencyKey         string             `json:"-"`
 	IdempotencyFingerprint string             `json:"-"`
 	CreatedAt              time.Time          `json:"created_at"`
@@ -139,6 +218,7 @@ type Delivery struct {
 	ChannelConfig  json.RawMessage   `json:"channel_config,omitempty"`
 	Status         DeliveryStatus    `json:"status"`
 	Error          string            `json:"error,omitempty"`
+	SkipReason     string            `json:"skip_reason,omitempty"`
 	CreatedAt      time.Time         `json:"created_at"`
 	FinishedAt     *time.Time        `json:"finished_at,omitempty"`
 	Attempts       []DeliveryAttempt `json:"attempts,omitempty"`
@@ -155,16 +235,17 @@ type Sender struct {
 }
 
 // SendKey is an API key managed through the admin UI/API that may only send
-// notifications and query its available channels. Only the SHA-256 hash of the
+// notifications and query its bound route. Only the SHA-256 hash of the
 // secret is persisted; KeyHint is a non-sensitive display fragment.
 type SendKey struct {
 	ID              string     `json:"id"`
 	ApplicationID   string     `json:"application_id"`
 	ApplicationName string     `json:"application_name,omitempty"`
+	RouteID         string     `json:"route_id,omitempty"`
+	RouteName       string     `json:"route_name,omitempty"`
 	Name            string     `json:"name"`
 	KeyHash         string     `json:"-"`
 	KeyHint         string     `json:"key_hint"`
-	AllowedChannels []string   `json:"allowed_channels"`
 	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
 	LastUsedAt      *time.Time `json:"last_used_at"`
 	UseCount        int64      `json:"use_count"`
@@ -200,6 +281,7 @@ type NotificationFilter struct {
 	Status         NotificationStatus
 	Severity       Severity
 	ApplicationID  string
+	RouteID        string
 	Keyword        string
 	Channel        string
 	DeliveryStatus DeliveryStatus

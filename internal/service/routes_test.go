@@ -1,0 +1,201 @@
+package service_test
+
+import (
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"notify-hub/internal/model"
+	"notify-hub/internal/service"
+	"notify-hub/internal/store"
+)
+
+func TestRouteServiceLifecycle(t *testing.T) {
+	svc, _ := newTestService(t, 2*time.Second)
+	ctx := t.Context()
+
+	appA, err := svc.CreateApplication(ctx, service.ApplicationInput{Name: "支付系统"})
+	if err != nil {
+		t.Fatalf("CreateApplication(A): %v", err)
+	}
+	appB, err := svc.CreateApplication(ctx, service.ApplicationInput{Name: "备份系统"})
+	if err != nil {
+		t.Fatalf("CreateApplication(B): %v", err)
+	}
+	logChannel := createTestChannel(t, svc, "log", json.RawMessage(`{"level":"info"}`))
+	disabled := false
+	imChannel, err := svc.CreateChannel(ctx, service.ChannelInput{
+		Name: "im", Type: model.ChannelTypeIMPushBridge, Enabled: &disabled,
+		Config: json.RawMessage(`{"url":"https://127.0.0.1/send","secret":"route-secret-value"}`),
+	})
+	if err != nil {
+		t.Fatalf("CreateChannel(im): %v", err)
+	}
+
+	created, err := svc.CreateRoute(ctx, service.RouteInput{
+		ApplicationID: appA.ID,
+		Name:          "  payment-alerts  ",
+		Channels: []service.RouteChannelInput{
+			{ChannelID: logChannel.ID},
+			{ChannelID: imChannel.ID, MinSeverity: model.SeverityWarning},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute(): %v", err)
+	}
+	if created.ID == "" || created.ApplicationID != appA.ID || created.ApplicationName != "支付系统" ||
+		created.Name != "payment-alerts" || !created.Enabled ||
+		created.CreatedAt.IsZero() || created.UpdatedAt.IsZero() {
+		t.Fatalf("created route = %+v", created)
+	}
+	if len(created.Channels) != 2 {
+		t.Fatalf("created route channels = %+v", created.Channels)
+	}
+	// Route channels are ordered by channel name: im before log.
+	if created.Channels[0].ChannelID != imChannel.ID || created.Channels[0].ChannelName != "im" ||
+		created.Channels[0].ChannelType != model.ChannelTypeIMPushBridge ||
+		created.Channels[0].ChannelEnabled || created.Channels[0].MinSeverity != model.SeverityWarning {
+		t.Fatalf("disabled binding = %+v", created.Channels[0])
+	}
+	if created.Channels[1].ChannelID != logChannel.ID || !created.Channels[1].ChannelEnabled ||
+		created.Channels[1].MinSeverity != model.SeverityInfo {
+		t.Fatalf("default binding = %+v", created.Channels[1])
+	}
+	encoded, err := json.Marshal(created)
+	if err != nil {
+		t.Fatalf("marshal route: %v", err)
+	}
+	if strings.Contains(string(encoded), "route-secret-value") || strings.Contains(string(encoded), `"config"`) {
+		t.Fatalf("route response leaked channel config: %s", encoded)
+	}
+
+	otherAppRoute, err := svc.CreateRoute(ctx, service.RouteInput{
+		ApplicationID: appB.ID,
+		Name:          "payment-alerts",
+		Enabled:       &disabled,
+		Channels:      []service.RouteChannelInput{{ChannelID: logChannel.ID, MinSeverity: model.SeverityCritical}},
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute(same name other application): %v", err)
+	}
+	if otherAppRoute.Enabled || otherAppRoute.Channels[0].MinSeverity != model.SeverityCritical {
+		t.Fatalf("other application route = %+v", otherAppRoute)
+	}
+
+	if _, err := svc.CreateRoute(ctx, service.RouteInput{
+		ApplicationID: appA.ID, Name: "payment-alerts",
+		Channels: []service.RouteChannelInput{{ChannelID: logChannel.ID}},
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("CreateRoute(duplicate name) error = %v, want store.ErrConflict", err)
+	}
+
+	invalidInputs := []struct {
+		name string
+		in   service.RouteInput
+		want error
+	}{
+		{"missing application", service.RouteInput{Name: "x", Channels: []service.RouteChannelInput{{ChannelID: logChannel.ID}}}, service.ErrInvalidInput},
+		{"unknown application", service.RouteInput{ApplicationID: "missing", Name: "x", Channels: []service.RouteChannelInput{{ChannelID: logChannel.ID}}}, service.ErrInvalidInput},
+		{"blank name", service.RouteInput{ApplicationID: appA.ID, Name: "   ", Channels: []service.RouteChannelInput{{ChannelID: logChannel.ID}}}, service.ErrInvalidInput},
+		{"long name", service.RouteInput{ApplicationID: appA.ID, Name: strings.Repeat("路", 101), Channels: []service.RouteChannelInput{{ChannelID: logChannel.ID}}}, service.ErrInvalidInput},
+		{"no channels", service.RouteInput{ApplicationID: appA.ID, Name: "x"}, service.ErrInvalidInput},
+		{"blank channel", service.RouteInput{ApplicationID: appA.ID, Name: "x", Channels: []service.RouteChannelInput{{}}}, service.ErrInvalidInput},
+		{"duplicate channel", service.RouteInput{ApplicationID: appA.ID, Name: "x", Channels: []service.RouteChannelInput{{ChannelID: logChannel.ID}, {ChannelID: " " + logChannel.ID}}}, service.ErrInvalidInput},
+		{"unknown channel", service.RouteInput{ApplicationID: appA.ID, Name: "x", Channels: []service.RouteChannelInput{{ChannelID: "missing"}}}, service.ErrChannelNotFound},
+		{"invalid min severity", service.RouteInput{ApplicationID: appA.ID, Name: "x", Channels: []service.RouteChannelInput{{ChannelID: logChannel.ID, MinSeverity: "loud"}}}, service.ErrInvalidInput},
+	}
+	tooMany := make([]service.RouteChannelInput, 101)
+	for i := range tooMany {
+		tooMany[i] = service.RouteChannelInput{ChannelID: "channel-" + string(rune('a'+i%26)) + strings.Repeat("x", i/26+1)}
+	}
+	invalidInputs = append(invalidInputs, struct {
+		name string
+		in   service.RouteInput
+		want error
+	}{"too many channels", service.RouteInput{ApplicationID: appA.ID, Name: "x", Channels: tooMany}, service.ErrInvalidInput})
+	for _, tc := range invalidInputs {
+		if _, err := svc.CreateRoute(ctx, tc.in); !errors.Is(err, tc.want) {
+			t.Fatalf("CreateRoute(%s) error = %v, want %v", tc.name, err, tc.want)
+		}
+	}
+
+	got, err := svc.GetRoute(ctx, created.ID)
+	if err != nil || got.ID != created.ID || got.Name != "payment-alerts" {
+		t.Fatalf("GetRoute() = %+v, %v", got, err)
+	}
+	if _, err := svc.GetRoute(ctx, "missing"); !errors.Is(err, service.ErrRouteNotFound) {
+		t.Fatalf("GetRoute(missing) error = %v, want ErrRouteNotFound", err)
+	}
+
+	all, err := svc.ListRoutes(ctx, "")
+	if err != nil || len(all) != 2 {
+		t.Fatalf("ListRoutes(all) = %+v, %v", all, err)
+	}
+	onlyA, err := svc.ListRoutes(ctx, " "+appA.ID+" ")
+	if err != nil || len(onlyA) != 1 || onlyA[0].ID != created.ID {
+		t.Fatalf("ListRoutes(appA) = %+v, %v", onlyA, err)
+	}
+
+	newName := "  ready-alerts  "
+	enabled := true
+	replacement := []service.RouteChannelInput{{ChannelID: logChannel.ID, MinSeverity: model.SeverityCritical}}
+	updated, err := svc.UpdateRoute(ctx, created.ID, service.RoutePatch{
+		Name: &newName, Enabled: &enabled, Channels: &replacement,
+	})
+	if err != nil {
+		t.Fatalf("UpdateRoute(): %v", err)
+	}
+	if updated.Name != "ready-alerts" || !updated.Enabled || len(updated.Channels) != 1 ||
+		updated.Channels[0].ChannelID != logChannel.ID || updated.Channels[0].MinSeverity != model.SeverityCritical {
+		t.Fatalf("updated route = %+v", updated)
+	}
+	reloaded, err := svc.GetRoute(ctx, created.ID)
+	if err != nil || reloaded.Name != "ready-alerts" || len(reloaded.Channels) != 1 ||
+		reloaded.Channels[0].MinSeverity != model.SeverityCritical {
+		t.Fatalf("reloaded route = %+v, %v", reloaded, err)
+	}
+
+	if _, err := svc.UpdateRoute(ctx, created.ID, service.RoutePatch{}); !errors.Is(err, service.ErrInvalidInput) {
+		t.Fatalf("UpdateRoute(empty) error = %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.UpdateRoute(ctx, "missing", service.RoutePatch{Enabled: &enabled}); !errors.Is(err, service.ErrRouteNotFound) {
+		t.Fatalf("UpdateRoute(missing) error = %v, want ErrRouteNotFound", err)
+	}
+	duplicateName := otherAppRoute.Name
+	if _, err := svc.UpdateRoute(ctx, "missing", service.RoutePatch{Name: &duplicateName}); !errors.Is(err, service.ErrRouteNotFound) {
+		t.Fatalf("UpdateRoute(missing rename) error = %v, want ErrRouteNotFound", err)
+	}
+	duplicateOnA, err := svc.CreateRoute(ctx, service.RouteInput{
+		ApplicationID: appA.ID, Name: "second", Channels: []service.RouteChannelInput{{ChannelID: logChannel.ID}},
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute(second on A): %v", err)
+	}
+	if _, err := svc.UpdateRoute(ctx, duplicateOnA.ID, service.RoutePatch{Name: &newName}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("UpdateRoute(duplicate name) error = %v, want store.ErrConflict", err)
+	}
+	missingMin := []service.RouteChannelInput{{ChannelID: logChannel.ID}}
+	if _, err := svc.UpdateRoute(ctx, created.ID, service.RoutePatch{Channels: &missingMin}); !errors.Is(err, service.ErrInvalidInput) {
+		t.Fatalf("UpdateRoute(missing min_severity) error = %v, want ErrInvalidInput", err)
+	}
+	emptyChannels := []service.RouteChannelInput{}
+	if _, err := svc.UpdateRoute(ctx, created.ID, service.RoutePatch{Channels: &emptyChannels}); !errors.Is(err, service.ErrInvalidInput) {
+		t.Fatalf("UpdateRoute(empty channels) error = %v, want ErrInvalidInput", err)
+	}
+	invalidChannel := []service.RouteChannelInput{{ChannelID: "missing", MinSeverity: model.SeverityInfo}}
+	if _, err := svc.UpdateRoute(ctx, created.ID, service.RoutePatch{Channels: &invalidChannel}); !errors.Is(err, service.ErrChannelNotFound) {
+		t.Fatalf("UpdateRoute(unknown channel) error = %v, want ErrChannelNotFound", err)
+	}
+	invalidSeverity := []service.RouteChannelInput{{ChannelID: logChannel.ID, MinSeverity: "loud"}}
+	if _, err := svc.UpdateRoute(ctx, created.ID, service.RoutePatch{Channels: &invalidSeverity}); !errors.Is(err, service.ErrInvalidInput) {
+		t.Fatalf("UpdateRoute(invalid min_severity) error = %v, want ErrInvalidInput", err)
+	}
+	// Failed updates leave the route unchanged.
+	still, err := svc.GetRoute(ctx, created.ID)
+	if err != nil || still.Name != "ready-alerts" || len(still.Channels) != 1 ||
+		still.Channels[0].MinSeverity != model.SeverityCritical {
+		t.Fatalf("route changed after failed updates: %+v, %v", still, err)
+	}
+}

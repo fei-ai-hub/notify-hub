@@ -9,7 +9,7 @@
 
 ## 项目概览
 
-- 统一通知网关：HTTP API 接收通知，投递到 Webhook、SMTP 邮件、IM 推送桥或本地日志渠道，SQLite 记录通知与投递结果；应用作为稳定调用方主体归属发送密钥和通知历史。
+- 统一通知网关：HTTP API 接收通知，投递到 Webhook、SMTP 邮件、IM 推送桥或本地日志渠道，SQLite 记录通知与投递结果；应用作为稳定调用方主体，拥有多个任务路由（发送策略）、发送密钥和通知历史；发送密钥绑定应用下的任务路由。
 - 入口：`cmd/notify-hub`；业务代码：`internal/`；API 文档：`docs/api.md`；设计说明：`docs/design.md`；部署运维：`docs/operations.md`。
 - 版本：`v0.11.0`。版本号由 `Makefile` / Compose build arg `VERSION` 注入。
 
@@ -27,7 +27,7 @@ make test-e2e-build # 从当前源码构建后运行 E2E
 
 - Go 版本固定为 `go.mod` 中的 `1.27.5`。
 - CI 按职责并行：`lint`、`unit`、`security`、`docker-build` 聚合为 `test`，另有 `e2e`、`browser-e2e`；PR 可取消旧运行，`main` push CI 不可被后续合并取消。
-- 浏览器端到端测试：`scripts/ui_test.mjs`（Playwright，CI `browser-e2e` job）在全新数据库实例上运行，覆盖登录/强制改密、渠道、应用启停与密钥轮换、通知筛选/导出/重试/删除等关键 UI 路径；修改 `web/app.js` 后应同步维护并验证。
+- 浏览器端到端测试：`scripts/ui_test.mjs`（Playwright，CI `browser-e2e` job）在全新数据库实例上运行，覆盖登录/强制改密、渠道、应用启停、任务路由、路由绑定密钥与轮换/调整路由、skipped 投递展示、通知筛选/导出/重试/删除等关键 UI 路径；修改 `web/app.js` 后应同步维护并验证。
 - 修复 bug 时先补能复现问题的测试。
 - 不提交 `.env`、`data/`、`bin/`、SQLite 文件或测试生成的 `__pycache__`。
 
@@ -47,7 +47,7 @@ make test-e2e-build # 从当前源码构建后运行 E2E
 - 本地开发使用 `compose.dev.yaml` 覆盖文件或 `make up`，不得把 `build:` 加回生产 `compose.yaml`。
 - 持久化数据必须 bind mount 到宿主机目录，默认 `/srv/notify-hub/data`，通过 `NOTIFY_DATA_DIR` 覆盖。禁止命名卷和匿名卷。
 - 数据目录属主为容器用户 `10001:10001`。
-- 升级默认必须保留现有数据库和数据目录内容；只有用户明确指示“不保留数据”时，才可重建、清空或丢弃现有数据。
+- 升级默认必须保留现有数据库和数据目录内容；只有用户明确指示“不保留数据”时，才可重建、清空或丢弃现有数据。升级到包含迁移 `015_send_routes.sql` 的版本前先停服备份；旧发送密钥升级后 `route_id` 为空，发送/查询可用渠道返回 `403 route_not_configured`，需创建应用下任务路由并通过 `PATCH /send-keys/{id}` 补绑后才能继续使用，禁止把旧空 `allowed_channels` 自动转换为全渠道广播。
 - 发布使用组织 reusable workflow `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main`。默认分支 push/PR 只运行 CI 测试（`lint`/`unit`/`security`/`docker-build` 聚合为 `test`，另有 `e2e`/`browser-e2e`；本项目未启用 `:main` 开发镜像，不发布镜像）；稳定版发布由特殊发布 PR + tag 驱动：先手动触发 `bump-version` workflow 自动更新版本声明并创建发布 PR（`release` 标签、`release/vX.Y.Z`、`chore(release): vX.Y.Z`），PR 经人工审查、Approve 并合并且该合并提交 `main` CI 成功后，`auto-tag` workflow 校验发布 PR 元数据、版本声明和 `test`/`e2e`/`browser-e2e` 并创建 annotated tag `vX.Y.Z`，再显式触发 `release` workflow（`workflow_dispatch --ref vX.Y.Z`，tag push 仍兼容）；`release` workflow 校验 tag 存在且为稳定版 annotated tag、指向 `main` 提交、仓库版本声明与 tag 一致、该提交 `ci.yml` push 运行中 `test`/`e2e`/`browser-e2e` 全部成功（未完成时最多等待 30 分钟）后，幂等确保非 draft、非 prerelease 的 GitHub Release 存在，并直接以 tag ref 调用组织 reusable workflow 发布 `vX.Y.Z` + `latest` 多架构镜像并校验 package Public；仅校验 tag 存在不够。
 - **禁止自动发布 Release**：未收到用户/维护者明确发布指令前，不得触发 `bump-version` workflow、不得创建或合并发布 PR、不得创建或推送 `vX.Y.Z` tag、不得创建或发布 GitHub Release，也不得自动执行版本号升级提交；完成开发/修复后应停在 PR/默认分支并等待指令。收到明确指令后，发布 PR 合并 + `main` CI 成功触发的自动 tag 与 Release/镜像是授权的发布流程；普通 PR 合并、普通 push 或 `auto-tag` 条件不满足时不得创建 tag。
 - 版本号和发布节奏遵循组织发布规约：使用语义化版本 `vMAJOR.MINOR.PATCH`（0.x 阶段 bug/安全/依赖修复为 PATCH，新功能/API/配置为 MINOR，行为变化、DB migration 或配置/API 不兼容为 MINOR）；纯文档、测试、CI 或无行为变化的内部重构不发版。预发布使用 `vX.Y.Z-rc.N` 并标记 prerelease，不更新 `latest`、不部署生产；已发布 tag 不可移动、删除或重打，发错版本用下一个 PATCH 修正。
@@ -56,18 +56,20 @@ make test-e2e-build # 从当前源码构建后运行 E2E
 
 ## 安全约定
 
-- API Key：管理员 API 密钥和发送密钥只能通过管理台或管理员 API（`/api/v1/admin-keys`、`/api/v1/send-keys`）创建，不从环境变量读取；管理员密钥默认关闭，仅在需要程序化管理时由管理员会话创建。发送密钥必须归属已存在且启用的应用（`/api/v1/applications`），同一应用可多密钥轮换、名称在应用内唯一，不同应用可同名；应用不提供删除，但支持启用/停用；管理员密钥不归属应用。
-- 应用停用与密钥统计：`PATCH /api/v1/applications/{id}` 部分更新 `name`/`enabled`（至少提供一个）；停用应用的发送密钥鉴权统一返回 `401`，停用期间新建发送密钥返回 `400 invalid_request`，密钥/历史/配置保留，重新启用后未过期密钥恢复可用，停用应用密钥仍可在 `/send-keys` 查看和删除。发送密钥每次鉴权成功更新 `last_used_at` 并递增 `use_count`（统计失败仅 warning 不阻塞鉴权）；管理台轮换预填原允许渠道且不自动删除旧密钥，删除旧密钥需确认。
-- 通知归属：使用发送密钥创建的通知保存 `application_id`，列表/详情返回 `application_id`/`application_name` 并支持按 `application_id` 筛选；删除、过期密钥或停用应用只吊销鉴权，不删除通知、不影响应用历史；管理员密钥、Web 会话与升级前旧通知不归属应用；应用重命名即时反映当前名称。
-- 幂等作用域：幂等键按 `(COALESCE(application_id,''), idempotency_key)` 隔离；发送密钥作用域为其应用，管理员/Web 会话共享空作用域；不同应用可复用同一 key 且互不重放/冲突；同一作用域相同内容重放、不同内容返回 `409`。删除通知或渠道级联删除通知、过期清理时释放对应幂等键。
-- 通知检索/导出/删除：列表筛选 `from`/`to`（RFC3339 闭区间，`from` 不晚于 `to`）、`q`（标题/内容 ASCII 大小写不敏感子串，最长 100 字符）、`channel` 与 `delivery_status` 以 AND 组合；同时提供 `channel` 与 `delivery_status` 时必须匹配同一条投递记录。`GET /notifications/export` 仅管理员可用，`format=csv|json`（默认 csv），复用全部筛选、忽略分页，响应带附件头；CSV 列固定为 `id,application_id,application_name,title,content,severity,status,created_at,finished_at,delivery_count,success_count,failed_count,pending_count,channels`，JSON 为 `{"items":[...]}`（含 deliveries/attempts）；两种格式均不得导出 `channel_config`。`DELETE /notifications/{id}` 与 `DELETE /channels/{id}` 均仅管理员可用，与手动重试串行；关联通知 `processing` 或含 `pending` 投递时返回 `409 notification_processing`，成功时事务级联删除投递/尝试并释放幂等键。导出按小批次流式读取/写出，避免整批驻留内存和并发连接池死锁；CSV 对公式起始字符（`=+-@` 含前导空白及制表符/回车）加单引号前缀防止表格公式注入，JSON 保留原值。
-- 投递尝试与手动重试：投递结果通过 `RecordDeliveryAttempt` 更新并追加 `delivery_attempts`（启动恢复同步处理待处理尝试；迁移 `014` 回填既有投递）。`POST /notifications/{id}/retry` 仅管理员可用，同步串行重试全部 `failed` 投递并使用当前渠道配置（渠道删除/禁用或发信配置不可用时记录失败尝试）；通知 `processing` 或含 `pending` 投递返回 `409 notification_processing`，无失败返回 `409 no_failed_deliveries`，不存在返回 `404`；返回 200 最新通知并重算状态。重试不增加 `notify_hub_notifications_total`，增加 `notify_hub_deliveries_total`/`notify_hub_deliveries_in_flight` 与 `notify_hub_notification_retries_total{status}`；尝试记录与重试日志不得输出完整密钥、摘要、邮件密码或 Webhook 鉴权头。
+- 任务路由：路由属于应用，提供 `GET/POST /api/v1/routes`、`GET/PATCH /api/v1/routes/{id}`，不提供删除；`name` trim 后 1-100 个 Unicode 字符、应用内唯一，`enabled` 创建默认 true，`channels` 1-100 项且 `channel_id` 去重并须存在（允许绑定已禁用渠道）；`min_severity` 为 `info`/`warning`/`critical`，创建省略按 `info`、PATCH 替换 `channels` 时每项必须显式提供；未知字段返回 `400`，名称冲突返回 `409`，不存在返回 `404 route_not_found`。`PATCH` 至少提供一个字段。
+- API Key：管理员 API 密钥和发送密钥只能通过管理台或管理员 API（`/api/v1/admin-keys`、`/api/v1/send-keys`）创建，不从环境变量读取；管理员密钥默认关闭，仅在需要程序化管理时由管理员会话创建。发送密钥必须归属已存在且启用的应用（`/api/v1/applications`）并绑定该应用下的任务路由（`route_id` 必填，路由可禁用）；同一应用可多密钥轮换、名称在应用内唯一，不同应用可同名；应用、路由均不提供删除，但都支持启用/停用；管理员密钥不归属应用。发送密钥接口不再读取/返回 `allowed_channels`；旧密钥 `route_id` 为空时发送/查询可用渠道返回 `403 route_not_configured`，需管理员通过 `PATCH /send-keys/{id}` 补绑路由，禁止把旧空 `allowed_channels` 自动转换为全渠道广播。`PATCH /send-keys/{id}` 仅接受 `{route_id}`（必填、属于密钥所属应用，其他字段拒绝为 `400`），轮换预填原密钥 `route_id` 且不自动删除旧密钥，删除旧密钥需确认。
+- 应用停用与密钥统计：`PATCH /api/v1/applications/{id}` 部分更新 `name`/`enabled`（至少提供一个）；停用应用的发送密钥鉴权统一返回 `401`，停用期间新建发送密钥返回 `400 invalid_request`，密钥/历史/配置保留，重新启用后未过期密钥恢复可用，停用应用密钥仍可在 `/send-keys` 查看、删除和调整路由。发送密钥每次鉴权成功更新 `last_used_at` 并递增 `use_count`（统计失败仅 warning 不阻塞鉴权）。
+- 通知归属：使用发送密钥创建的通知保存 `application_id` 与 `route_id`，列表/详情返回 `application_id`/`application_name`/`route_id`/`route_name` 并支持按 `application_id`、`route_id` 筛选；删除、过期密钥或停用应用只吊销鉴权，不删除通知、不影响历史归属；管理员密钥、Web 会话与升级前旧通知应用/路由为空；应用、路由重命名即时反映当前名称。历史通知路由归属随 `route_id` 关联查询，不保存名称快照。
+- 幂等作用域：发送密钥提交使用绑定路由作用域 `route:<route_id>`；无路由时兼容旧应用作用域 `application:<application_id>`（迁移前旧通知），管理员/Web 会话共享空作用域；同一应用不同路由可复用同一幂等键且互不重放/冲突，同一路由下密钥轮换共享作用域；相同内容重放、不同内容返回 `409`。路由禁用后重放仍返回原通知，新请求返回 `403 route_disabled`。删除通知或渠道级联删除通知、过期清理时释放对应幂等键。
+- 发送路径与路由过滤：发送密钥 `POST /api/v1/notifications` 禁止请求体出现 `channels` 字段（包括 `null`、空数组、非数组均返回 `400 invalid_request`），目标完全由绑定路由决定；`severity` 对所有通知提交均必填（`info`/`warning`/`critical`）。路由按绑定逐渠道判定：渠道缺失/不可读/配置不可用 → `skipped`/`channel_unavailable`；渠道禁用 → `skipped`/`channel_disabled`；`severity < min_severity` → `skipped`/`severity_below_minimum`；否则实际投递。`skipped` 投递保留脱敏 `channel_config`、`skip_reason`、无 `attempts`、`error` 为空、`finished_at` 等于通知创建时间，不发起外呼且不增加 `notify_hub_deliveries_total`/`in_flight`；计入 `notify_hub_deliveries_skipped_total{type,reason}`。全部跳过返回 `201` 且通知状态 `skipped`（计入 `notify_hub_notifications_total{status="skipped"}`）；混合结果仅按实际投递汇总 `success`/`partial`/`failed`。管理员/Web 会话手动发送仍必须显式提供非空 `channels` 且 `severity` 必填，通知不归属应用/路由。`GET /send/channels` 发送密钥返回绑定路由中已启用渠道（`id`/`name`/`type`/`min_severity`），管理员返回全部启用渠道（无 `min_severity`）；路由未绑定/不可用/禁用分别返回与发送一致的 `403` 错误。
+- 通知检索/导出/删除：列表筛选 `from`/`to`（RFC3339 闭区间，`from` 不晚于 `to`）、`q`（标题/内容 ASCII 大小写不敏感子串，最长 100 字符）、`route_id`、`channel` 与 `delivery_status` 以 AND 组合；同时提供 `channel` 与 `delivery_status` 时必须匹配同一条投递记录；`status`/`delivery_status` 支持 `skipped`。`GET /notifications/export` 仅管理员可用，`format=csv|json`（默认 csv），复用全部筛选、忽略分页，响应带附件头；CSV 列固定为 `id,application_id,application_name,route_id,route_name,title,content,severity,status,created_at,finished_at,delivery_count,success_count,failed_count,pending_count,skipped_count,channels`，JSON 为 `{"items":[...]}`（含 deliveries/attempts/skip_reason）；两种格式均不得导出 `channel_config`。`DELETE /notifications/{id}` 与 `DELETE /channels/{id}` 均仅管理员可用，与手动重试串行；渠道仍被任一任务路由绑定时 `DELETE /channels/{id}` 优先返回 `409 channel_in_use`，解除绑定后关联通知 `processing` 或含 `pending` 投递返回 `409 notification_processing`；删除成功时事务级联删除投递/尝试并释放幂等键。导出按小批次流式读取/写出，避免整批驻留内存和并发连接池死锁；CSV 对公式起始字符（`=+-@` 含前导空白及制表符/回车）加单引号前缀防止表格公式注入，JSON 保留原值。
+- 投递尝试与手动重试：投递结果通过 `RecordDeliveryAttempt` 更新并追加 `delivery_attempts`（启动恢复同步处理待处理尝试；迁移 `014` 回填既有投递）。`POST /notifications/{id}/retry` 仅管理员可用，同步串行重试全部 `failed` 投递并使用当前渠道配置（渠道删除/禁用或发信配置不可用时记录失败尝试）；`skipped` 不参与重试，全部跳过无失败返回 `409 no_failed_deliveries`；通知 `processing` 或含 `pending` 投递返回 `409 notification_processing`，不存在返回 `404`；返回 200 最新通知并仅按实际投递状态重算状态。重试不增加 `notify_hub_notifications_total`，增加 `notify_hub_deliveries_total`/`notify_hub_deliveries_in_flight` 与 `notify_hub_notification_retries_total{status}`；尝试记录与重试日志不得输出完整密钥、摘要、邮件密码或 Webhook 鉴权头。
 - 管理员密钥和发送密钥完整密钥只在创建响应中返回一次，数据库只保存 SHA-256 摘要；禁止在列表、日志、错误响应和审计日志中输出完整密钥或摘要；删除密钥后立即失效。
-- Web 管理台使用用户名密码登录（默认 `admin` / `notify-hub`，首次登录强制改密，新密码至少 12 字符），会话 Cookie 使用 HttpOnly + SameSite=Strict，非安全方法校验 `X-CSRF-Token`；API Key 继续用于 API 客户端。
+- Web 管理台使用用户名密码登录（默认 `admin` / `notify-hub`，首次登录强制改密，新密码至少 12 字符），会话 Cookie 使用 HttpOnly + SameSite=Strict，非安全方法校验 `X-CSRF-Token`；API Key 继续用于 API 客户端。管理台支持应用下任务路由配置、发送密钥选择/调整路由、展示并筛选 skipped 状态与跳过原因；手动发送表单仍需显式勾选渠道且 severity 必填默认 `info`。
 - 不在日志、错误响应、测试输出中打印密钥、邮件密码或 Webhook 鉴权头。
 - 渠道配置与共享发信配置（含 SMTP 密码、Webhook 鉴权头、IM 推送桥密钥）必须使用 `NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE` 提供的 32 字节密钥以 AES-256-GCM 加密后存入 SQLite；禁止回退到明文存储。密钥丢失后无法解密，需单独备份。
 - IM 推送桥渠道类型 `im_push_bridge`：配置 `url` 为上游 DSH `im-push-bridge` 的完整 `/send` 端点（http/https，禁止 userinfo）、只写敏感字段 `secret`（至少 16 字符，经 `x-push-secret` 发送，API 响应为 `***`，PATCH 省略或回传 `***` 保留原密钥）、可选 `timeout_seconds`（1-120，默认 10）、可选 `alias`（推荐，上游 DSH `im-push-bridge` 配置的别名）以及高级覆盖项 `target`/`bot`。`alias`/`target`/`bot` 均去除首尾空白后为空省略，非空最多 256 个 Unicode 字符且禁止控制字符；Web 渠道表单默认只展示 `alias`，`target`/`bot` 位于默认折叠的高级覆盖区且新渠道默认留空。请求体为 `{"text":"<title>\n<content>"}`，按 UTF-16 最多 4000 字符，非空 `alias`/`target`/`bot` 随请求体发送（上游优先使用 `target`/`bot`，缺失部分从 `alias` 补齐），超限失败不截断；禁止重定向，仅 2xx 视为成功（显式 `sent=false` 或非 `confirmed` 状态失败），错误响应最多记录 512 字节且必须脱敏密钥；与 Webhook 共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 白名单策略。
 - 邮件 SMTP 发送端必须保存在共享发信配置中，邮件渠道只允许保存 `sender_id` 和收件人 `to`；禁止在邮件渠道内联 SMTP 字段，禁止删除仍被渠道引用的发信配置。
-- 发送通知必须显式提供非空 `channels`（至少一个渠道，禁止隐式广播）；`GET /send/channels` 仅返回当前密钥可投递的启用渠道（`id`/`name`/`type`，不含配置）。
+- 管理员/Web 会话发送通知必须显式提供非空 `channels`；发送密钥不得传入 `channels`，由绑定路由决定目标渠道，禁止隐式广播。`GET /send/channels` 仅返回当前凭据可投递的启用渠道（不含配置），发送密钥结果包含 `min_severity`。
 - Webhook 与 IM 推送桥默认拒绝私网、回环和链路本地目标；确需访问内网时显式配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`。
 - 修改鉴权、限流、请求体限制、SSRF 策略时必须同步更新测试和文档。

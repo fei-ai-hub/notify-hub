@@ -31,8 +31,16 @@ func (h *Handlers) serviceError(c *gin.Context, err error) {
 		errors.Is(err, service.ErrChannelNotFound),
 		errors.Is(err, service.ErrChannelUnavailable):
 		respondError(c, http.StatusBadRequest, "invalid_request", err.Error())
-	case errors.Is(err, service.ErrChannelForbidden):
-		respondError(c, http.StatusForbidden, "forbidden", err.Error())
+	case errors.Is(err, service.ErrRouteNotFound):
+		respondError(c, http.StatusNotFound, "route_not_found", err.Error())
+	case errors.Is(err, service.ErrRouteNotConfigured):
+		respondError(c, http.StatusForbidden, "route_not_configured", err.Error())
+	case errors.Is(err, service.ErrRouteUnavailable):
+		respondError(c, http.StatusForbidden, "route_unavailable", err.Error())
+	case errors.Is(err, service.ErrRouteDisabled):
+		respondError(c, http.StatusForbidden, "route_disabled", err.Error())
+	case errors.Is(err, service.ErrRouteChannelInUse):
+		respondError(c, http.StatusConflict, "channel_in_use", err.Error())
 	case errors.Is(err, service.ErrSenderNotFound):
 		respondError(c, http.StatusNotFound, "sender_not_found", "email sender not found")
 	case errors.Is(err, service.ErrSenderInUse):
