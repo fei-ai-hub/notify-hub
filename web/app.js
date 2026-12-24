@@ -688,6 +688,7 @@
         return `level=${cfg.level || 'info'}`;
       case 'im_push_bridge': {
         const parts = [cfg.url || '未设置推送桥 URL'];
+        if (cfg.alias) parts.push(`alias=${cfg.alias}`);
         if (cfg.target) parts.push(`target=${cfg.target}`);
         if (cfg.bot) parts.push(`bot=${cfg.bot}`);
         return parts.join(' · ');
@@ -2011,18 +2012,26 @@
           <input id="channel-im-push-url" type="url" value="${esc(cfg.url || '')}" placeholder="http://127.0.0.1:3179/api/dsh-im-push/send" required>
           <p class="hint">填写完整的 <code>/send</code> 端点（如 <code>http://127.0.0.1:3179/api/dsh-im-push/send</code>）。默认只允许公网目标；本机或内网桥需要由管理员在服务端配置 NOTIFY_WEBHOOK_ALLOWED_HOSTS 白名单。</p>
         </div>
-        <div class="form-row">
-          <div class="field">
-            <label for="channel-im-push-target">目标会话 target（可选）</label>
-            <input id="channel-im-push-target" type="text" maxlength="256" value="${esc(cfg.target || '')}" placeholder="tgt_xxx 或 botId/tgt_xxx">
-            <p class="hint">多个会话时需要填写；可从 DSH <code>/api/dsh-im-push/chats</code> 获取。留空时由上游在唯一会话下自动选择。</p>
-          </div>
-          <div class="field">
-            <label for="channel-im-push-bot">机器人 bot（可选）</label>
-            <input id="channel-im-push-bot" type="text" maxlength="256" value="${esc(cfg.bot || '')}" placeholder="wechat-pf">
-            <p class="hint">用于同名 target 去歧义，与 target 一起发送给上游。</p>
-          </div>
+        <div class="field">
+          <label for="channel-im-push-alias">目标别名 alias（推荐，可选）</label>
+          <input id="channel-im-push-alias" type="text" maxlength="256" value="${esc(cfg.alias || '')}" placeholder="wechat-pf">
+          <p class="hint">在 DSH Plugins 的 <code>im-push-bridge</code> 配置中维护别名；通常只填 alias 即可指定目标会话，留空时由上游在唯一会话下自动选择。</p>
         </div>
+        <details id="channel-im-push-advanced" class="advanced-fields"${cfg.target || cfg.bot ? ' open' : ''}>
+          <summary>高级覆盖：target / bot（通常无需填写）</summary>
+          <div class="form-row">
+            <div class="field">
+              <label for="channel-im-push-target">目标会话 target（可选）</label>
+              <input id="channel-im-push-target" type="text" maxlength="256" value="${esc(cfg.target || '')}" placeholder="tgt_xxx 或 botId/tgt_xxx">
+              <p class="hint">仅需覆盖 alias 中的 target 或未配置别名时填写；留空则不发送。</p>
+            </div>
+            <div class="field">
+              <label for="channel-im-push-bot">机器人 bot（可选）</label>
+              <input id="channel-im-push-bot" type="text" maxlength="256" value="${esc(cfg.bot || '')}" placeholder="wechat-pf">
+              <p class="hint">仅需覆盖 alias 中的 botId，或用于同名 target 去歧义；留空则不发送。</p>
+            </div>
+          </div>
+        </details>
         <div class="form-row">
           <div class="field">
             <label for="channel-im-push-secret">推送密钥</label>
@@ -2169,10 +2178,12 @@
       if (!Number.isInteger(timeout) || timeout < 1 || timeout > 120) {
         throw new Error('IM 推送桥超时必须是 1-120 的整数');
       }
+      const alias = valueOf('channel-im-push-alias').trim();
       const target = valueOf('channel-im-push-target').trim();
       const bot = valueOf('channel-im-push-bot').trim();
       const config = { url, timeout_seconds: timeout };
       if (secret) config.secret = secret;
+      if (alias) config.alias = alias;
       if (target) config.target = target;
       if (bot) config.bot = bot;
       return config;

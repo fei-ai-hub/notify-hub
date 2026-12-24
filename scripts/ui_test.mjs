@@ -170,41 +170,44 @@ try {
   await channelRow().waitFor({ state: 'visible' });
   assert.match(await channelRow().textContent(), /level=debug/);
 
-  // 2.1. IM push bridge channel: secret is write-only and preserved on edit.
+  // 2.1. IM push bridge channel: alias is primary; target/bot are collapsed optional overrides.
   await page.locator('button[data-action="new-channel"]').click();
   await page.locator('#channel-modal-title').waitFor({ state: 'visible' });
   await page.fill('#channel-name', imPushChannelName);
   await page.selectOption('#channel-type', 'im_push_bridge');
-  await page.locator('#channel-im-push-url').waitFor({ state: 'visible' });
+  await page.locator('#channel-im-push-alias').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('#channel-im-push-advanced').evaluate((el) => el.open), false, 'new channel advanced fields must start collapsed');
+  assert.equal(await page.inputValue('#channel-im-push-target'), '', 'new channel target must default blank');
+  assert.equal(await page.inputValue('#channel-im-push-bot'), '', 'new channel bot must default blank');
   await page.fill('#channel-im-push-url', imPushURL);
+  await page.fill('#channel-im-push-alias', 'wechat-pf');
   await page.fill('#channel-im-push-secret', 'browser-bridge-secret-0123');
-  await page.fill('#channel-im-push-target', 'bot-ops/tgt_ops');
-  await page.fill('#channel-im-push-bot', 'wechat-pf');
   await page.fill('#channel-im-push-timeout', '7');
   const imPushResponse = await submitAndWait('form[data-form="channel"]', 'POST', '/api/v1/channels', 201);
   const imPushChannel = await imPushResponse.json();
   assert.equal(imPushChannel.type, 'im_push_bridge');
   assert.equal(imPushChannel.config.secret, '***', 'secret must be redacted in channel response');
   assert.equal(imPushChannel.config.url, imPushURL);
-  assert.equal(imPushChannel.config.target, 'bot-ops/tgt_ops');
-  assert.equal(imPushChannel.config.bot, 'wechat-pf');
+  assert.equal(imPushChannel.config.alias, 'wechat-pf');
+  assert.equal(imPushChannel.config.target, undefined, 'target must be omitted when not filled');
+  assert.equal(imPushChannel.config.bot, undefined, 'bot must be omitted when not filled');
   await page.locator('#channel-modal-title').waitFor({ state: 'detached' });
   const imPushRow = () => page.locator('.table-card .data-table tbody tr', { hasText: imPushChannelName });
   await imPushRow().waitFor({ state: 'visible' });
   const imPushSummary = await imPushRow().locator('.config-summary').textContent();
   assert.ok(imPushSummary.includes(imPushURL), 'channel summary must show bridge URL');
-  assert.ok(imPushSummary.includes('target=bot-ops/tgt_ops'), 'channel summary must show target');
-  assert.ok(imPushSummary.includes('bot=wechat-pf'), 'channel summary must show bot');
+  assert.ok(imPushSummary.includes('alias=wechat-pf'), 'channel summary must show alias');
+  assert.ok(!imPushSummary.includes('target='), 'channel summary must not show empty target');
+  assert.ok(!imPushSummary.includes('bot='), 'channel summary must not show empty bot');
   assert.match(await imPushRow().textContent(), /IM 推送桥/);
 
   await imPushRow().locator('button[data-action="edit-channel"]').click();
   await page.locator('#channel-modal-title').waitFor({ state: 'visible' });
   assert.equal(await page.inputValue('#channel-im-push-secret'), '', 'secret input must stay blank on edit');
   assert.match(await page.locator('#channel-im-push-secret').getAttribute('placeholder'), /留空保留原密钥/);
-  assert.equal(await page.inputValue('#channel-im-push-target'), 'bot-ops/tgt_ops');
-  assert.equal(await page.inputValue('#channel-im-push-bot'), 'wechat-pf');
-  await page.fill('#channel-im-push-target', 'tgt_new');
-  await page.fill('#channel-im-push-bot', '');
+  assert.equal(await page.inputValue('#channel-im-push-alias'), 'wechat-pf');
+  assert.equal(await page.locator('#channel-im-push-advanced').evaluate((el) => el.open), false, 'alias-only channel advanced fields must stay collapsed');
+  await page.fill('#channel-im-push-alias', 'wechat-ops');
   await page.fill('#channel-im-push-timeout', '9');
   const imPushPatchResponse = await submitAndWait(
     'form[data-form="channel"]',
@@ -215,13 +218,65 @@ try {
   const imPushPatched = await imPushPatchResponse.json();
   assert.equal(imPushPatched.config.secret, '***');
   assert.equal(imPushPatched.config.timeout_seconds, 9);
-  assert.equal(imPushPatched.config.target, 'tgt_new');
-  assert.equal(imPushPatched.config.bot, undefined, 'cleared bot must be removed from config');
+  assert.equal(imPushPatched.config.alias, 'wechat-ops');
+  assert.equal(imPushPatched.config.target, undefined);
+  assert.equal(imPushPatched.config.bot, undefined);
   await page.locator('#channel-modal-title').waitFor({ state: 'detached' });
-  await imPushRow().locator('.config-summary', { hasText: 'target=tgt_new' }).waitFor({ state: 'visible' });
+  await imPushRow().locator('.config-summary', { hasText: 'alias=wechat-ops' }).waitFor({ state: 'visible' });
   const updatedSummary = await imPushRow().locator('.config-summary').textContent();
-  assert.ok(updatedSummary.includes('target=tgt_new'));
-  assert.ok(!updatedSummary.includes('bot='), 'cleared bot must disappear from summary');
+  assert.ok(updatedSummary.includes('alias=wechat-ops'));
+  assert.ok(!updatedSummary.includes('target='));
+  assert.ok(!updatedSummary.includes('bot='));
+
+  // Expand advanced overrides, fill target/bot, verify persistence, then clear them.
+  await imPushRow().locator('button[data-action="edit-channel"]').click();
+  await page.locator('#channel-modal-title').waitFor({ state: 'visible' });
+  await page.locator('#channel-im-push-advanced summary').click();
+  assert.equal(await page.locator('#channel-im-push-advanced').evaluate((el) => el.open), true);
+  await page.fill('#channel-im-push-target', 'tgt_override');
+  await page.fill('#channel-im-push-bot', 'wx_override');
+  const overrideResponse = await submitAndWait(
+    'form[data-form="channel"]',
+    'PATCH',
+    `/api/v1/channels/${imPushChannel.id}`,
+    200,
+  );
+  const overridden = await overrideResponse.json();
+  assert.equal(overridden.config.alias, 'wechat-ops');
+  assert.equal(overridden.config.target, 'tgt_override');
+  assert.equal(overridden.config.bot, 'wx_override');
+  await page.locator('#channel-modal-title').waitFor({ state: 'detached' });
+  await imPushRow().locator('.config-summary', { hasText: 'target=tgt_override' }).waitFor({ state: 'visible' });
+  const overrideSummary = await imPushRow().locator('.config-summary').textContent();
+  assert.ok(overrideSummary.includes('alias=wechat-ops'));
+  assert.ok(overrideSummary.includes('target=tgt_override'));
+  assert.ok(overrideSummary.includes('bot=wx_override'));
+
+  await imPushRow().locator('button[data-action="edit-channel"]').click();
+  await page.locator('#channel-modal-title').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('#channel-im-push-advanced').evaluate((el) => el.open), true, 'saved target/bot must auto-expand advanced fields on edit');
+  await page.fill('#channel-im-push-target', '');
+  await page.fill('#channel-im-push-bot', '');
+  const clearResponse = await submitAndWait(
+    'form[data-form="channel"]',
+    'PATCH',
+    `/api/v1/channels/${imPushChannel.id}`,
+    200,
+  );
+  const cleared = await clearResponse.json();
+  assert.equal(cleared.config.alias, 'wechat-ops');
+  assert.equal(cleared.config.target, undefined);
+  assert.equal(cleared.config.bot, undefined);
+  await page.locator('#channel-modal-title').waitFor({ state: 'detached' });
+  await page.waitForFunction((name) => {
+    const row = [...document.querySelectorAll('.table-card .data-table tbody tr')].find((item) => item.textContent.includes(name));
+    const summary = row?.querySelector('.config-summary')?.textContent || '';
+    return summary.includes('alias=wechat-ops') && !summary.includes('target=') && !summary.includes('bot=');
+  }, imPushChannelName);
+  const clearedSummary = await imPushRow().locator('.config-summary').textContent();
+  assert.ok(clearedSummary.includes('alias=wechat-ops'));
+  assert.ok(!clearedSummary.includes('target='));
+  assert.ok(!clearedSummary.includes('bot='));
 
   // 3. Applications: create app, create/rotate a send key, delete the old key
   // from the creation modal, disable/re-enable the app.
