@@ -11,7 +11,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"golang.org/x/net/http/httpguts"
 )
@@ -22,6 +24,7 @@ const (
 	minIMPushBridgeSecretChars        = 16
 	maxIMPushBridgeSecretBytes        = 4096
 	maxIMPushBridgeTextChars          = 4000
+	maxIMPushBridgeTargetChars        = 256
 	maxIMPushBridgeErrorSnippetBytes  = 512
 	maxIMPushBridgeResponseBytes      = 4096
 )
@@ -30,6 +33,8 @@ type imPushBridgeConfig struct {
 	URL            string `json:"url"`
 	Secret         string `json:"secret"`
 	TimeoutSeconds int    `json:"timeout_seconds"`
+	Target         string `json:"target"`
+	Bot            string `json:"bot"`
 
 	hostname string
 }
@@ -85,7 +90,28 @@ func parseIMPushBridgeConfig(raw json.RawMessage) (imPushBridgeConfig, error) {
 	if cfg.TimeoutSeconds < 1 || cfg.TimeoutSeconds > maxIMPushBridgeTimeoutSeconds {
 		return imPushBridgeConfig{}, fmt.Errorf("im_push_bridge config: timeout_seconds must be between 1 and %d", maxIMPushBridgeTimeoutSeconds)
 	}
+	cfg.Target = strings.TrimSpace(cfg.Target)
+	if err := validateIMPushBridgeRouteField("target", cfg.Target); err != nil {
+		return imPushBridgeConfig{}, err
+	}
+	cfg.Bot = strings.TrimSpace(cfg.Bot)
+	if err := validateIMPushBridgeRouteField("bot", cfg.Bot); err != nil {
+		return imPushBridgeConfig{}, err
+	}
 	return cfg, nil
+}
+
+func validateIMPushBridgeRouteField(field, value string) error {
+	if value == "" {
+		return nil
+	}
+	if utf8.RuneCountInString(value) > maxIMPushBridgeTargetChars {
+		return fmt.Errorf("im_push_bridge config: %s must be at most %d characters", field, maxIMPushBridgeTargetChars)
+	}
+	if strings.IndexFunc(value, unicode.IsControl) >= 0 {
+		return fmt.Errorf("im_push_bridge config: %s must not contain control characters", field)
+	}
+	return nil
 }
 
 func utf16Length(value string) int {
@@ -104,7 +130,9 @@ func imPushBridgeText(msg Message) string {
 }
 
 type imPushBridgePayload struct {
-	Text string `json:"text"`
+	Text   string `json:"text"`
+	Target string `json:"target,omitempty"`
+	Bot    string `json:"bot,omitempty"`
 }
 
 // IMPushBridgeSender posts a plain-text notification to the DSH IM push
@@ -151,7 +179,7 @@ func (s *IMPushBridgeSender) Send(ctx context.Context, raw json.RawMessage, msg 
 		return fmt.Errorf("im_push_bridge: text is %d characters, exceeds bridge limit %d", length, maxIMPushBridgeTextChars)
 	}
 
-	body, err := json.Marshal(imPushBridgePayload{Text: text})
+	body, err := json.Marshal(imPushBridgePayload{Text: text, Target: cfg.Target, Bot: cfg.Bot})
 	if err != nil {
 		return fmt.Errorf("encode im_push_bridge payload: %w", err)
 	}

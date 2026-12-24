@@ -93,6 +93,139 @@ func TestIMPushBridgeSend(t *testing.T) {
 	}
 }
 
+func TestIMPushBridgeSendIncludesTrimmedTargetAndBot(t *testing.T) {
+	received := make(chan map[string]any, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode payload: %v", err)
+		}
+		received <- payload
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"confirmed","sent":true}`))
+	}))
+	defer server.Close()
+
+	raw, err := json.Marshal(map[string]any{
+		"url":    server.URL + "/api/dsh-im-push/send",
+		"secret": "bridge-shared-secret-123",
+		"target": "  bot-ops/tgt_ops  ",
+		"bot":    " wechat-pf ",
+	})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if err := ValidateConfig(model.ChannelTypeIMPushBridge, raw); err != nil {
+		t.Fatalf("ValidateConfig() error = %v", err)
+	}
+	if err := testIMPushBridgeSender(t).Send(context.Background(), raw, Message{
+		Title:   "部署完成",
+		Content: "notify-hub 已上线",
+	}); err != nil {
+		t.Fatalf("Send() error = %v", err)
+	}
+
+	select {
+	case payload := <-received:
+		if payload["text"] != "部署完成\nnotify-hub 已上线" {
+			t.Errorf("text = %q", payload["text"])
+		}
+		if payload["target"] != "bot-ops/tgt_ops" {
+			t.Errorf("target = %q", payload["target"])
+		}
+		if payload["bot"] != "wechat-pf" {
+			t.Errorf("bot = %q", payload["bot"])
+		}
+		if len(payload) != 3 {
+			t.Errorf("payload = %v, want text, target and bot", payload)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("im push bridge was not called")
+	}
+}
+
+func TestIMPushBridgeSendOmitsBlankTargetAndBot(t *testing.T) {
+	received := make(chan map[string]any, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode payload: %v", err)
+		}
+		received <- payload
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"confirmed","sent":true}`))
+	}))
+	defer server.Close()
+
+	raw, err := json.Marshal(map[string]any{
+		"url":    server.URL + "/api/dsh-im-push/send",
+		"secret": "bridge-shared-secret-123",
+		"target": "   ",
+		"bot":    " ",
+	})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if err := ValidateConfig(model.ChannelTypeIMPushBridge, raw); err != nil {
+		t.Fatalf("ValidateConfig() error = %v", err)
+	}
+	if err := testIMPushBridgeSender(t).Send(context.Background(), raw, Message{Title: "x", Content: "y"}); err != nil {
+		t.Fatalf("Send() error = %v", err)
+	}
+
+	select {
+	case payload := <-received:
+		if payload["text"] != "x\ny" || len(payload) != 1 {
+			t.Errorf("payload = %v, want only text", payload)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("im push bridge was not called")
+	}
+}
+
+func TestIMPushBridgeTargetBotValidation(t *testing.T) {
+	tests := []struct {
+		name        string
+		target      string
+		bot         string
+		wantErr     bool
+		errContains string
+	}{
+		{name: "target unicode at limit", target: strings.Repeat("聊", maxIMPushBridgeTargetChars)},
+		{name: "target too long", target: strings.Repeat("a", maxIMPushBridgeTargetChars+1), wantErr: true, errContains: "target must be at most 256 characters"},
+		{name: "bot too long", bot: strings.Repeat("b", maxIMPushBridgeTargetChars+1), wantErr: true, errContains: "bot must be at most 256 characters"},
+		{name: "target control character", target: "tgt\n1", wantErr: true, errContains: "target must not contain control characters"},
+		{name: "bot control character", bot: "wechat\x00pf", wantErr: true, errContains: "bot must not contain control characters"},
+		{name: "target only", target: "tgt_1"},
+		{name: "bot only", bot: "wechat-pf"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := map[string]any{
+				"url":    "https://example.com/send",
+				"secret": "0123456789abcdef",
+			}
+			if test.target != "" {
+				cfg["target"] = test.target
+			}
+			if test.bot != "" {
+				cfg["bot"] = test.bot
+			}
+			raw, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatalf("marshal config: %v", err)
+			}
+			err = ValidateConfig(model.ChannelTypeIMPushBridge, raw)
+			if (err != nil) != test.wantErr {
+				t.Fatalf("ValidateConfig() error = %v, wantErr %v", err, test.wantErr)
+			}
+			if test.errContains != "" && !strings.Contains(err.Error(), test.errContains) {
+				t.Fatalf("ValidateConfig() error = %v, want containing %q", err, test.errContains)
+			}
+		})
+	}
+}
+
 func TestIMPushBridgeSendFailureStatus(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":{"code":"im-unavailable"}}`, http.StatusServiceUnavailable)
