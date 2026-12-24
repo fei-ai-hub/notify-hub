@@ -686,8 +686,12 @@
       }
       case 'log':
         return `level=${cfg.level || 'info'}`;
-      case 'im_push_bridge':
-        return cfg.url || '未设置推送桥 URL';
+      case 'im_push_bridge': {
+        const parts = [cfg.url || '未设置推送桥 URL'];
+        if (cfg.target) parts.push(`target=${cfg.target}`);
+        if (cfg.bot) parts.push(`bot=${cfg.bot}`);
+        return parts.join(' · ');
+      }
       default:
         return '—';
     }
@@ -2009,6 +2013,18 @@
         </div>
         <div class="form-row">
           <div class="field">
+            <label for="channel-im-push-target">目标会话 target（可选）</label>
+            <input id="channel-im-push-target" type="text" maxlength="256" value="${esc(cfg.target || '')}" placeholder="tgt_xxx 或 botId/tgt_xxx">
+            <p class="hint">多个会话时需要填写；可从 DSH <code>/api/dsh-im-push/chats</code> 获取。留空时由上游在唯一会话下自动选择。</p>
+          </div>
+          <div class="field">
+            <label for="channel-im-push-bot">机器人 bot（可选）</label>
+            <input id="channel-im-push-bot" type="text" maxlength="256" value="${esc(cfg.bot || '')}" placeholder="wechat-pf">
+            <p class="hint">用于同名 target 去歧义，与 target 一起发送给上游。</p>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="field">
             <label for="channel-im-push-secret">推送密钥</label>
             <input id="channel-im-push-secret" type="password" value="" autocomplete="new-password" placeholder="${isEdit && hasSecret ? '留空保留原密钥' : '至少 16 个字符'}" ${isEdit ? '' : 'required'}>
             <p class="hint">${isEdit && hasSecret ? '密钥只写不显示，留空会保留原密钥；输入新值会替换。' : '通过 x-push-secret 请求头发送，长度至少 16 个字符。'}</p>
@@ -2153,8 +2169,12 @@
       if (!Number.isInteger(timeout) || timeout < 1 || timeout > 120) {
         throw new Error('IM 推送桥超时必须是 1-120 的整数');
       }
+      const target = valueOf('channel-im-push-target').trim();
+      const bot = valueOf('channel-im-push-bot').trim();
       const config = { url, timeout_seconds: timeout };
       if (secret) config.secret = secret;
+      if (target) config.target = target;
+      if (bot) config.bot = bot;
       return config;
     }
     throw new Error('不支持的渠道类型');
