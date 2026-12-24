@@ -97,6 +97,10 @@ async function goNav(route, waitSelector) {
   await page.locator(waitSelector).first().waitFor({ state: 'visible' });
 }
 
+async function waitForNotificationsLoaded() {
+  await page.waitForFunction(() => !document.body.innerText.includes('正在加载通知记录'));
+}
+
 async function downloadText(trigger) {
   const downloadPromise = page.waitForEvent('download');
   await trigger.click();
@@ -587,6 +591,7 @@ try {
   await page.locator('#detail-modal-title').waitFor({ state: 'detached' });
 
   await page.locator('button[data-action="reset-filters"]').click();
+  await waitForNotificationsLoaded();
   await page.waitForFunction(() => document.getElementById('filter-q')?.value === '');
   assert.equal(await page.inputValue('#filter-route'), '');
   await page.fill('#filter-q', routeFailedKeyword);
@@ -607,6 +612,7 @@ try {
   assert.ok((await routeFailedRow.textContent()).includes(route2Name));
 
   await page.locator('button[data-action="reset-filters"]').click();
+  await waitForNotificationsLoaded();
   await page.waitForFunction(() => document.getElementById('filter-q')?.value === '');
   const now = new Date();
   const validFrom = localDateTimeInput(new Date(now.getTime() - 60 * 60 * 1000));
@@ -726,6 +732,7 @@ try {
   await notificationRow().waitFor({ state: 'detached' });
 
   await page.locator('button[data-action="reset-filters"]').click();
+  await waitForNotificationsLoaded();
   await page.waitForFunction(() => document.getElementById('filter-q')?.value === '');
   assert.equal(await page.inputValue('#filter-channel'), '');
   assert.equal(await page.inputValue('#filter-delivery-status'), '');
