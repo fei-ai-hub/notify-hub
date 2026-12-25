@@ -1,0 +1,22 @@
+name: bot-automerge
+run-name: bot-automerge ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+
+on:
+  workflow_run:
+    workflows: ["ci"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  automerge:
+    uses: fei-ai-hub/.github/.github/workflows/bot-automerge.yml@main
+    with:
+      review_bot_app_id: ${{ vars.REVIEW_BOT_APP_ID }}
+      required_jobs: test,e2e,browser-e2e
+    secrets:
+      REVIEW_BOT_PRIVATE_KEY: ${{ secrets.REVIEW_BOT_PRIVATE_KEY }}
