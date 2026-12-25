@@ -37,7 +37,7 @@ make test-e2e-build # 从当前源码构建后运行 E2E
 - PR 必须通过必需检查 `test`、`e2e`、`browser-e2e`，基于最新 `main` 并取得 1 次人工 Approve；仓库只允许 Rebase and merge。
 - Agent 不得自行批准或合并 PR，除非用户明确授权并符合分支保护规则；普通 PR 合并且 CI 通过只运行 `main` CI，不创建 tag、GitHub Release 或镜像。
 - 只有特殊发布 PR 被合并且合并提交的 `main` CI 成功后，才允许进入自动打 tag 和发布流程。发布 PR 必须同时满足：带 `release` 标签、分支为 `release/vX.Y.Z`、标题为 `chore(release): vX.Y.Z`，且更新全部版本声明（至少包括 `compose.dev.yaml`）。
-- 版本号修改统一由手动触发的 `.github/workflows/bump-version.yml` 完成：`gh workflow run bump-version.yml --ref main -f version=vX.Y.Z`。workflow 调用 `scripts/bump_version.py` 更新全部当前版本声明并通过 `scripts/check_release_version.py` 校验，使用最小权限 GitHub App 创建 `release/vX.Y.Z` 分支和带 `release` 标签、标题为 `chore(release): vX.Y.Z` 的发布 PR；不会自动 Approve、合并或打 tag。仓库 Actions Secrets 需配置 `RELEASE_BOT_APP_ID`、`RELEASE_BOT_PRIVATE_KEY`（私钥不得写入仓库或日志）。
+- 版本号修改统一由手动触发的 `.github/workflows/bump-version.yml` 完成：`gh workflow run bump-version.yml --ref main -f version=vX.Y.Z`。workflow 调用 `scripts/bump_version.py` 更新全部当前版本声明并通过 `scripts/check_release_version.py` 校验，使用组织级发布 Bot `fei-ai-hub-release-bot` 创建 `release/vX.Y.Z` 分支和带 `release` 标签、标题为 `chore(release): vX.Y.Z` 的发布 PR；不会自动 Approve、合并或打 tag。组织 Actions 需配置 Variable `RELEASE_BOT_APP_ID` 与 Secret `RELEASE_BOT_PRIVATE_KEY`（私钥不得写入仓库或日志），并授权给使用发布流程的仓库。
 - `.github/workflows/auto-tag.yml` 只在 `main` push 修改 `compose.dev.yaml`（版本声明文件）时触发；普通 PR 合并不修改该文件，因此不会产生 auto-tag run/skipped run。发布 PR 仅在收到用户/维护者明确发布指令后创建和合并；普通 PR/普通 push 不满足发布 PR 元数据校验时必须失败且不创建 tag。
 
 ## 部署红线
