@@ -223,7 +223,7 @@ curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
   gh workflow run bump-version.yml --ref main -f version=vX.Y.Z
   ```
 
-  workflow 调用 `scripts/bump_version.py` 原子更新所有当前版本声明并通过 `scripts/check_release_version.py` 校验，再通过最小权限 GitHub App 创建 `release/vX.Y.Z` 分支和发布 PR 并添加 `release` 标签；它不会自动 Approve、合并或创建 tag。仓库 Actions Secrets 需配置 `RELEASE_BOT_APP_ID`、`RELEASE_BOT_PRIVATE_KEY`（GitHub App 需具备 contents、pull_requests、issues 写权限；私钥仅保存在 Actions Secrets，不写入仓库、日志或对话）。
+  workflow 调用 `scripts/bump_version.py` 原子更新所有当前版本声明并通过 `scripts/check_release_version.py` 校验，再通过组织级最小权限发布 Bot `fei-ai-hub-release-bot` 创建 `release/vX.Y.Z` 分支和发布 PR，并由 workflow 的 `GITHUB_TOKEN` 添加 `release` 标签；它不会自动 Approve、合并或创建 tag。组织 Actions 需配置 Variable `RELEASE_BOT_APP_ID`、Secret `RELEASE_BOT_PRIVATE_KEY`（App 具备 contents、pull_requests 写权限与 metadata 只读权限；私钥仅保存在组织级 Actions Secret 并授权给发布仓库，不写入仓库、日志或对话）。
 - 只有特殊发布 PR 合并后修改 `compose.dev.yaml` 的 `main` push 才触发 `.github/workflows/auto-tag.yml`；普通 PR 合并不修改该文件，不会产生 auto-tag 运行。`auto-tag` 通过 GitHub API 解析该提交对应的已合并 PR，校验 `release` 标签、`release/vX.Y.Z` 分支、`chore(release): vX.Y.Z` 标题、同仓库、已合并、版本声明一致，并等待该提交 `ci.yml` push 运行中 `test`/`e2e`/`browser-e2e` 全部成功（最长 30 分钟），随后创建 annotated tag `vX.Y.Z` 并显式触发 `release` workflow（`workflow_dispatch --ref vX.Y.Z`）。普通 PR/普通 push 不满足发布 PR 元数据校验时失败且不创建 tag。
 - `release` workflow 校验 tag 存在且为稳定版 annotated tag、指向 `main` 提交、仓库版本声明与 tag 一致、该提交 `ci.yml` push 运行中 `test`/`e2e`/`browser-e2e` 全部成功（未完成时最多等待 30 分钟），通过后才允许创建 Release 和发布镜像；仅校验 tag 存在不够，手动创建 Release 不构成发布依据。修改发布 workflow 时，先合并且确认默认分支 CI 通过，再发布下一个版本。
 - 版本号必须与 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose*.yaml`、`docs/operations.md`、镜像 tag 和 Release notes 保持一致，并由 `scripts/check_release_version.py` 在发布前复核；不要只改部分声明或改写历史版本记录。
@@ -273,7 +273,7 @@ curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
 
 > **仓库管理员可选的额外加固**：
 > - 在 Settings → Branches 配置 `main` 分支保护：禁止直接 push、force push 和删除；要求 PR 通过 `test`、`e2e`、`browser-e2e` 检查并获得至少 1 次人工 Approve，只允许 Rebase and merge。
-> - 在 Settings → Secrets and variables → Actions 配置 `RELEASE_BOT_APP_ID`、`RELEASE_BOT_PRIVATE_KEY` 供 `bump-version` workflow 使用最小权限 GitHub App 创建发布分支和 PR。
+> - 在组织 Settings → Secrets and variables → Actions 配置 Variable `RELEASE_BOT_APP_ID`、Secret `RELEASE_BOT_PRIVATE_KEY` 并授权发布仓库，供 `bump-version` workflow 使用最小权限发布 Bot `fei-ai-hub-release-bot` 创建发布分支和 PR。
 > - 在 Settings → Environments 配置 `release` 环境的 Required reviewers；workflow 首次运行若环境不存在会自动创建同名无保护规则环境。配置后 `release` job 需人工批准才会创建 Release 和发布镜像。
 > - 在 Settings → Rules 配置 `v*` tag 规则限制创建/更新/删除、禁止绕过；GitHub 原生规则集不能强制 tag 创建前运行 CI，发布门禁由 tag 驱动的 `release` workflow 完成。
 
@@ -282,7 +282,7 @@ curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
 | 现象 | 排查 |
 | --- | --- |
 | `docker compose pull` 返回 401/403 | 检查 GHCR 包可见性和部署节点登录凭据；不要改为本地构建 |
-| `bump-version` workflow 失败 | 确认从 `main` 触发、版本为稳定 `vX.Y.Z` 且大于当前 `Makefile` 版本、tag/Release/`release/vX.Y.Z` 分支与同名开放 PR 均不存在；确认 Actions Secrets 已配置 `RELEASE_BOT_APP_ID`、`RELEASE_BOT_PRIVATE_KEY` 且 GitHub App 具有所需最小写权限 |
+| `bump-version` workflow 失败 | 确认从 `main` 触发、版本为稳定 `vX.Y.Z` 且大于当前 `Makefile` 版本、tag/Release/`release/vX.Y.Z` 分支与同名开放 PR 均不存在；确认组织 Actions Variable `RELEASE_BOT_APP_ID`、Secret `RELEASE_BOT_PRIVATE_KEY` 已配置并授权当前仓库，且 `fei-ai-hub-release-bot` 具有所需最小写权限 |
 | 发布 PR 校验失败 | 发布 PR 必须同仓库、目标 `main`、分支 `release/vX.Y.Z`、标题 `chore(release): vX.Y.Z`、带 `release` 标签，且 `scripts/check_release_version.py --version vX.Y.Z` 通过；在 PR 上补充/修正 `release` 标签后重新触发 CI |
 | `auto-tag` 失败或没有触发 | 确认特殊发布 PR 已合并且修改了 `compose.dev.yaml`（`auto-tag` 仅在该路径 `main` push 时触发），查看日志中发布 PR 元数据、版本声明和 `main` CI 门禁结果；普通 PR 合并不修改该文件不会触发，触发但不满足发布 PR 校验时必须失败且不创建 tag。确认合并提交 `main` CI 的 `test`/`e2e`/`browser-e2e` 已成功 |
 | tag 不存在或发布未触发 | 正常由 `auto-tag` 在发布 PR 合并和 `main` CI 通过后创建 annotated tag `vX.Y.Z` 并触发 `release` workflow；自动流程失败时，在发布 PR 已合并且该合并提交 `main` CI 通过后由维护者执行 `git tag -a vX.Y.Z -m "notify-hub vX.Y.Z" <merged-commit-sha> && git push origin vX.Y.Z` 并运行 `gh workflow run release.yml --ref vX.Y.Z`。GitHub Release 页面自动创建的轻量 tag 会被 `release` workflow 拒绝 |
