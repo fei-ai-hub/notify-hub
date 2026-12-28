@@ -64,6 +64,16 @@ func RedactConfig(channelType model.ChannelType, raw json.RawMessage) json.RawMe
 		}
 		return marshalConfigObject(obj)
 
+	case model.ChannelTypeBark:
+		obj, err := decodeConfigObject(raw)
+		if err != nil {
+			return json.RawMessage(`{}`)
+		}
+		if _, ok := obj["device_key"]; ok {
+			obj["device_key"] = json.RawMessage(`"` + RedactedValue + `"`)
+		}
+		return marshalConfigObject(obj)
+
 	default:
 		return json.RawMessage(`{}`)
 	}
@@ -147,33 +157,40 @@ func MergeRedactedConfig(channelType model.ChannelType, existing, patch json.Raw
 		return append(json.RawMessage(nil), patch...), nil
 
 	case model.ChannelTypeIMPushBridge:
-		oldObj, err := decodeConfigObject(existing)
-		if err != nil {
-			return nil, fmt.Errorf("invalid existing im_push_bridge config: %w", err)
-		}
-		newObj, err := decodeConfigObject(patch)
-		if err != nil {
-			return nil, fmt.Errorf("invalid im_push_bridge config: %w", err)
-		}
-		rawSecret, hasSecret := newObj["secret"]
-		if !hasSecret {
-			if oldSecret, ok := oldObj["secret"]; ok {
-				newObj["secret"] = oldSecret
-			}
-			return marshalConfigObject(newObj), nil
-		}
-		if isRedacted(rawSecret) {
-			oldSecret, ok := oldObj["secret"]
-			if !ok {
-				return nil, fmt.Errorf("secret is write-only and has no existing value")
-			}
-			newObj["secret"] = oldSecret
-		}
-		return marshalConfigObject(newObj), nil
+		return mergeRedactedWriteOnly(existing, patch, "secret", "im_push_bridge")
+
+	case model.ChannelTypeBark:
+		return mergeRedactedWriteOnly(existing, patch, "device_key", "bark")
 
 	default:
 		return nil, fmt.Errorf("unsupported channel type %q", channelType)
 	}
+}
+
+func mergeRedactedWriteOnly(existing, patch json.RawMessage, field, channelType string) (json.RawMessage, error) {
+	oldObj, err := decodeConfigObject(existing)
+	if err != nil {
+		return nil, fmt.Errorf("invalid existing %s config: %w", channelType, err)
+	}
+	newObj, err := decodeConfigObject(patch)
+	if err != nil {
+		return nil, fmt.Errorf("invalid %s config: %w", channelType, err)
+	}
+	rawValue, hasValue := newObj[field]
+	if !hasValue {
+		if oldValue, ok := oldObj[field]; ok {
+			newObj[field] = oldValue
+		}
+		return marshalConfigObject(newObj), nil
+	}
+	if isRedacted(rawValue) {
+		oldValue, ok := oldObj[field]
+		if !ok {
+			return nil, fmt.Errorf("%s is write-only and has no existing value", field)
+		}
+		newObj[field] = oldValue
+	}
+	return marshalConfigObject(newObj), nil
 }
 
 func decodeConfigObject(raw json.RawMessage) (map[string]json.RawMessage, error) {

@@ -34,6 +34,11 @@ func TestValidateConfigRejectsUnknownAndTrailingFields(t *testing.T) {
 			raw:         `{"url":"https://example.com/send","secret":"0123456789abcdef","unknown":true}`,
 		},
 		{
+			name:        "bark unknown field",
+			channelType: model.ChannelTypeBark,
+			raw:         `{"url":"https://bark.example.com","device_key":"example-key","unknown":true}`,
+		},
+		{
 			name:        "trailing JSON value",
 			channelType: model.ChannelTypeLog,
 			raw:         `{"level":"info"} {}`,

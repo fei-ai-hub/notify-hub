@@ -209,3 +209,75 @@ func TestMergeRedactedConfigIMPushBridgeSecret(t *testing.T) {
 		}
 	})
 }
+
+func TestRedactConfigBark(t *testing.T) {
+	raw := json.RawMessage(`{"url":"https://bark.example.com","device_key":"example-device-key","timeout_seconds":5}`)
+	redacted := RedactConfig(model.ChannelTypeBark, raw)
+
+	var cfg map[string]any
+	if err := json.Unmarshal(redacted, &cfg); err != nil {
+		t.Fatalf("decode redacted config: %v", err)
+	}
+	if cfg["device_key"] != RedactedValue {
+		t.Fatalf("device_key = %v, want %q", cfg["device_key"], RedactedValue)
+	}
+	if cfg["url"] != "https://bark.example.com" {
+		t.Fatalf("url = %v", cfg["url"])
+	}
+}
+
+func TestMergeRedactedConfigBark(t *testing.T) {
+	existing := json.RawMessage(`{"url":"https://bark.example.com","device_key":"example-device-key","timeout_seconds":5}`)
+
+	t.Run("redacted marker keeps old device key", func(t *testing.T) {
+		patch := json.RawMessage(`{"url":"https://bark.example.com","device_key":"***","timeout_seconds":8}`)
+		merged, err := MergeRedactedConfig(model.ChannelTypeBark, existing, patch)
+		if err != nil {
+			t.Fatalf("merge: %v", err)
+		}
+		cfg, err := parseBarkConfig(merged)
+		if err != nil {
+			t.Fatalf("parse merged config: %v", err)
+		}
+		if cfg.DeviceKey != "example-device-key" || cfg.TimeoutSeconds != 8 {
+			t.Fatalf("merged config = key %q timeout %d", cfg.DeviceKey, cfg.TimeoutSeconds)
+		}
+	})
+
+	t.Run("omitted device key keeps old key", func(t *testing.T) {
+		patch := json.RawMessage(`{"url":"https://bark.example.com","timeout_seconds":5}`)
+		merged, err := MergeRedactedConfig(model.ChannelTypeBark, existing, patch)
+		if err != nil {
+			t.Fatalf("merge: %v", err)
+		}
+		cfg, err := parseBarkConfig(merged)
+		if err != nil {
+			t.Fatalf("parse merged config: %v", err)
+		}
+		if cfg.DeviceKey != "example-device-key" {
+			t.Fatalf("device_key = %q, want old key", cfg.DeviceKey)
+		}
+	})
+
+	t.Run("new device key replaces old key", func(t *testing.T) {
+		patch := json.RawMessage(`{"url":"https://bark.example.com","device_key":"new-example-key"}`)
+		merged, err := MergeRedactedConfig(model.ChannelTypeBark, existing, patch)
+		if err != nil {
+			t.Fatalf("merge: %v", err)
+		}
+		cfg, err := parseBarkConfig(merged)
+		if err != nil {
+			t.Fatalf("parse merged config: %v", err)
+		}
+		if cfg.DeviceKey != "new-example-key" {
+			t.Fatalf("device_key = %q, want new key", cfg.DeviceKey)
+		}
+	})
+
+	t.Run("redacted marker without old value fails", func(t *testing.T) {
+		_, err := MergeRedactedConfig(model.ChannelTypeBark, json.RawMessage(`{"url":"https://bark.example.com"}`), json.RawMessage(`{"device_key":"***"}`))
+		if err == nil {
+			t.Fatal("expected error")
+		}
+	})
+}
