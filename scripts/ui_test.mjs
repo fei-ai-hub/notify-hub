@@ -28,6 +28,9 @@ const suffix = `${Date.now()}-${Math.floor(Math.random() * 10000)}`;
 const channelName = `browser-log-${suffix}`;
 const imPushChannelName = `browser-im-push-${suffix}`;
 const imPushURL = 'https://bridge.example.com/api/dsh-im-push/send';
+const barkChannelName = `browser-bark-${suffix}`;
+const barkURL = 'https://bark.example.com';
+const barkDeviceKey = 'example-bark-device-key';
 const appName = `浏览器应用-${suffix}`;
 const routeName = `告警路由-${suffix}`;
 const routeNameEdited = `${routeName}-已编辑`;
@@ -291,6 +294,52 @@ try {
   assert.ok(clearedSummary.includes('alias=wechat-ops'));
   assert.ok(!clearedSummary.includes('target='));
   assert.ok(!clearedSummary.includes('bot='));
+
+  // 2.2. Bark channel: server URL and write-only device key; edit leaves key blank to preserve it.
+  await page.locator('button[data-action="new-channel"]').click();
+  await page.locator('#channel-modal-title').waitFor({ state: 'visible' });
+  await page.fill('#channel-name', barkChannelName);
+  await page.selectOption('#channel-type', 'bark');
+  await page.locator('#channel-bark-url').waitFor({ state: 'visible' });
+  await page.fill('#channel-bark-url', barkURL);
+  await page.fill('#channel-bark-device-key', barkDeviceKey);
+  await page.fill('#channel-bark-timeout', '7');
+  const barkResponse = await submitAndWait('form[data-form="channel"]', 'POST', '/api/v1/channels', 201);
+  const barkChannel = await barkResponse.json();
+  assert.equal(barkChannel.type, 'bark');
+  assert.equal(barkChannel.config.url, barkURL);
+  assert.equal(barkChannel.config.device_key, '***', 'device key must be redacted in channel response');
+  assert.equal(barkChannel.config.timeout_seconds, 7);
+  assert.equal(JSON.stringify(barkChannel).includes(barkDeviceKey), false, 'channel response must not expose device key');
+  await page.locator('#channel-modal-title').waitFor({ state: 'detached' });
+  const barkRow = () => page.locator('.table-card .data-table tbody tr', { hasText: barkChannelName });
+  await barkRow().waitFor({ state: 'visible' });
+  assert.match(await barkRow().textContent(), /Bark/);
+  const barkSummary = await barkRow().locator('.config-summary').textContent();
+  assert.ok(barkSummary.includes(barkURL), 'Bark summary must show server URL');
+  assert.ok(barkSummary.includes('device_key=***'), 'Bark summary must mask device key');
+  assert.ok(!barkSummary.includes(barkDeviceKey), 'Bark summary must not expose device key');
+
+  await barkRow().locator('button[data-action="edit-channel"]').click();
+  await page.locator('#channel-modal-title').waitFor({ state: 'visible' });
+  assert.equal(await page.inputValue('#channel-bark-device-key'), '', 'edit must not echo device key');
+  assert.match(await page.locator('#channel-bark-device-key').getAttribute('placeholder'), /留空保留原密钥/);
+  assert.equal(await page.inputValue('#channel-bark-url'), barkURL);
+  assert.equal(await page.inputValue('#channel-bark-timeout'), '7');
+  await page.fill('#channel-bark-timeout', '9');
+  const barkPatchResponse = await submitAndWait(
+    'form[data-form="channel"]',
+    'PATCH',
+    `/api/v1/channels/${barkChannel.id}`,
+    200,
+  );
+  const barkPatched = await barkPatchResponse.json();
+  assert.equal(barkPatched.config.url, barkURL);
+  assert.equal(barkPatched.config.device_key, '***');
+  assert.equal(barkPatched.config.timeout_seconds, 9);
+  await page.locator('#channel-modal-title').waitFor({ state: 'detached' });
+  await barkRow().locator('.config-summary', { hasText: 'device_key=***' }).waitFor({ state: 'visible' });
+  assert.ok((await barkRow().locator('.config-summary').textContent()).includes(barkURL));
 
   // 3. Applications: create an app, task routes, route-bound send keys,
   // rotation/rebinding, skipped route sends, and app enable/disable.
