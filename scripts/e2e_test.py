@@ -121,6 +121,37 @@ class IMPushBridgeHandler(BaseHTTPRequestHandler):
         pass
 
 
+class BarkHandler(BaseHTTPRequestHandler):
+    server_version = "notify-hub-e2e-bark"
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length)
+        record = {
+            "method": self.command,
+            "path": self.path,
+            "headers": {name.lower(): value for name, value in self.headers.items()},
+            "body": body.decode("utf-8", "replace"),
+        }
+        with open(self.server.log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+        if self.path == "/push":
+            status = 200
+            payload = b'{"code":200,"message":"success","timestamp":1766932800}'
+        else:
+            status = 404
+            payload = b'{"code":404,"message":"not found"}'
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, _format, *args):
+        pass
+
+
 def smtp_address(command):
     start = command.find(b"<")
     end = command.find(b">", start + 1)
@@ -192,6 +223,10 @@ class Mocks:
         self.im_push_httpd.log_path = str(self.log_dir / "im_push.jsonl")
         self.im_push_httpd.secret = IM_PUSH_SECRET
 
+        self.bark_httpd = ThreadingHTTPServer(("0.0.0.0", 0), BarkHandler)
+        self.bark_httpd.daemon_threads = True
+        self.bark_httpd.log_path = str(self.log_dir / "bark.jsonl")
+
         self.smtpd = ThreadingTCPServer(("0.0.0.0", 0), SMTPHandler)
         self.smtpd.daemon_threads = True
         self.smtpd.allow_reuse_address = True
@@ -208,17 +243,21 @@ class Mocks:
         return self.im_push_httpd.server_address[1]
 
     @property
+    def bark_port(self):
+        return self.bark_httpd.server_address[1]
+
+    @property
     def smtp_port(self):
         return self.smtpd.server_address[1]
 
     def start(self):
-        for server in (self.httpd, self.im_push_httpd, self.smtpd):
+        for server in (self.httpd, self.im_push_httpd, self.bark_httpd, self.smtpd):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             self.threads.append(thread)
 
     def stop(self):
-        for server in (self.httpd, self.im_push_httpd, self.smtpd):
+        for server in (self.httpd, self.im_push_httpd, self.bark_httpd, self.smtpd):
             server.shutdown()
             server.server_close()
 
@@ -750,6 +789,54 @@ class Suite:
             f"{status} {body}",
         )
 
+        bark_device_key = f"e2e-bark-device-key-{self.suffix}"
+        status, _, _ = self.create_channel(
+            f"bad-bark-{self.suffix}",
+            "bark",
+            {"url": f"http://{mock_host}:{self.mocks.bark_port}", "device_key": ""},
+        )
+        self.check("Bark 缺少设备密钥返回 400", status == 400, str(status))
+
+        status, _, body = self.create_channel(
+            f"bark-{self.suffix}",
+            "bark",
+            {
+                "url": f"http://{mock_host}:{self.mocks.bark_port}",
+                "device_key": bark_device_key,
+                "timeout_seconds": 5,
+            },
+        )
+        self.check(
+            "创建 Bark 渠道返回 201 且隐藏设备密钥",
+            status == 201
+            and body.get("type") == "bark"
+            and body.get("config", {}).get("url") == f"http://{mock_host}:{self.mocks.bark_port}"
+            and body.get("config", {}).get("device_key") == "***"
+            and body.get("config", {}).get("timeout_seconds") == 5
+            and bark_device_key not in json.dumps(body, ensure_ascii=False),
+            f"{status} {body}",
+        )
+        bark_id = body.get("id") if isinstance(body, dict) else None
+
+        status, _, body = self.client.request(
+            "PATCH",
+            f"/api/v1/channels/{bark_id}",
+            {
+                "config": {
+                    "url": f"http://{mock_host}:{self.mocks.bark_port}",
+                    "timeout_seconds": 6,
+                }
+            },
+        )
+        self.check(
+            "Bark 更新省略 device_key 保留旧密钥",
+            status == 200
+            and body.get("config", {}).get("device_key") == "***"
+            and body.get("config", {}).get("timeout_seconds") == 6
+            and bark_device_key not in json.dumps(body, ensure_ascii=False),
+            f"{status} {body}",
+        )
+
         status, _, body = self.client.request(
             "DELETE", f"/api/v1/senders/{email_sender_id}"
         )
@@ -881,6 +968,63 @@ class Suite:
                 "IM 推送桥载荷仅包含标题与正文文本",
                 bridge_payload == {"text": f"{bridge_title}\n{bridge_content}"},
                 f"{bridge_payload}",
+            )
+
+        # 3.2 Bark delivery: PATCH preserved device_key; body only has basic fields.
+        bark_title = f"Bark 推送-{self.suffix}"
+        bark_content = "通过 Bark 发送的测试内容"
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/notifications",
+            {
+                "title": bark_title,
+                "content": bark_content,
+                "severity": "warning",
+                "metadata": {"source": "e2e-bark"},
+                "channels": [bark_id],
+            },
+        )
+        bark_deliveries = body.get("deliveries", []) if isinstance(body, dict) else []
+        self.check(
+            "Bark 通知投递成功且快照隐藏设备密钥",
+            status == 201
+            and body.get("status") == "success"
+            and len(bark_deliveries) == 1
+            and bark_deliveries[0].get("channel_type") == "bark"
+            and bark_deliveries[0].get("status") == "success"
+            and bark_deliveries[0].get("channel_config", {}).get("device_key") == "***"
+            and bark_device_key not in json.dumps(body, ensure_ascii=False),
+            f"{status} {body}",
+        )
+        bark_records = read_jsonl(self.mock_dir / "bark.jsonl")
+        self.check(
+            "Mock Bark 收到 1 次请求",
+            len(bark_records) == 1,
+            f"{bark_records}",
+        )
+        if bark_records:
+            record = bark_records[0]
+            try:
+                bark_payload = json.loads(record.get("body", "{}"))
+            except json.JSONDecodeError:
+                bark_payload = None
+            self.check(
+                "Bark 请求方法、路径与请求头正确",
+                record.get("method") == "POST"
+                and record.get("path") == "/push"
+                and record.get("headers", {}).get("content-type") == "application/json; charset=utf-8"
+                and record.get("headers", {}).get("user-agent") == "notify-hub",
+                f"{record}",
+            )
+            self.check(
+                "Bark 请求体仅包含 device_key/title/body 且保留旧密钥",
+                bark_payload
+                == {
+                    "device_key": bark_device_key,
+                    "title": bark_title,
+                    "body": bark_content,
+                },
+                f"{bark_payload}",
             )
 
         # 3.5 Send-only key permissions and idempotency payload binding.
