@@ -61,6 +61,7 @@ func NewRegistryWithPolicy(logger *slog.Logger, webhookAllowedHosts []string) (*
 			model.ChannelTypeEmail:        &EmailSender{},
 			model.ChannelTypeLog:          &LogSender{Logger: logger},
 			model.ChannelTypeIMPushBridge: &IMPushBridgeSender{policy: policy},
+			model.ChannelTypeBark:         &BarkSender{policy: policy},
 		},
 		webhookPolicy: policy,
 	}, nil
@@ -97,6 +98,15 @@ func (r *Registry) ValidateConfig(channelType model.ChannelType, raw json.RawMes
 			return fmt.Errorf("im_push_bridge config: %w", err)
 		}
 		return nil
+	case model.ChannelTypeBark:
+		cfg, err := parseBarkConfig(raw)
+		if err != nil {
+			return err
+		}
+		if err := r.webhookPolicy.validateHost(cfg.hostname); err != nil {
+			return fmt.Errorf("bark config: %w", err)
+		}
+		return nil
 	default:
 		return nil
 	}
@@ -119,6 +129,9 @@ func ValidateConfig(channelType model.ChannelType, raw json.RawMessage) error {
 		return err
 	case model.ChannelTypeIMPushBridge:
 		_, err := parseIMPushBridgeConfig(raw)
+		return err
+	case model.ChannelTypeBark:
+		_, err := parseBarkConfig(raw)
 		return err
 	default:
 		return fmt.Errorf("unsupported channel type %q", channelType)
