@@ -47,7 +47,7 @@ image: ghcr.io/fei-ai-hub/notify-hub:v0.12.0
 
 ### 渠道配置加密密钥
 
-`NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE` 必须是 32 字节密钥（64 位十六进制或 base64），用于 AES-256-GCM 加密 SQLite 中的渠道配置（包括 SMTP 密码、Webhook 鉴权头、IM 推送桥密钥）。
+`NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE` 必须是 32 字节密钥（64 位十六进制或 base64），用于 AES-256-GCM 加密 SQLite 中的渠道配置（包括 SMTP 密码、Webhook 鉴权头、IM 推送桥密钥、Bark 设备密钥）。
 
 ```dotenv
 # 生成：openssl rand -hex 32
@@ -68,11 +68,12 @@ NOTIFY_SECRET_KEY=<64 位十六进制密钥>
 - 升级时旧版本内联 SMTP 的邮件渠道会自动迁移：创建共享发信配置（相同配置去重），原渠道保留 ID/名称并改为引用该发信配置；旧明文和旧配置在迁移清理阶段清除。
 - 发信配置密码使用 AES-256-GCM 加密保存，API 响应隐藏为 `***`；修改发信配置立即影响所有引用渠道，仍被引用的发信配置禁止删除。
 
-### Webhook 与 IM 推送桥出站策略
+### Webhook、IM 推送桥与 Bark 出站策略
 
-- Webhook 与 IM 推送桥共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 出站白名单（精确主机、`*.example.com`、IP 或 CIDR，逗号分隔）；未配置时只允许公网目标，私网、CGNAT、回环、链路本地和其他保留地址在配置校验及拨号阶段都会被拒绝。
-- IM 推送桥 `secret` 以 AES-256-GCM 加密落库，API 响应显示为 `***`，PATCH 省略或回传 `***` 保留旧密钥。推送桥不跟随重定向，避免鉴权头泄露。
+- Webhook、IM 推送桥与 Bark 共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 出站白名单（精确主机、`*.example.com`、IP 或 CIDR，逗号分隔）；未配置时只允许公网目标，私网、CGNAT、回环、链路本地和其他保留地址在配置校验及拨号阶段都会被拒绝。
+- IM 推送桥 `secret` 与 Bark `device_key` 以 AES-256-GCM 加密落库，API 响应显示为 `***`，PATCH 省略或回传 `***` 保留旧密钥。Bark 渠道首版只支持服务地址、设备密钥和超时，向 `/push` 发送标题和正文；两者都不跟随重定向，避免鉴权信息泄露。
 - 若 IM 推送桥运行在本机或内网，例如 `http://bridge.internal.example/api/dsh-im-push/send`，除把对应主机/IP 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 外，还需确认容器能访问该地址；推荐在渠道配置中填写可选 `alias`（上游 DSH Plugins 中配置的别名，可从 `GET /api/dsh-im-push/chats` 返回的 `aliases` 查看），通常无需填写高级覆盖项 `target` / `bot`，必要时仅对可信内网开启 `allowRemote`。
+- 若 Bark 服务运行在公网并配置了受限白名单（例如白名单仅包含部分内网主机），需要把 Bark 主机加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`；服务位于内网时还需确认容器网络可达；不要把真实设备密钥写入文档或日志。
 
 ### 管理员密钥管理
 
@@ -309,11 +310,13 @@ curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
 | 容器无法写数据库 | bind mount 目录属主/权限错误；不要改成命名卷绕过 |
 | 渠道查询报解密失败 | `NOTIFY_SECRET_KEY` 与数据库加密时使用的密钥不一致；恢复原密钥，不要覆盖数据库 |
 | 升级后启动提示 `decrypt existing channel config` | 使用了错误的 `NOTIFY_SECRET_KEY`；恢复原密钥后再启动 |
-| Webhook / IM 推送桥返回私网地址被拒绝 | 如确需访问内网或本机桥，把目标主机/IP/CIDR 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`（例如本机桥使用 `127.0.0.1`），并确认容器到目标网络可达 |
+| Webhook / IM 推送桥 / Bark 返回私网地址被拒绝或 `host ... is not allowed` | 如确需访问内网、本机桥或指定公网主机，把目标主机/IP/CIDR 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`（例如本机桥使用 `127.0.0.1`），并确认容器到目标网络可达 |
 | IM 推送桥投递报 `exceeds bridge limit 4000` | 「标题 + 换行 + 正文」超过上游 4000 个 UTF-16 字符上限，缩短通知内容；该渠道失败不会截断或影响其他渠道 |
 | IM 推送桥返回 `not-configured` / `403 forbidden` | 检查上游桥配置：`secret` 至少 16 字符；跨容器/非回环来源按上游插件说明确认 `allowRemote` 与网络隔离 |
 | IM 推送桥返回 `404 alias-not-found` | 上游未找到渠道配置的 `alias`；在 DSH Plugins 的 `im-push-bridge` 中确认或添加别名，或改用高级覆盖 `target`/`bot`；可从上游 `GET /api/dsh-im-push/chats` 查看 `aliases` |
 | IM 推送桥返回 `409 chat-ambiguous` | 上游存在多个会话，优先给渠道配置 `alias`（或 `target`，必要时同时配置 `bot`）；可从上游 `GET /api/dsh-im-push/chats` 获取 `aliases`/会话标识 |
+| Bark 返回 HTTP 400 `failed to get device token` / `device key is empty` | 检查渠道 `device_key` 是否填写正确且未被截断/替换；必要时在 Bark App 中重新复制设备密钥并更新渠道（PATCH 留空或 `***` 会保留旧值） |
+| Bark 投递超时或返回非 2xx | 检查 Bark 服务地址、网络可达性和 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 白名单；错误信息最多保留 512 字节且不会输出设备密钥，可在渠道配置中调大 `timeout_seconds`（1-120） |
 | 指标 401 | `/metrics` 只接受管理员密钥或管理员会话，发送密钥无效 |
 | Web 登录提示需要修改密码 | 首次登录或通过环境变量重置了密码，先修改密码再进入管理台 |
 | 忘记 Web 登录密码 | 在 `.env` 设置新的 `NOTIFY_ADMIN_PASSWORD`（至少 12 字符）并重启容器，登录后按提示修改 |

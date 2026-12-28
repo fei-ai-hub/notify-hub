@@ -1,6 +1,6 @@
 # notify-hub
 
-统一通知网关。业务系统只需调用一个 HTTP API，即可把通知并发投递到 Webhook、SMTP 邮件、IM 推送桥或本地日志渠道，并保留完整的发送审计记录。
+统一通知网关。业务系统只需调用一个 HTTP API，即可把通知并发投递到 Webhook、SMTP 邮件、IM 推送桥、Bark 或本地日志渠道，并保留完整的发送审计记录。
 
 当前版本：`v0.12.0`。提供 HTTP API 和内置 Web 管理台（访问服务根路径 `/`），静态资源已编译进二进制，无需额外前端服务。
 
@@ -16,11 +16,11 @@
 - **密钥由管理员在控制台创建**：管理员 API 密钥默认关闭且不归属应用；发送密钥归属应用并绑定任务路由，可设置过期时间；完整密钥只在创建时显示一次，服务端只保存 SHA-256 摘要
 - **发送密钥可用渠道查询**：`GET /api/v1/send/channels` 发送密钥返回绑定路由中已启用的渠道及 `min_severity`，管理员返回全部启用渠道（不含配置）
 - **共享发信配置**：多个邮件渠道可复用同一 SMTP 发送端（主机、端口、账号、密码、发件人只保存一份），每个收件目标作为独立邮件渠道管理
-- **内置渠道**：Webhook、SMTP 邮件、IM 推送桥（DSH `im-push-bridge`）、本地日志四种
+- **内置渠道**：Webhook、SMTP 邮件、IM 推送桥（DSH `im-push-bridge`）、Bark（自建服务）、本地日志五种
 - **发送审计与检索**：通知与每个渠道的投递结果落库，支持时间范围、关键词、应用、路由、渠道、通知状态与投递状态（含 `skipped`）筛选与分页；支持 CSV/JSON 导出和单条删除；每次投递尝试保留历史记录，管理员可手动重试失败渠道（不重试跳过渠道）
-- **加密存储**：共享发信配置密码、Webhook 鉴权头、IM 推送桥密钥等敏感配置使用 AES-256-GCM 加密后写入 SQLite
+- **加密存储**：共享发信配置密码、Webhook 鉴权头、IM 推送桥密钥、Bark 设备密钥等敏感配置使用 AES-256-GCM 加密后写入 SQLite
 - **Web 管理台**：用户名密码登录、首次登录强制改密、发送通知、查看投递详情/尝试历史、手动重试失败渠道、筛选/导出/删除通知、管理应用/任务路由/发送密钥绑定与轮换/渠道/发信配置/管理员密钥
-- **安全防护**：API Key 鉴权、按凭据限流、登录与鉴权失败限流、Webhook 与 IM 推送桥 SSRF 防护（默认限制公网目标，可配置主机白名单）
+- **安全防护**：API Key 鉴权、按凭据限流、登录与鉴权失败限流、Webhook / IM 推送桥 / Bark SSRF 防护（默认限制公网目标，可配置主机白名单）
 - **可靠性与可观测性**：SQLite WAL + 崩溃恢复、结构化日志、请求 ID、Prometheus 指标、优雅停机
 - **部署友好**：固定版本 GHCR 多架构镜像，Docker Compose 部署，SQLite 数据目录 bind mount 到宿主机
 
@@ -128,6 +128,7 @@ Notification Service ──────► Channel Registry
     │                         ├── webhook
     │                         ├── email (SMTP)
     │                         ├── im_push_bridge
+    │                         ├── bark
     │                         └── log
     ▼
 SQLite
@@ -142,7 +143,7 @@ SQLite
 1. 鉴权并解析发送密钥绑定的任务路由：旧密钥未绑定路由返回 `403 route_not_configured`，路由不存在或不属于密钥所属应用返回 `403 route_unavailable`。
 2. 校验标题、内容、必填的 `severity`、metadata 和幂等键；发送密钥请求禁止出现 `channels`，管理员/Web 会话手动发送要求非空 `channels`。
 3. 带 `Idempotency-Key` 时按路由作用域检查已有通知（发送密钥为所属路由，管理员/Web 会话为空作用域；升级前旧通知兼容应用作用域）：同一作用域内容指纹一致返回已有结果（即使路由已禁用也可重放），不一致返回 `409`；不同路由/应用互不影响。新发送请求要求路由启用，否则返回 `403 route_disabled`。
-4. 解析目标渠道：邮件渠道加载共享发信配置并合并为完整的 SMTP 运行时配置；IM 推送桥在投递前校验共享出站白名单并构造不超过 4000 UTF-16 字符的纯文本请求。发送密钥按路由绑定的每个渠道判定：渠道缺失/不可用、渠道禁用、`severity < min_severity` 分别记录对应 `skip_reason` 的 `skipped` 投递，不发起外呼、不写尝试记录；其余为待投递记录。
+4. 解析目标渠道：邮件渠道加载共享发信配置并合并为完整的 SMTP 运行时配置；IM 推送桥在投递前校验共享出站白名单并构造不超过 4000 UTF-16 字符的纯文本请求；Bark 向配置服务的 `/push` 发送标题和正文。发送密钥按路由绑定的每个渠道判定：渠道缺失/不可用、渠道禁用、`severity < min_severity` 分别记录对应 `skip_reason` 的 `skipped` 投递，不发起外呼、不写尝试记录；其余为待投递记录。
 5. 在一个事务中写入通知与全部投递记录（含 `skipped`）；发送密钥请求同时记录所属 `application_id` 与 `route_id`，管理员密钥或 Web 会话请求不归属应用/路由。全部跳过时直接完成并返回 `skipped`。
 6. 仅对实际投递渠道并发调用，受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 和 `NOTIFY_DISPATCH_TIMEOUT` 限制。
 7. 写回实际投递结果并追加投递尝试记录，仅按实际投递汇总通知状态为 `success` / `partial` / `failed`；全部跳过为 `skipped`。
@@ -215,7 +216,7 @@ notify-hub/
 
 ## 渠道配置
 
-渠道对象包含 `id`、`name`、`type`、`enabled`、`config`、`created_at`、`updated_at`。`type` 支持 `webhook`、`email`、`im_push_bridge`、`log`，创建后不可修改类型。
+渠道对象包含 `id`、`name`、`type`、`enabled`、`config`、`created_at`、`updated_at`。`type` 支持 `webhook`、`email`、`im_push_bridge`、`bark`、`log`，创建后不可修改类型。
 
 ### Webhook
 
@@ -268,6 +269,29 @@ notify-hub/
 - 上游返回 HTTP 2xx 视为成功；显式 `sent=false` 或非 `confirmed` 的 `status` 视为失败，非 2xx 会记录最多 512 字节响应片段作为错误（不输出密钥）
 - 禁止跟随重定向，避免 `x-push-secret` 被转发到其他地址
 - 与 Webhook 共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 出站白名单策略：默认拒绝回环/私网地址，若桥接服务运行在本机或内网，需要把对应主机或 IP（如 `127.0.0.1`、`host.docker.internal`）加入白名单；同时确认容器网络能够访问该地址且上游桥允许来源（默认仅回环，容器跨主机访问时可能需要在上游配置 `allowRemote` 并做好网络隔离）
+
+### Bark（bark）
+
+用于对接自建 Bark 推送服务，将通知标题和正文推送到 iOS 设备。首版只支持基础配置：
+
+```json
+{
+  "name": "ops-bark",
+  "type": "bark",
+  "config": {
+    "url": "https://bark.example.com",
+    "device_key": "example-device-key",
+    "timeout_seconds": 10
+  }
+}
+```
+
+- `url` 必填：Bark 服务地址，仅允许 `http`/`https`，禁止 userinfo、query、fragment；路径只允许为空、`/` 或 `/push`，发送时统一调用 `/push`
+- `device_key` 必填：Bark App 中的设备推送密钥；作为只写敏感字段，API 响应和投递快照中显示为 `***`，PATCH 省略或回传 `***` 保留旧值，新值替换旧值；数据库使用 `NOTIFY_SECRET_KEY` 加密存储
+- `timeout_seconds` 可选：默认 `10`，范围 `1-120`
+- 请求体只包含 `device_key`、`title`、`body`；不附加严重级别、metadata 或额外页脚；禁止跟随重定向
+- HTTP 2xx 视为成功；若响应 JSON 中存在 `code` 且不等于 `200` 则视为失败；错误响应最多记录 512 字节并脱敏 `device_key`
+- 与 Webhook/IM 推送桥共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 出站白名单策略：默认只允许公网目标；自建服务位于内网或配置了受限白名单时，需要把对应主机加入白名单
 
 ### 发信配置（共享 SMTP）
 
@@ -361,7 +385,7 @@ notify-hub/
 | `NOTIFY_MAX_CONCURRENT_DELIVERIES` | `64` | 所有通知共用的最大并发出站投递数，范围 1-4096 |
 | `NOTIFY_RETENTION_DAYS` | `30` | 通知与投递记录保留天数，每天清理一次；`0` 关闭清理 |
 | `NOTIFY_AUTH_FAILURE_LIMIT` | `10` | 同一客户端 IP 每分钟允许的鉴权失败次数，超过后返回 `429`；`0` 关闭 |
-| `NOTIFY_WEBHOOK_ALLOWED_HOSTS` | 空 | Webhook / IM 推送桥出站白名单，支持精确主机、`*.example.com`、IP、CIDR；留空时允许公网目标并拒绝私网、CGNAT、回环、链路本地及其他保留地址 |
+| `NOTIFY_WEBHOOK_ALLOWED_HOSTS` | 空 | Webhook / IM 推送桥 / Bark 出站白名单，支持精确主机、`*.example.com`、IP、CIDR；留空时允许公网目标并拒绝私网、CGNAT、回环、链路本地及其他保留地址 |
 
 > **升级提示**：默认保留 30 天通知和投递记录。首次升级到启用保留策略的版本时，30 天前的记录会被清理；如需保留全部历史数据，请在升级前设置 `NOTIFY_RETENTION_DAYS=0`。
 
@@ -417,7 +441,7 @@ CI 配置位于 `.github/workflows/ci.yml`：push 和 PR 并行运行 `lint`（`
 
 - 使用独立项目名 `notify-hub-e2e`、随机宿主机端口和临时数据目录，不影响正在运行的 `notify-hub`
 - 启动隔离的容器、Mock Webhook 和 Mock SMTP 服务
-- 验证鉴权、应用管理（创建/重命名/启停）、任务路由 CRUD/级别绑定、发送密钥路由绑定/使用统计/轮换/调整路由/旧密钥未绑定错误、可用渠道查询、按路由作用域幂等、发送密钥禁止 `channels` 与 `severity` 必填、路由跳过/全部跳过状态、渠道删除引用冲突、渠道 CRUD、多渠道投递、Webhook/邮件/IM 推送桥实际投递、通知筛选（含 `skipped`/路由）/导出/删除、投递尝试历史与失败渠道手动重试、分页和请求限制
+- 验证鉴权、应用管理（创建/重命名/启停）、任务路由 CRUD/级别绑定、发送密钥路由绑定/使用统计/轮换/调整路由/旧密钥未绑定错误、可用渠道查询、按路由作用域幂等、发送密钥禁止 `channels` 与 `severity` 必填、路由跳过/全部跳过状态、渠道删除引用冲突、渠道 CRUD、多渠道投递、Webhook/邮件/IM 推送桥/Bark 实际投递、通知筛选（含 `skipped`/路由）/导出/删除、投递尝试历史与失败渠道手动重试、分页和请求限制
 - 结束后自动删除测试容器和临时目录
 
 ```bash
