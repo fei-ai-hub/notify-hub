@@ -185,6 +185,30 @@ func createTestSendKey(t *testing.T, api *testAPI, applicationID, routeID, name 
 	return created.ID, created.APIKey
 }
 
+type sendContextTestView struct {
+	KeyID           string     `json:"key_id"`
+	KeyName         string     `json:"key_name"`
+	KeyHint         string     `json:"key_hint"`
+	ExpiresAt       *time.Time `json:"expires_at"`
+	ApplicationID   string     `json:"application_id"`
+	ApplicationName string     `json:"application_name"`
+	RouteID         string     `json:"route_id"`
+	RouteName       string     `json:"route_name"`
+	RouteEnabled    bool       `json:"route_enabled"`
+	Channels        []struct {
+		ID          string          `json:"id"`
+		Name        string          `json:"name"`
+		Type        string          `json:"type"`
+		MinSeverity string          `json:"min_severity"`
+		Config      json.RawMessage `json:"config"`
+	} `json:"channels"`
+}
+
+func decodeSendContext(t *testing.T, data []byte) sendContextTestView {
+	t.Helper()
+	return decode[sendContextTestView](t, data)
+}
+
 func (a *testAPI) do(method, path string, body any) (*http.Response, []byte) {
 	a.t.Helper()
 	return a.doWithKey(method, path, body, testAPIKey)
@@ -993,22 +1017,23 @@ func TestSendOnlyAPIKeyPermissions(t *testing.T) {
 		t.Fatalf("send key response leaked channel_config: %s", data)
 	}
 
-	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, sendKey)
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/context", nil, sendKey)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("send key list supported channels status = %d, want 200, body = %s", resp.StatusCode, data)
+		t.Fatalf("send key context status = %d, want 200, body = %s", resp.StatusCode, data)
 	}
-	supported := decode[struct {
-		Items []struct {
-			ID          string          `json:"id"`
-			Name        string          `json:"name"`
-			Type        string          `json:"type"`
-			MinSeverity string          `json:"min_severity"`
-			Config      json.RawMessage `json:"config"`
-		} `json:"items"`
-	}](t, data)
-	if len(supported.Items) != 1 || supported.Items[0].Name != "local-log" || supported.Items[0].MinSeverity != "info" ||
-		supported.Items[0].Config != nil {
-		t.Fatalf("send key supported channels = %+v", supported.Items)
+	sendContext := decodeSendContext(t, data)
+	if sendContext.KeyID == "" || sendContext.KeyName != "send-only" || sendContext.KeyHint == "" || sendContext.ExpiresAt != nil ||
+		sendContext.ApplicationID != appID || sendContext.ApplicationName != "send-only-app" ||
+		sendContext.RouteID != routeID || sendContext.RouteName != "main-route" || !sendContext.RouteEnabled {
+		t.Fatalf("send key context = %+v", sendContext)
+	}
+	if len(sendContext.Channels) != 1 || sendContext.Channels[0].Name != "local-log" ||
+		sendContext.Channels[0].Type != "log" || sendContext.Channels[0].MinSeverity != "info" ||
+		sendContext.Channels[0].Config != nil {
+		t.Fatalf("send key context channels = %+v", sendContext.Channels)
+	}
+	if strings.Contains(string(data), sendKey) || strings.Contains(string(data), "key_hash") {
+		t.Fatalf("send key context leaked key secret or hash: %s", data)
 	}
 
 	resp, data = api.doWithKey(http.MethodGet, "/api/v1/notifications/"+notification.ID, nil, sendKey)
@@ -1154,40 +1179,28 @@ func TestSendKeyRouteChannelFiltering(t *testing.T) {
 	)
 	_, sendKey := createTestSendKey(t, api, appID, routeID, "allowlist")
 
-	type supportedChannel struct {
-		ID          string          `json:"id"`
-		Name        string          `json:"name"`
-		Type        string          `json:"type"`
-		MinSeverity string          `json:"min_severity"`
-		Config      json.RawMessage `json:"config"`
+	resp, data := api.doWithKey(http.MethodGet, "/api/v1/send/context", nil, sendKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("send key context status = %d, want 200, body = %s", resp.StatusCode, data)
 	}
-	type supportedList struct {
-		Items []supportedChannel `json:"items"`
+	contextView := decodeSendContext(t, data)
+	if contextView.ApplicationID != appID || contextView.ApplicationName != "allowlist-app" ||
+		contextView.RouteID != routeID || contextView.RouteName != "allowlist-route" || !contextView.RouteEnabled {
+		t.Fatalf("send key context metadata = %+v", contextView)
+	}
+	if len(contextView.Channels) != 1 || contextView.Channels[0].ID != channelIDs["allowed"] ||
+		contextView.Channels[0].Name != "allowed" || contextView.Channels[0].Type != "log" ||
+		contextView.Channels[0].MinSeverity != "warning" || contextView.Channels[0].Config != nil {
+		t.Fatalf("send key context channels = %+v, want only enabled allowed with min_severity", contextView.Channels)
 	}
 
-	resp, data := api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, sendKey)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("send key supported channels status = %d, want 200, body = %s", resp.StatusCode, data)
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/context", nil, testAPIKey)
+	if resp.StatusCode != http.StatusForbidden || errorCode(t, data) != "forbidden" {
+		t.Fatalf("admin send context = %d %s, want 403 forbidden", resp.StatusCode, data)
 	}
-	supportedView := decode[supportedList](t, data)
-	if len(supportedView.Items) != 1 || supportedView.Items[0].ID != channelIDs["allowed"] ||
-		supportedView.Items[0].Name != "allowed" || supportedView.Items[0].Type != "log" ||
-		supportedView.Items[0].MinSeverity != "warning" || supportedView.Items[0].Config != nil {
-		t.Fatalf("send key supported channels = %+v, want only enabled allowed with min_severity", supportedView.Items)
-	}
-
-	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, testAPIKey)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("admin supported channels status = %d, want 200, body = %s", resp.StatusCode, data)
-	}
-	supportedView = decode[supportedList](t, data)
-	if len(supportedView.Items) != 2 || supportedView.Items[0].Name != "allowed" || supportedView.Items[1].Name != "blocked" {
-		t.Fatalf("admin supported channels = %+v, want all enabled", supportedView.Items)
-	}
-	for _, item := range supportedView.Items {
-		if item.Config != nil || item.MinSeverity != "" {
-			t.Fatalf("admin supported channel leaked config or min_severity: %+v", item)
-		}
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, sendKey)
+	if resp.StatusCode != http.StatusNotFound || errorCode(t, data) != "not_found" {
+		t.Fatalf("removed send channels endpoint = %d %s, want 404 not_found", resp.StatusCode, data)
 	}
 
 	// Send keys must not supply channels in any form.
@@ -1267,6 +1280,10 @@ func TestAdminAPIKeyDisabledByDefault(t *testing.T) {
 		t.Fatalf("change password status = %d, body = %s", resp.StatusCode, data)
 	}
 	changed := decode[sessionPayload](t, data)
+	resp, data = sessionRequest(t, client, http.MethodGet, api.baseURL+"/api/v1/send/context", nil, nil)
+	if resp.StatusCode != http.StatusForbidden || errorCode(t, data) != "forbidden" {
+		t.Fatalf("web session send context = %d %s, want 403 forbidden", resp.StatusCode, data)
+	}
 	resp, data = sessionRequest(t, client, http.MethodPost, api.baseURL+"/api/v1/admin-keys", map[string]any{
 		"name": "console-admin",
 	}, map[string]string{"X-CSRF-Token": changed.CSRFToken})
@@ -1488,7 +1505,7 @@ func TestKeyExpiryValidationAndEnforcement(t *testing.T) {
 	if createdSend.ID == "" || createdSend.APIKey == "" || createdSend.ExpiresAt == nil || !createdSend.ExpiresAt.Equal(future) {
 		t.Fatal("created expiring send key fields invalid")
 	}
-	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, createdSend.APIKey)
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/context", nil, createdSend.APIKey)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("valid unexpired send key status = %d, body = %s", resp.StatusCode, data)
 	}
@@ -1555,7 +1572,7 @@ func TestKeyExpiryValidationAndEnforcement(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed expired send key: %v", err)
 	}
-	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, expiredSendSecret)
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/context", nil, expiredSendSecret)
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expired send key status = %d, want 401, body = %s", resp.StatusCode, data)
 	}
@@ -1635,7 +1652,7 @@ func TestKeyExpiryNullAndTimezoneNormalization(t *testing.T) {
 		t.Fatalf("offset expires_at response is not UTC: %s", data)
 	}
 
-	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, created.APIKey)
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/context", nil, created.APIKey)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("unexpired key with offset expiry rejected: %d %s", resp.StatusCode, data)
 	}
@@ -1811,7 +1828,7 @@ func TestApplicationsAndKeyRotationAttribution(t *testing.T) {
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("delete key A status = %d, body = %s", resp.StatusCode, data)
 	}
-	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, secretA)
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/context", nil, secretA)
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("deleted key A status = %d, want 401, body = %s", resp.StatusCode, data)
 	}
@@ -1998,21 +2015,20 @@ func TestSendKeyManagementAndAuthentication(t *testing.T) {
 		t.Fatalf("empty send key name status = %d, want 400, body = %s", resp.StatusCode, data)
 	}
 
-	// Managed key queries only enabled channels in its route with min_severity.
-	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, created.APIKey)
+	// Managed key context exposes key/app/route metadata and only enabled route channels.
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/context", nil, created.APIKey)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("managed key supported channels status = %d, body = %s", resp.StatusCode, data)
+		t.Fatalf("managed key context status = %d, body = %s", resp.StatusCode, data)
 	}
-	supported := decode[struct {
-		Items []struct {
-			ID          string `json:"id"`
-			Name        string `json:"name"`
-			MinSeverity string `json:"min_severity"`
-		} `json:"items"`
-	}](t, data)
-	if len(supported.Items) != 1 || supported.Items[0].ID != channelIDs["allowed"] ||
-		supported.Items[0].Name != "allowed" || supported.Items[0].MinSeverity != "warning" {
-		t.Fatalf("managed key supported channels = %+v", supported.Items)
+	managedContext := decodeSendContext(t, data)
+	if managedContext.KeyID != created.ID || managedContext.KeyName != "billing" || managedContext.KeyHint != created.KeyHint ||
+		managedContext.ApplicationID != appID || managedContext.ApplicationName != "billing-app" ||
+		managedContext.RouteID != routeID || managedContext.RouteName != "billing-main" || !managedContext.RouteEnabled {
+		t.Fatalf("managed key context = %+v", managedContext)
+	}
+	if len(managedContext.Channels) != 1 || managedContext.Channels[0].ID != channelIDs["allowed"] ||
+		managedContext.Channels[0].Name != "allowed" || managedContext.Channels[0].MinSeverity != "warning" {
+		t.Fatalf("managed key context channels = %+v", managedContext.Channels)
 	}
 
 	// The key may not submit channels (any form) and severity is required.
@@ -2113,21 +2129,33 @@ func TestSendKeyManagementAndAuthentication(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed legacy key: %v", err)
 	}
-	for _, req := range []struct {
-		method, path string
-		body         any
-	}{
-		{http.MethodGet, "/api/v1/send/channels", nil},
-		{http.MethodPost, "/api/v1/notifications", map[string]any{"title": "legacy", "content": "unbound", "severity": "info"}},
-	} {
-		resp, data = api.doWithKey(req.method, req.path, req.body, legacySecret)
-		if resp.StatusCode != http.StatusForbidden || errorCode(t, data) != "route_not_configured" {
-			t.Fatalf("legacy key %s %s = %d %s, want 403 route_not_configured", req.method, req.path, resp.StatusCode, data)
-		}
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/context", nil, legacySecret)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("legacy unbound context status = %d, want 200, body = %s", resp.StatusCode, data)
+	}
+	legacyContext := decodeSendContext(t, data)
+	if legacyContext.KeyID != "legacy-unbound" || legacyContext.KeyName != "legacy-unbound" ||
+		legacyContext.ApplicationID != appID || legacyContext.RouteID != "" || legacyContext.RouteName != "" ||
+		legacyContext.RouteEnabled || legacyContext.Channels == nil || len(legacyContext.Channels) != 0 {
+		t.Fatalf("legacy unbound context = %+v", legacyContext)
+	}
+	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
+		"title": "legacy", "content": "unbound", "severity": "info",
+	}, legacySecret)
+	if resp.StatusCode != http.StatusForbidden || errorCode(t, data) != "route_not_configured" {
+		t.Fatalf("legacy unbound send = %d %s, want 403 route_not_configured", resp.StatusCode, data)
 	}
 	resp, data = api.do(http.MethodPatch, "/api/v1/send-keys/legacy-unbound", map[string]any{"route_id": routeID})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("bind legacy key status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/context", nil, legacySecret)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("legacy bound context status = %d, want 200, body = %s", resp.StatusCode, data)
+	}
+	legacyBound := decodeSendContext(t, data)
+	if legacyBound.RouteID != routeID || legacyBound.RouteName != "billing-main" || !legacyBound.RouteEnabled || len(legacyBound.Channels) != 1 {
+		t.Fatalf("legacy bound context = %+v", legacyBound)
 	}
 	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
 		"title": "legacy bound", "content": "works", "severity": "warning",
@@ -2145,7 +2173,7 @@ func TestSendKeyManagementAndAuthentication(t *testing.T) {
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("admin delete send key status = %d, want 204, body = %s", resp.StatusCode, data)
 	}
-	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, created.APIKey)
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/context", nil, created.APIKey)
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("deleted send key status = %d, want 401, body = %s", resp.StatusCode, data)
 	}
@@ -2193,15 +2221,15 @@ func TestSendKeysHaveIndependentRateLimits(t *testing.T) {
 		}
 	}
 
-	resp, data := api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, keys[0])
+	resp, data := api.doWithKey(http.MethodGet, "/api/v1/send/context", nil, keys[0])
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("first key request status = %d, body = %s", resp.StatusCode, data)
 	}
-	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, keys[0])
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/context", nil, keys[0])
 	if resp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("first key second request status = %d, want 429, body = %s", resp.StatusCode, data)
 	}
-	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, keys[1])
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/context", nil, keys[1])
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("second key request status = %d, want 200, body = %s", resp.StatusCode, data)
 	}
@@ -2352,7 +2380,7 @@ func TestApplicationDisableAndUpdateAPI(t *testing.T) {
 	}
 	sendKeyID, sendKey := keyResp.ID, keyResp.APIKey
 
-	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, sendKey)
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/context", nil, sendKey)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("send key channels status = %d, body = %s", resp.StatusCode, data)
 	}
@@ -2396,7 +2424,7 @@ func TestApplicationDisableAndUpdateAPI(t *testing.T) {
 	if disabled.Enabled {
 		t.Fatal("application still enabled after disable")
 	}
-	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, sendKey)
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/context", nil, sendKey)
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("disabled app send key channels status = %d, want 401, body = %s", resp.StatusCode, data)
 	}
@@ -2435,7 +2463,7 @@ func TestApplicationDisableAndUpdateAPI(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("re-enable application status = %d, body = %s", resp.StatusCode, data)
 	}
-	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, sendKey)
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/context", nil, sendKey)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("re-enabled send key status = %d, body = %s", resp.StatusCode, data)
 	}

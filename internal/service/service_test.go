@@ -191,43 +191,6 @@ func TestSendExplicitChannels(t *testing.T) {
 	}
 }
 
-func TestListEnabledChannels(t *testing.T) {
-	svc, _ := newTestService(t, 2*time.Second)
-	ctx := t.Context()
-
-	create := func(name string, enabled bool) *model.Channel {
-		t.Helper()
-		created, err := svc.CreateChannel(ctx, service.ChannelInput{
-			Name:    name,
-			Type:    model.ChannelTypeLog,
-			Enabled: &enabled,
-			Config:  json.RawMessage(`{"level":"info"}`),
-		})
-		if err != nil {
-			t.Fatalf("create channel %s: %v", name, err)
-		}
-		return created
-	}
-	create("b-enabled", true)
-	create("c-disabled", false)
-	create("a-enabled", true)
-
-	channels, err := svc.ListEnabledChannels(ctx)
-	if err != nil {
-		t.Fatalf("ListEnabledChannels() error = %v", err)
-	}
-	names := make([]string, 0, len(channels))
-	for _, channel := range channels {
-		if !channel.Enabled {
-			t.Fatalf("disabled channel returned: %+v", channel)
-		}
-		names = append(names, channel.Name)
-	}
-	if got := strings.Join(names, ","); got != "a-enabled,b-enabled" {
-		t.Fatalf("enabled channels = %q, want a-enabled,b-enabled", got)
-	}
-}
-
 func TestPurgeExpired(t *testing.T) {
 	svc, _ := newTestService(t, 2*time.Second)
 	createTestChannel(t, svc, "log", json.RawMessage(`{"level":"info"}`))
