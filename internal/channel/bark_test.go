@@ -28,6 +28,8 @@ func TestBarkConfigValidationAndNormalization(t *testing.T) {
 		raw           string
 		endpoint      string
 		deviceKey     string
+		group         string
+		level         string
 		timeoutSecond int
 	}{
 		{
@@ -35,6 +37,8 @@ func TestBarkConfigValidationAndNormalization(t *testing.T) {
 			raw:           `{"url":"https://bark.example.com","device_key":"example-device-key"}`,
 			endpoint:      "https://bark.example.com/push",
 			deviceKey:     "example-device-key",
+			group:         "notify-hub",
+			level:         "active",
 			timeoutSecond: 10,
 		},
 		{
@@ -42,14 +46,27 @@ func TestBarkConfigValidationAndNormalization(t *testing.T) {
 			raw:           `{"url":"https://bark.example.com/","device_key":"  example-device-key  ","timeout_seconds":30}`,
 			endpoint:      "https://bark.example.com/push",
 			deviceKey:     "example-device-key",
+			group:         "notify-hub",
+			level:         "active",
 			timeoutSecond: 30,
 		},
 		{
-			name:          "explicit push path with port",
-			raw:           `{"url":"http://bark.example.com:8080/push","device_key":"example-key","timeout_seconds":1}`,
+			name:          "custom group and level",
+			raw:           `{"url":"http://bark.example.com:8080/push","device_key":"example-key","group":"  ops-alerts  ","level":" critical ","timeout_seconds":1}`,
 			endpoint:      "http://bark.example.com:8080/push",
 			deviceKey:     "example-key",
+			group:         "ops-alerts",
+			level:         "critical",
 			timeoutSecond: 1,
+		},
+		{
+			name:          "blank group and level use defaults",
+			raw:           `{"url":"https://bark.example.com","device_key":"example-key","group":"   ","level":"  "}`,
+			endpoint:      "https://bark.example.com/push",
+			deviceKey:     "example-key",
+			group:         "notify-hub",
+			level:         "active",
+			timeoutSecond: 10,
 		},
 	}
 	for _, tc := range valid {
@@ -61,8 +78,8 @@ func TestBarkConfigValidationAndNormalization(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parseBarkConfig() error = %v", err)
 			}
-			if cfg.endpoint != tc.endpoint || cfg.DeviceKey != tc.deviceKey || cfg.TimeoutSeconds != tc.timeoutSecond {
-				t.Fatalf("parsed config = endpoint %q key %q timeout %d", cfg.endpoint, cfg.DeviceKey, cfg.TimeoutSeconds)
+			if cfg.endpoint != tc.endpoint || cfg.DeviceKey != tc.deviceKey || cfg.Group != tc.group || cfg.Level != tc.level || cfg.TimeoutSeconds != tc.timeoutSecond {
+				t.Fatalf("parsed config = endpoint %q key %q group %q level %q timeout %d", cfg.endpoint, cfg.DeviceKey, cfg.Group, cfg.Level, cfg.TimeoutSeconds)
 			}
 		})
 	}
@@ -82,7 +99,12 @@ func TestBarkConfigValidationAndNormalization(t *testing.T) {
 		"device key control":   `{"url":"https://bark.example.com","device_key":"bad\nkey"}`,
 		"timeout too low":      `{"url":"https://bark.example.com","device_key":"example-key","timeout_seconds":-1}`,
 		"timeout too high":     `{"url":"https://bark.example.com","device_key":"example-key","timeout_seconds":121}`,
-		"unknown field":        `{"url":"https://bark.example.com","device_key":"example-key","group":"test"}`,
+		"group too long":       `{"url":"https://bark.example.com","device_key":"example-key","group":"` + strings.Repeat("g", 257) + `"}`,
+		"group control":        `{"url":"https://bark.example.com","device_key":"example-key","group":"bad\ngroup"}`,
+		"invalid level":        `{"url":"https://bark.example.com","device_key":"example-key","level":"urgent"}`,
+		"uppercase level":      `{"url":"https://bark.example.com","device_key":"example-key","level":"ACTIVE"}`,
+		"invalid level type":   `{"url":"https://bark.example.com","device_key":"example-key","level":1}`,
+		"unknown field":        `{"url":"https://bark.example.com","device_key":"example-key","sound":"alarm"}`,
 		"invalid timeout type": `{"url":"https://bark.example.com","device_key":"example-key","timeout_seconds":"10"}`,
 	}
 	for name, raw := range invalid {
@@ -91,6 +113,15 @@ func TestBarkConfigValidationAndNormalization(t *testing.T) {
 				t.Fatalf("ValidateConfig(%s) error = nil, want error", raw)
 			}
 		})
+	}
+}
+
+func TestBarkValidLevels(t *testing.T) {
+	for _, level := range []string{"active", "passive", "timeSensitive", "critical"} {
+		raw := json.RawMessage(`{"url":"https://bark.example.com","device_key":"example-key","level":"` + level + `"}`)
+		if err := ValidateConfig(model.ChannelTypeBark, raw); err != nil {
+			t.Errorf("level %q rejected: %v", level, err)
+		}
 	}
 }
 
@@ -157,8 +188,49 @@ func TestBarkSend(t *testing.T) {
 		if got.payload["device_key"] != deviceKey || got.payload["title"] != "部署完成" || got.payload["body"] != "notify-hub 已上线" {
 			t.Errorf("payload = %v", got.payload)
 		}
-		if len(got.payload) != 3 {
-			t.Errorf("payload = %v, want only device_key, title and body", got.payload)
+		if got.payload["group"] != "notify-hub" || got.payload["level"] != "active" {
+			t.Errorf("payload defaults = %v, want group=notify-hub level=active", got.payload)
+		}
+		if len(got.payload) != 5 {
+			t.Errorf("payload = %v, want exactly device_key, title, body, group and level", got.payload)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Bark server was not called")
+	}
+}
+
+func TestBarkSendCustomGroupAndLevel(t *testing.T) {
+	received := make(chan map[string]any, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode payload: %v", err)
+		}
+		received <- payload
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":200,"message":"success"}`))
+	}))
+	defer server.Close()
+
+	raw, err := json.Marshal(map[string]any{
+		"url":        server.URL,
+		"device_key": "example-device-key",
+		"group":      "ops-alerts",
+		"level":      "timeSensitive",
+	})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if err := testBarkSender(t).Send(context.Background(), raw, Message{Title: "title", Content: "body"}); err != nil {
+		t.Fatalf("Send() error = %v", err)
+	}
+	select {
+	case payload := <-received:
+		if payload["group"] != "ops-alerts" || payload["level"] != "timeSensitive" {
+			t.Fatalf("payload = %v, want custom group and level", payload)
+		}
+		if len(payload) != 5 {
+			t.Fatalf("payload = %v, want 5 fields", payload)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Bark server was not called")
