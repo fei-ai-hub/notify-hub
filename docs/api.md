@@ -20,7 +20,7 @@ X-API-Key: <管理员密钥或发送密钥>
 Authorization: Bearer <管理员密钥或发送密钥>
 ```
 
-管理员密钥可访问全部接口。发送密钥只能调用 `POST /notifications` 和 `GET /send/channels`；访问应用管理、任务路由、渠道管理、发信配置、发送密钥管理、管理员密钥管理、通知列表/详情/导出/删除/重试或指标返回 `403`。发送密钥必须绑定所属应用下的任务路由，渠道与最低级别由路由决定（不再使用 `allowed_channels`）；删除、过期或所属应用停用后立即失效（返回 `401`）。使用发送密钥创建的通知记录保存所属应用的 `application_id` 与任务路由的 `route_id`，删除或过期单个密钥、或停用应用后历史通知仍归属该应用与路由。删除管理员密钥同样立即生效。
+管理员密钥可访问全部管理接口（`GET /send/context` 仅发送密钥可用，管理员调用返回 `403 forbidden`）。发送密钥只能调用 `POST /notifications` 和 `GET /send/context`；访问应用管理、任务路由、渠道管理、发信配置、发送密钥管理、管理员密钥管理、通知列表/详情/导出/删除/重试或指标返回 `403`。发送密钥必须绑定所属应用下的任务路由，渠道与最低级别由路由决定（不再使用 `allowed_channels`）；删除、过期或所属应用停用后立即失效（返回 `401`）。使用发送密钥创建的通知记录保存所属应用的 `application_id` 与任务路由的 `route_id`，删除或过期单个密钥、或停用应用后历史通知仍归属该应用与路由。删除管理员密钥同样立即生效。
 
 ### 2. Web 管理台会话（用户名密码）
 
@@ -78,7 +78,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 | --- | --- |
 | `400` | 参数、查询条件或渠道/路由配置校验失败；创建发送密钥缺少/不存在 `application_id`、`route_id` 不属于应用或所属应用已停用；发送密钥请求包含 `channels`；导出 `format` 非法 |
 | `401` | API Key/登录凭据缺失或错误、密钥已过期或已删除、发送密钥所属应用已停用、会话无效 |
-| `403` | 发送密钥访问了仅管理员可用的接口、路由未绑定（`route_not_configured`）/不存在或不属所属应用（`route_unavailable`）/已禁用（`route_disabled`）、会话需要先改密或 CSRF token 无效 |
+| `403` | 发送密钥访问了仅管理员可用的接口、管理员密钥/会话调用 `GET /send/context`（`forbidden`）、发送通知时路由未绑定（`route_not_configured`）/不存在或不属所属应用（`route_unavailable`）/已禁用（`route_disabled`）、会话需要先改密或 CSRF token 无效 |
 | `404` | 资源不存在；应用不存在返回 `application_not_found`；路由不存在返回 `route_not_found`；发送密钥不存在返回 `send_key_not_found`；通知不存在返回 `not_found` |
 | `409` | 应用/路由/渠道/发信配置/发送密钥/管理员密钥名称或唯一约束冲突、发信配置仍被渠道引用（`sender_in_use`）、渠道仍被任务路由绑定（`channel_in_use`）、`Idempotency-Key` 被用于不同的请求内容，或手动重试/删除遇到 `notification_processing` / `no_failed_deliveries` |
 | `413` | 请求体过大 |
@@ -388,9 +388,9 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 
 ## 发送密钥
 
-发送密钥用于外部程序调用发送接口和查询自身可用渠道，每个发送密钥必须归属一个启用的应用并绑定该应用下的一个任务路由。应用下可创建多个发送密钥用于轮换：在同一应用下新建密钥（管理台「轮换」会预填原密钥的任务路由，但不会自动删除旧密钥）→ 业务切换到新密钥 → 删除旧密钥；删除、过期单个密钥或停用所属应用只影响鉴权，不会删除历史通知，历史通知仍通过 `application_id`、`route_id` 归属于该应用和路由。
+发送密钥用于外部程序调用发送接口和查询自身密钥/应用/路由信息，每个发送密钥必须归属一个启用的应用并绑定该应用下的一个任务路由。应用下可创建多个发送密钥用于轮换：在同一应用下新建密钥（管理台「轮换」会预填原密钥的任务路由，但不会自动删除旧密钥）→ 业务切换到新密钥 → 删除旧密钥；删除、过期单个密钥或停用所属应用只影响鉴权，不会删除历史通知，历史通知仍通过 `application_id`、`route_id` 归属于该应用和路由。
 
-仅管理员密钥或管理员会话可管理；发送密钥访问 `/send-keys` 返回 `403`。发送密钥名称在所属应用内唯一，不同应用可以创建同名发送密钥。发送密钥接口不再读取或返回 `allowed_channels`；升级前旧密钥 `route_id` 为空，发送或访问 `/send/channels` 返回 `403 route_not_configured`，需创建任务路由后通过 `PATCH /send-keys/{id}` 补绑，不会把旧空 `allowed_channels` 自动转换为全渠道广播。
+仅管理员密钥或管理员会话可管理；发送密钥访问 `/send-keys` 返回 `403`。发送密钥名称在所属应用内唯一，不同应用可以创建同名发送密钥。发送密钥接口不再读取或返回 `allowed_channels`；升级前旧密钥 `route_id` 为空时发送返回 `403 route_not_configured`，`GET /send/context` 仍返回 `200`（`route_enabled=false`、`channels=[]`），需创建任务路由后通过 `PATCH /send-keys/{id}` 补绑，不会把旧空 `allowed_channels` 自动转换为全渠道广播。
 
 发送密钥列表对象（不含完整密钥）：
 
@@ -627,36 +627,36 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 
 通知和投递记录默认保留 30 天，由 `NOTIFY_RETENTION_DAYS` 控制（`0` 表示永久保留）。服务启动时及之后每天清理一次过期记录；清理会同时删除对应的幂等键。升级前已存在的历史数据同样受该策略影响，需要保留时请先设为 `0`。
 
-### `GET /send/channels`
+### `GET /send/context`
 
-返回当前凭据可投递的启用渠道，不包含任何渠道配置。管理员密钥（或管理员会话）返回全部启用渠道（字段 `id`/`name`/`type`，不含 `min_severity`）；发送密钥返回其绑定任务路由中已启用的渠道，并附带每项的最低级别 `min_severity`。
+仅发送密钥可用，用于查询当前密钥对应的应用、任务路由和可用渠道信息，不返回完整密钥、密钥摘要或任何渠道配置。管理员密钥或 Web 会话调用返回 `403 forbidden`。旧 `GET /send/channels` 接口已移除，访问返回 `404 not_found`。
 
-发送密钥响应示例：
+响应示例：
 
 ```json
 {
-  "items": [
+  "key_id": "0199c0b0-...",
+  "key_name": "production-sender",
+  "key_hint": "nh_send_…a1b2",
+  "expires_at": null,
+  "application_id": "0199c0b5-...",
+  "application_name": "告警系统",
+  "route_id": "0199c0d0-...",
+  "route_name": "生产告警",
+  "route_enabled": true,
+  "channels": [
     {"id": "0199c0a1-...", "name": "ops-mail", "type": "email", "min_severity": "warning"},
     {"id": "0199c0a4-...", "name": "ops-webhook", "type": "webhook", "min_severity": "info"}
   ]
 }
 ```
 
-管理员响应示例：
-
-```json
-{
-  "items": [
-    {"id": "0199c0a1-...", "name": "ops-mail", "type": "email"},
-    {"id": "0199c0a4-...", "name": "ops-webhook", "type": "webhook"}
-  ]
-}
-```
-
-- 只返回已启用的渠道；禁用渠道不会出现在结果中
-- 发送密钥未绑定路由返回 `403 route_not_configured`，绑定路由不存在或不属于所属应用返回 `403 route_unavailable`，绑定路由已禁用返回 `403 route_disabled`（与 `POST /notifications` 一致）
-- 结果按渠道名称稳定排序，不含 `config`；发送密钥的 `min_severity` 表示该渠道在路由中的最低接收级别，仅用于排查，调用方发送时不需要也不能传渠道
-- 未鉴权返回 `401`；发送密钥访问 `GET /channels` 仍返回 `403`
+- `key_id`/`key_name`/`key_hint`/`expires_at`：当前发送密钥元数据；不返回完整密钥或摘要
+- `application_id`/`application_name`：当前密钥所属应用；应用停用时鉴权返回 `401`
+- `route_id`/`route_name`/`route_enabled`：当前绑定路由及启用状态；旧密钥未绑定路由时 `route_id`/`route_name` 为空且 `route_enabled=false`；路由不存在或不属于所属应用时保留存储的 `route_id`、`route_name` 为空且 `route_enabled=false`
+- `channels`：仅当路由启用时返回路由绑定的已启用渠道，字段为 `id`/`name`/`type`/`min_severity`，按渠道名称稳定排序，不含 `config`；路由禁用/未绑定/不可用或没有已启用渠道时为 `[]`
+- 密钥有效时无论路由是否可发送均返回 `200`；`route_enabled=false` 表示当前不能正常发送，新发送请求仍会按原因返回 `403 route_not_configured`/`route_unavailable`/`route_disabled`
+- 鉴权与限流规则同其他发送密钥接口；每次鉴权成功更新该密钥的 `last_used_at` 与 `use_count`
 
 ### `POST /notifications`
 

@@ -91,7 +91,7 @@ NOTIFY_SECRET_KEY=<64 位十六进制密钥>
 - 发送密钥在「应用」页面展开应用后管理（查看/新建/轮换/调整路由/删除），或通过管理员 API `GET/POST /api/v1/send-keys`、`PATCH/DELETE /api/v1/send-keys/{id}` 管理。每个发送密钥必须归属一个启用的应用并绑定该应用下的任务路由；`PATCH` 仅接受 `{"route_id":"..."}`（其他字段拒绝为 `400`）。同一应用可创建多个发送密钥，名称在应用内唯一，不同应用可同名。轮换时在同一应用下新建密钥并带原 `route_id`，业务切换后删除旧密钥；旧密钥不会自动删除，可在新密钥弹窗确认删除。删除、过期单个密钥或停用应用只影响鉴权，不删除历史通知。
 - 发送密钥列表和创建响应包含 `route_id`/`route_name`、`last_used_at`（从未使用为 `null`）与 `use_count`（初始 0）；每次发送密钥鉴权成功更新最近使用时间并递增次数，统计写入失败仅记录 warning，不阻塞鉴权。
 - 发送密钥按绑定路由投递，不再提供 `allowed_channels` 白名单：发送密钥提交 `POST /api/v1/notifications` 时禁止传 `channels`（包括 `null`/空数组/非数组均返回 `400`），`severity` 必填；服务端按绑定渠道逐项判定：`severity < min_severity`（`severity_below_minimum`）、渠道禁用（`channel_disabled`）或不可用（`channel_unavailable`）记录为 `skipped` 投递，不发起外呼、不写尝试记录；全部跳过时通知状态为 `skipped`。管理员/Web 会话手动发送仍必须显式提供非空 `channels` 且 `severity` 必填。每个发送密钥独立限流。
-- `GET /api/v1/send/channels` 对发送密钥返回绑定路由中已启用的渠道及 `min_severity`；对管理员返回全部启用渠道（不含 `min_severity`）；路由未绑定/不可用/禁用分别返回 `403 route_not_configured`/`route_unavailable`/`route_disabled`。
+- `GET /api/v1/send/context` 仅发送密钥可用，返回密钥元数据、所属应用、绑定路由（`route_enabled`）及路由中已启用渠道与 `min_severity`；管理员调用返回 `403 forbidden`；密钥有效但路由未绑定/不可用/禁用时返回 `200`、`route_enabled=false`、`channels=[]`（新发送仍返回对应 `403` 路由错误）；旧 `/api/v1/send/channels` 已移除返回 `404`。
 - 完整密钥只在创建响应中返回一次，服务端只保存 SHA-256 摘要和 `key_hint`，创建时可选设置 `expires_at`（RFC 3339，必须晚于当前时间，省略表示永不过期）。
 - 删除后立即吊销，到期后自动拒绝鉴权，使用该密钥的请求返回 `401`；过期密钥记录仍保留在列表中，可由管理员手动删除，且不会删除历史通知记录，历史通知仍通过 `application_id`/`route_id` 归属原应用与路由。
 - 使用发送密钥创建的通知保存 `application_id` 与 `route_id`，通知列表/详情返回当前 `application_name`/`route_name` 并支持 `GET /api/v1/notifications?application_id=<id>&route_id=<id>` 筛选；管理员密钥、Web 会话和升级前旧通知不归属应用/路由。应用、路由重命名即时反映在历史通知展示中。
