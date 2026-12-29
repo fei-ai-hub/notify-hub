@@ -17,8 +17,11 @@ import (
 
 const (
 	defaultBarkTimeoutSeconds = 10
+	defaultBarkGroup          = "notify-hub"
+	defaultBarkLevel          = "active"
 	maxBarkTimeoutSeconds     = 120
 	maxBarkDeviceKeyChars     = 256
+	maxBarkGroupChars         = 256
 	maxBarkErrorSnippetBytes  = 512
 	maxBarkResponseBytes      = 4096
 )
@@ -26,10 +29,21 @@ const (
 type barkConfig struct {
 	URL            string `json:"url"`
 	DeviceKey      string `json:"device_key"`
+	Group          string `json:"group"`
+	Level          string `json:"level"`
 	TimeoutSeconds int    `json:"timeout_seconds"`
 
 	endpoint string
 	hostname string
+}
+
+func isValidBarkLevel(level string) bool {
+	switch level {
+	case "active", "passive", "timeSensitive", "critical":
+		return true
+	default:
+		return false
+	}
 }
 
 func parseBarkConfig(raw json.RawMessage) (barkConfig, error) {
@@ -76,6 +90,25 @@ func parseBarkConfig(raw json.RawMessage) (barkConfig, error) {
 		return barkConfig{}, fmt.Errorf("bark config: device_key must not contain control characters")
 	}
 
+	cfg.Group = strings.TrimSpace(cfg.Group)
+	if cfg.Group == "" {
+		cfg.Group = defaultBarkGroup
+	}
+	if utf8.RuneCountInString(cfg.Group) > maxBarkGroupChars {
+		return barkConfig{}, fmt.Errorf("bark config: group must be at most %d characters", maxBarkGroupChars)
+	}
+	if strings.IndexFunc(cfg.Group, unicode.IsControl) >= 0 {
+		return barkConfig{}, fmt.Errorf("bark config: group must not contain control characters")
+	}
+
+	cfg.Level = strings.TrimSpace(cfg.Level)
+	if cfg.Level == "" {
+		cfg.Level = defaultBarkLevel
+	}
+	if !isValidBarkLevel(cfg.Level) {
+		return barkConfig{}, fmt.Errorf("bark config: level must be one of active, passive, timeSensitive, critical")
+	}
+
 	if cfg.TimeoutSeconds == 0 {
 		cfg.TimeoutSeconds = defaultBarkTimeoutSeconds
 	}
@@ -89,6 +122,8 @@ type barkPayload struct {
 	DeviceKey string `json:"device_key"`
 	Title     string `json:"title"`
 	Body      string `json:"body"`
+	Group     string `json:"group"`
+	Level     string `json:"level"`
 }
 
 // BarkSender posts notifications to a self-hosted Bark server's /push API.
@@ -138,6 +173,8 @@ func (s *BarkSender) Send(ctx context.Context, raw json.RawMessage, msg Message)
 		DeviceKey: cfg.DeviceKey,
 		Title:     msg.Title,
 		Body:      msg.Content,
+		Group:     cfg.Group,
+		Level:     cfg.Level,
 	})
 	if err != nil {
 		return fmt.Errorf("encode bark payload: %w", err)
