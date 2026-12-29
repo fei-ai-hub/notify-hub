@@ -782,7 +782,7 @@
         return parts.join(' · ');
       }
       case 'bark':
-        return `${cfg.url || '未设置 Bark 地址'} · device_key=***`;
+        return `${cfg.url || '未设置 Bark 地址'} · group=${cfg.group || 'notify-hub'} · level=${cfg.level || 'active'} · device_key=***`;
       default:
         return '—';
     }
@@ -2337,11 +2337,29 @@
 
     if (type === 'bark') {
       const hasDeviceKey = Boolean(cfg.device_key);
+      const level = cfg.level || 'active';
       return `
         <div class="field">
           <label for="channel-bark-url">Bark 服务地址</label>
           <input id="channel-bark-url" type="url" value="${esc(cfg.url || '')}" placeholder="https://bark.example.com" required>
           <p class="hint">填写 Bark 服务器地址，可省略或包含 <code>/push</code> 路径；默认只允许公网目标，内网地址需要服务端配置 NOTIFY_WEBHOOK_ALLOWED_HOSTS 白名单。</p>
+        </div>
+        <div class="form-row">
+          <div class="field">
+            <label for="channel-bark-group">通知分组 group</label>
+            <input id="channel-bark-group" type="text" maxlength="256" value="${esc(cfg.group || 'notify-hub')}" placeholder="notify-hub">
+            <p class="hint">用于 iOS 通知分组，留空默认使用 notify-hub。</p>
+          </div>
+          <div class="field">
+            <label for="channel-bark-level">通知级别 level</label>
+            <select id="channel-bark-level">
+              ${option('active', 'active（默认，正常提醒）', level)}
+              ${option('passive', 'passive（静默通知）', level)}
+              ${option('timeSensitive', 'timeSensitive（时效性通知）', level)}
+              ${option('critical', 'critical（重要警告）', level)}
+            </select>
+            <p class="hint">critical 需要 iOS 重要警告权限。</p>
+          </div>
         </div>
         <div class="form-row">
           <div class="field">
@@ -2354,7 +2372,7 @@
             <input id="channel-bark-timeout" type="number" min="1" max="120" value="${esc(cfg.timeout_seconds || 10)}">
           </div>
         </div>
-        <p class="hint">通知标题和正文会作为 Bark 推送的 title 和 body 发送；首版仅支持服务地址、设备密钥和超时配置。</p>
+        <p class="hint">通知标题和正文会作为 Bark 推送的 title 和 body 发送；group 和 level 随请求发送到 Bark。</p>
       `;
     }
 
@@ -2514,7 +2532,11 @@
       if (!hasExistingKey && (!deviceKey || deviceKey === '***')) {
         throw new Error('请填写 Bark 设备密钥');
       }
-      const config = { url, timeout_seconds: timeout };
+      const group = valueOf('channel-bark-group').trim() || 'notify-hub';
+      if ([...group].length > 256) throw new Error('Bark 通知分组最多 256 个字符');
+      if (/[\u0000-\u001f\u007f]/.test(group)) throw new Error('Bark 通知分组不能包含控制字符');
+      const level = valueOf('channel-bark-level') || 'active';
+      const config = { url, group, level, timeout_seconds: timeout };
       if (deviceKey && deviceKey !== '***') config.device_key = deviceKey;
       return config;
     }
