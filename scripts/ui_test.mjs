@@ -466,11 +466,17 @@ try {
   assert.equal(await page.locator('#send-key-route').inputValue(), '', 'route must be explicitly selected');
   await page.selectOption('#send-key-route', route1.id);
   await page.fill('#send-key-name', 'primary');
+  assert.equal(await page.locator('form[data-form="send-key"] input[type="datetime-local"]').count(), 0, 'send key creation must not use a date picker');
+  assert.equal(await page.inputValue('#send-key-expires-days'), '', 'send key validity must default to never expire');
+  await page.fill('#send-key-expires-days', '30');
+  const sendKeyCreatedAt = Date.now();
   const keyResponse = await submitAndWait('form[data-form="send-key"]', 'POST', '/api/v1/send-keys', 201);
   const createdKey = await keyResponse.json();
   assert.match(createdKey.api_key, /^nh_send_/, 'new send key must be returned once in full');
   assert.equal(createdKey.route_id, route1.id);
   assert.equal(createdKey.route_name, routeNameEdited);
+  assert.ok(createdKey.expires_at, 'send key created with days must have expires_at');
+  assert.ok(Math.abs(Date.parse(createdKey.expires_at) - (sendKeyCreatedAt + 30 * 24 * 60 * 60 * 1000)) < 5 * 60 * 1000, 'send key expiry must be about 30 days from creation');
   assert.equal('allowed_channels' in createdKey, false, 'send key response must not include allowed_channels');
   await page.locator('#new-send-key-title').waitFor({ state: 'visible' });
   assert.equal((await page.locator('.key-secret').textContent()).trim(), createdKey.api_key);
@@ -505,12 +511,14 @@ try {
   assert.equal(await page.inputValue('#send-key-name'), '', 'rotation must leave name empty');
   assert.equal(await page.inputValue('#send-key-route'), route1.id, 'rotation must preselect the original route');
   assert.equal(await page.locator('input[name="send-key-channel"]').count(), 0);
+  assert.equal(await page.inputValue('#send-key-expires-days'), '', 'rotation must default to never expire');
   await page.fill('#send-key-name', 'rotated');
   const rotatedResponse = await submitAndWait('form[data-form="send-key"]', 'POST', '/api/v1/send-keys', 201);
   const rotatedKey = await rotatedResponse.json();
   assert.match(rotatedKey.api_key, /^nh_send_/);
   assert.equal(rotatedKey.route_id, route1.id);
   assert.equal(rotatedKey.route_name, routeNameEdited);
+  assert.equal(rotatedKey.expires_at, null, 'empty validity must create a never-expiring send key');
   await page.locator('#new-send-key-title').waitFor({ state: 'visible' });
   assert.match(await page.locator('.modal-card').textContent(), /旧密钥「primary」仍然有效/);
   assert.match(await page.locator('.modal-card').textContent(), new RegExp(routeNameEdited));
@@ -816,6 +824,24 @@ try {
   assert.equal(await page.inputValue('#filter-route'), '');
   assert.equal(await page.inputValue('#filter-from'), '');
   assert.equal(await page.inputValue('#filter-to'), '');
+
+  // 5.1. Admin key creation uses days or never-expire instead of a date picker.
+  await goNav('admin-keys', 'button[data-action="new-admin-key"]');
+  await page.locator('button[data-action="new-admin-key"]').click();
+  await page.locator('#admin-key-modal-title').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('form[data-form="admin-key"] input[type="datetime-local"]').count(), 0, 'admin key creation must not use a date picker');
+  assert.equal(await page.inputValue('#admin-key-expires-days'), '', 'admin key validity must default to never expire');
+  await page.fill('#admin-key-name', `admin-${suffix}`);
+  await page.fill('#admin-key-expires-days', '7');
+  const adminKeyCreatedAt = Date.now();
+  const adminKeyResponse = await submitAndWait('form[data-form="admin-key"]', 'POST', '/api/v1/admin-keys', 201);
+  const createdAdminKey = await adminKeyResponse.json();
+  assert.ok(createdAdminKey.api_key, 'new admin key must be returned once in full');
+  assert.ok(createdAdminKey.expires_at, 'admin key created with days must have expires_at');
+  assert.ok(Math.abs(Date.parse(createdAdminKey.expires_at) - (adminKeyCreatedAt + 7 * 24 * 60 * 60 * 1000)) < 5 * 60 * 1000, 'admin key expiry must be about 7 days from creation');
+  await page.locator('#new-admin-key-title').waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: '我已保存，关闭' }).click();
+  await page.locator('#new-admin-key-title').waitFor({ state: 'detached' });
 
   // 6. Logout, reject the old password and allow login with the new password.
   await page.locator('button[data-action="logout"]').click();
