@@ -324,6 +324,14 @@ try {
   const barkRow = () => page.locator('.table-card .data-table tbody tr', { hasText: barkChannelName });
   await barkRow().waitFor({ state: 'visible' });
   assert.match(await barkRow().textContent(), /Bark/);
+  const barkTypeBadge = barkRow().locator('.badge-type');
+  assert.equal(await barkTypeBadge.textContent(), 'Bark');
+  const barkBadgeColors = await barkTypeBadge.evaluate((el) => {
+    const style = getComputedStyle(el);
+    return { background: style.backgroundColor, color: style.color };
+  });
+  assert.equal(barkBadgeColors.background, 'rgb(255, 237, 213)', 'Bark type badge must have a background color');
+  assert.equal(barkBadgeColors.color, 'rgb(194, 65, 12)', 'Bark type badge must have a text color');
   const barkSummary = await barkRow().locator('.config-summary').textContent();
   assert.ok(barkSummary.includes(barkURL), 'Bark summary must show server URL');
   assert.ok(barkSummary.includes(`group=${barkGroup}`), 'Bark summary must show group');

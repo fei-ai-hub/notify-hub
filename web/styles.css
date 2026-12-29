@@ -910,6 +910,11 @@ textarea:disabled {
   color: #15803d;
 }
 
+.badge-type.type-bark {
+  background: #ffedd5;
+  color: #c2410c;
+}
+
 /* Channel picker */
 
 .channel-picker {
