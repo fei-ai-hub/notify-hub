@@ -529,7 +529,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 - Webhook 自定义 `headers` 会校验名称和值，并禁止覆盖 `Host`、`Content-Length` 等客户端管理的头
 - 配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 后，Webhook URL 的主机必须在白名单内，否则创建/更新返回 `400`
 - IM 推送桥 `config` 为 `{"url":"<完整 /send 端点>","secret":"<至少 16 字符>","timeout_seconds":10,"alias":"<可选>","target":"<可选>","bot":"<可选>"}`：`url` 必须为不含用户信息的 `http`/`https` 地址，`timeout_seconds` 可选且范围 1-120；`alias`（上游 `im-push-bridge` 别名，推荐）、`target`（`targetId` 或 `botId/targetId`，覆盖 alias）与 `bot`（`botId`，覆盖 alias）均可选，去除首尾空白后为空视为未设置并从请求体省略，非空最多 256 个 Unicode 字符且不允许控制字符；其主机与 Webhook 共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 白名单策略，默认拒绝回环/私网目标
-- Bark `config` 为 `{"url":"https://bark.example.com","device_key":"example-device-key","timeout_seconds":10}`：`url` 必填，仅允许 `http`/`https`、禁止 userinfo/query/fragment，路径仅允许空、`/` 或 `/push`；`device_key` 必填、去除首尾空白后 1-256 个 Unicode 字符且禁止控制字符，是只写字段（响应为 `***`）；`timeout_seconds` 可选且范围 1-120，默认 10；其主机与 Webhook 共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 白名单策略，默认拒绝回环/私网目标
+- Bark `config` 为 `{"url":"https://bark.example.com","device_key":"example-device-key","group":"notify-hub","level":"active","timeout_seconds":10}`：`url` 必填，仅允许 `http`/`https`、禁止 userinfo/query/fragment，路径仅允许空、`/` 或 `/push`；`device_key` 必填、去除首尾空白后 1-256 个 Unicode 字符且禁止控制字符，是只写字段（响应为 `***`）；`group` 可选、去除首尾空白后为空默认 `notify-hub`、最多 256 个 Unicode 字符且禁止控制字符；`level` 可选、去除首尾空白后为空默认 `active`，仅允许 `active`/`passive`/`timeSensitive`/`critical`（`critical` 需要 iOS 重要警告权限）；`timeout_seconds` 可选且范围 1-120，默认 10；其主机与 Webhook 共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 白名单策略，默认拒绝回环/私网目标
 - 邮件渠道 `config` 为 `{"sender_id":"...","to":["..."]}`：`sender_id` 必须引用已存在的发信配置，`to` 至少包含一个合法收件地址；多个收件人属于同一渠道
 - 邮件渠道禁止内联 SMTP 字段；旧版本内联配置会在升级启动时自动迁移为共享发信配置
 
@@ -554,7 +554,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 - 修改 `config` 时按原渠道类型重新校验
 - Webhook 敏感字段保留旧值：省略 `headers`，或把值原样回传 `***`；其他字段按整体替换处理
 - IM 推送桥 `secret` 为只写字段：省略或原样回传 `***` 保留旧密钥，传入新值则替换；其他字段按整体替换处理，省略 `alias`/`target`/`bot` 会移除对应目标键
-- Bark `device_key` 为只写字段：省略或原样回传 `***` 保留旧密钥，传入新值则替换；无旧值且回传 `***` 返回 `400`；其他字段按整体替换处理
+- Bark `device_key` 为只写字段：省略或原样回传 `***` 保留旧密钥，传入新值则替换；无旧值且回传 `***` 返回 `400`；其他字段按整体替换处理，省略 `group`/`level` 时按默认值生效（已有旧配置缺失字段时发送也使用默认值）
 - 邮件渠道修改 `config` 时按整体替换 `sender_id` / `to`，并校验发信配置存在
 - 试图修改 `type` 返回 `400`
 - 成功返回更新后的渠道对象
@@ -621,7 +621,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 - `channel_disabled`：渠道当前被禁用
 - `severity_below_minimum`：通知 `severity < min_severity`
 
-`skipped` 投递不发起外部调用、不创建 `delivery_attempts`（`attempts` 为空/省略），`error` 为空字符串，`finished_at` 等于通知创建时间，仍保存与其他投递一致的脱敏 `channel_config` 快照（发送密钥响应仍不返回该快照）。`attempts` 记录实际投递的尝试历史，按 `attempt` 升序排列（从 1 开始）：`attempt` 为序号，`status` 为 `success` 或 `failed`，`error` 为失败原因（成功时省略），`started_at` / `finished_at` 为本次尝试的开始/结束时间；升级前已有的投递记录会回填为第 1 次尝试。`channel_config` 是投递时的脱敏配置快照，渠道后续修改或删除后仍可追溯当时的 URL、收件人等目标信息；邮件渠道快照包含解析后的 SMTP 主机、发件人、收件人和脱敏密码 `***`，IM 推送桥快照中的 `secret`、Bark 快照中的 `device_key` 同样脱敏为 `***`。使用发送密钥调用 `POST /notifications` 时，`deliveries` 中不包含 `channel_config`；管理员密钥始终可见。
+`skipped` 投递不发起外部调用、不创建 `delivery_attempts`（`attempts` 为空/省略），`error` 为空字符串，`finished_at` 等于通知创建时间，仍保存与其他投递一致的脱敏 `channel_config` 快照（发送密钥响应仍不返回该快照）。`attempts` 记录实际投递的尝试历史，按 `attempt` 升序排列（从 1 开始）：`attempt` 为序号，`status` 为 `success` 或 `failed`，`error` 为失败原因（成功时省略），`started_at` / `finished_at` 为本次尝试的开始/结束时间；升级前已有的投递记录会回填为第 1 次尝试。`channel_config` 是投递时的脱敏配置快照，渠道后续修改或删除后仍可追溯当时的 URL、收件人等目标信息；邮件渠道快照包含解析后的 SMTP 主机、发件人、收件人和脱敏密码 `***`，IM 推送桥快照中的 `secret`、Bark 快照中的 `device_key` 同样脱敏为 `***`；Bark 快照保留 `group`/`level` 配置。使用发送密钥调用 `POST /notifications` 时，`deliveries` 中不包含 `channel_config`；管理员密钥始终可见。
 
 服务启动时会收尾上次进程遗留的 `processing` 通知，并修复任何仍包含 `pending` 投递的通知：`pending` 投递标记为 `failed` 并写入中断原因并同步补记/更新失败尝试，通知状态仅根据实际投递与 `skipped` 情况重新汇总为 `success` / `partial` / `failed` / `skipped`。这些记录不会自动重新投递。
 

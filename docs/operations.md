@@ -71,7 +71,7 @@ NOTIFY_SECRET_KEY=<64 位十六进制密钥>
 ### Webhook、IM 推送桥与 Bark 出站策略
 
 - Webhook、IM 推送桥与 Bark 共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 出站白名单（精确主机、`*.example.com`、IP 或 CIDR，逗号分隔）；未配置时只允许公网目标，私网、CGNAT、回环、链路本地和其他保留地址在配置校验及拨号阶段都会被拒绝。
-- IM 推送桥 `secret` 与 Bark `device_key` 以 AES-256-GCM 加密落库，API 响应显示为 `***`，PATCH 省略或回传 `***` 保留旧密钥。Bark 渠道首版只支持服务地址、设备密钥和超时，向 `/push` 发送标题和正文；两者都不跟随重定向，避免鉴权信息泄露。
+- IM 推送桥 `secret` 与 Bark `device_key` 以 AES-256-GCM 加密落库，API 响应显示为 `***`，PATCH 省略或回传 `***` 保留旧密钥。Bark 渠道支持服务地址、设备密钥、超时、通知分组 `group`（默认 `notify-hub`）和中断级别 `level`（默认 `active`，支持 `active`/`passive`/`timeSensitive`/`critical`），向 `/push` 发送标题、正文、`group` 和 `level`；两者都不跟随重定向，避免鉴权信息泄露。
 - 若 IM 推送桥运行在本机或内网，例如 `http://bridge.internal.example/api/dsh-im-push/send`，除把对应主机/IP 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 外，还需确认容器能访问该地址；推荐在渠道配置中填写可选 `alias`（上游 DSH Plugins 中配置的别名，可从 `GET /api/dsh-im-push/chats` 返回的 `aliases` 查看），通常无需填写高级覆盖项 `target` / `bot`，必要时仅对可信内网开启 `allowRemote`。
 - 若 Bark 服务运行在公网并配置了受限白名单（例如白名单仅包含部分内网主机），需要把 Bark 主机加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`；服务位于内网时还需确认容器网络可达；不要把真实设备密钥写入文档或日志。
 
@@ -317,6 +317,7 @@ curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
 | IM 推送桥返回 `409 chat-ambiguous` | 上游存在多个会话，优先给渠道配置 `alias`（或 `target`，必要时同时配置 `bot`）；可从上游 `GET /api/dsh-im-push/chats` 获取 `aliases`/会话标识 |
 | Bark 返回 HTTP 400 `failed to get device token` / `device key is empty` | 检查渠道 `device_key` 是否填写正确且未被截断/替换；必要时在 Bark App 中重新复制设备密钥并更新渠道（PATCH 留空或 `***` 会保留旧值） |
 | Bark 投递超时或返回非 2xx | 检查 Bark 服务地址、网络可达性和 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 白名单；错误信息最多保留 512 字节且不会输出设备密钥，可在渠道配置中调大 `timeout_seconds`（1-120） |
+| Bark 渠道 `level`/`group` 配置无效 | `level` 只能是 `active`/`passive`/`timeSensitive`/`critical`（区分大小写）；`group` 最多 256 个字符且不能包含控制字符，留空使用默认 `notify-hub`；`critical` 需要 iOS 重要警告权限 |
 | 指标 401 | `/metrics` 只接受管理员密钥或管理员会话，发送密钥无效 |
 | Web 登录提示需要修改密码 | 首次登录或通过环境变量重置了密码，先修改密码再进入管理台 |
 | 忘记 Web 登录密码 | 在 `.env` 设置新的 `NOTIFY_ADMIN_PASSWORD`（至少 12 字符）并重启容器，登录后按提示修改 |
