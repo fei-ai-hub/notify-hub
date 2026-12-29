@@ -26,6 +26,7 @@ const (
 	authRateLimitKey     = "auth_rate_limit_key"
 	authRouteIDKey       = "auth_route_id"
 	authApplicationIDKey = "auth_application_id"
+	authSendKeyKey       = "auth_send_key"
 
 	authScopeAdmin = "admin"
 	authScopeSend  = "send"
@@ -146,6 +147,7 @@ func authMiddleware(allowSend bool, sessions *session.Manager, authFailures *aut
 					}
 					setSendKeyScope(c, key.RouteID, "send:"+key.ID)
 					c.Set(authApplicationIDKey, key.ApplicationID)
+					c.Set(authSendKeyKey, key)
 					c.Next()
 					return
 				}
@@ -214,6 +216,15 @@ func authApplicationIDFrom(c *gin.Context) string {
 	}
 	id, _ := value.(string)
 	return id
+}
+
+func authSendKeyFrom(c *gin.Context) *model.SendKey {
+	value, ok := c.Get(authSendKeyKey)
+	if !ok {
+		return nil
+	}
+	key, _ := value.(*model.SendKey)
+	return key
 }
 
 func safeMethod(method string) bool {

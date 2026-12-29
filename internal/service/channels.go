@@ -37,22 +37,6 @@ func (s *Service) ListChannels(ctx context.Context) ([]model.Channel, error) {
 	return s.store.ListChannels(ctx)
 }
 
-// ListEnabledChannels returns every enabled channel for administrator manual
-// sends and for the admin variant of GET /send/channels.
-func (s *Service) ListEnabledChannels(ctx context.Context) ([]model.Channel, error) {
-	all, err := s.store.ListChannels(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list channels: %w", err)
-	}
-	supported := make([]model.Channel, 0, len(all))
-	for i := range all {
-		if all[i].Enabled {
-			supported = append(supported, all[i])
-		}
-	}
-	return supported, nil
-}
-
 // GetChannel returns one channel.
 func (s *Service) GetChannel(ctx context.Context, id string) (*model.Channel, error) {
 	return s.store.GetChannel(ctx, id)

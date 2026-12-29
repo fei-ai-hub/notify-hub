@@ -111,48 +111,59 @@ func (h *Handlers) sendNotificationViaRoute(c *gin.Context) {
 	c.JSON(http.StatusCreated, notificationForScope(c, notification))
 }
 
-func (h *Handlers) listSupportedChannels(c *gin.Context) {
-	if c.GetString(authScopeKey) == authScopeSend {
-		bindings, err := h.service.ListRouteChannels(c.Request.Context(), authApplicationIDFrom(c), authRouteIDFrom(c))
-		if err != nil {
-			h.serviceError(c, err)
-			return
-		}
-		items := make([]routeSupportedChannelView, 0, len(bindings))
-		for _, binding := range bindings {
-			items = append(items, routeSupportedChannelView{
-				ID:          binding.ChannelID,
-				Name:        binding.ChannelName,
-				Type:        binding.ChannelType,
-				MinSeverity: binding.MinSeverity,
-			})
-		}
-		c.JSON(http.StatusOK, gin.H{"items": items})
+func (h *Handlers) getSendContext(c *gin.Context) {
+	if c.GetString(authScopeKey) != authScopeSend {
+		respondError(c, http.StatusForbidden, "forbidden", "API key does not have permission for this endpoint")
 		return
 	}
-	channels, err := h.service.ListEnabledChannels(c.Request.Context())
+	key := authSendKeyFrom(c)
+	if key == nil {
+		h.logger.Error("send key missing from auth context", "request_id", requestIDFrom(c))
+		respondError(c, http.StatusInternalServerError, "internal_error", "internal server error")
+		return
+	}
+	contextInfo, err := h.service.GetSendKeyContext(c.Request.Context(), key)
 	if err != nil {
 		h.serviceError(c, err)
 		return
 	}
-	items := make([]supportedChannelView, 0, len(channels))
-	for i := range channels {
-		items = append(items, supportedChannelView{
-			ID:   channels[i].ID,
-			Name: channels[i].Name,
-			Type: channels[i].Type,
+	channels := make([]sendContextChannelView, 0, len(contextInfo.Channels))
+	for _, binding := range contextInfo.Channels {
+		channels = append(channels, sendContextChannelView{
+			ID:          binding.ChannelID,
+			Name:        binding.ChannelName,
+			Type:        binding.ChannelType,
+			MinSeverity: binding.MinSeverity,
 		})
 	}
-	c.JSON(http.StatusOK, gin.H{"items": items})
+	c.JSON(http.StatusOK, sendContextView{
+		KeyID:           contextInfo.KeyID,
+		KeyName:         contextInfo.KeyName,
+		KeyHint:         contextInfo.KeyHint,
+		ExpiresAt:       contextInfo.ExpiresAt,
+		ApplicationID:   contextInfo.ApplicationID,
+		ApplicationName: contextInfo.ApplicationName,
+		RouteID:         contextInfo.RouteID,
+		RouteName:       contextInfo.RouteName,
+		RouteEnabled:    contextInfo.RouteEnabled,
+		Channels:        channels,
+	})
 }
 
-type supportedChannelView struct {
-	ID   string            `json:"id"`
-	Name string            `json:"name"`
-	Type model.ChannelType `json:"type"`
+type sendContextView struct {
+	KeyID           string                   `json:"key_id"`
+	KeyName         string                   `json:"key_name"`
+	KeyHint         string                   `json:"key_hint"`
+	ExpiresAt       *time.Time               `json:"expires_at"`
+	ApplicationID   string                   `json:"application_id"`
+	ApplicationName string                   `json:"application_name"`
+	RouteID         string                   `json:"route_id"`
+	RouteName       string                   `json:"route_name"`
+	RouteEnabled    bool                     `json:"route_enabled"`
+	Channels        []sendContextChannelView `json:"channels"`
 }
 
-type routeSupportedChannelView struct {
+type sendContextChannelView struct {
 	ID          string            `json:"id"`
 	Name        string            `json:"name"`
 	Type        model.ChannelType `json:"type"`

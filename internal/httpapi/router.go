@@ -159,9 +159,9 @@ func NewRouter(cfg config.Config, svc *service.Service, creds *auth.Manager, log
 	adminAPI.GET("/notifications/:id", handlers.getNotification)
 
 	api.POST("/notifications", adminOrSend, rateLimit, handlers.sendNotification)
-	// Send-only keys can discover which channels their key may target without
-	// gaining access to admin channel configs or notification history.
-	api.GET("/send/channels", adminOrSend, rateLimit, handlers.listSupportedChannels)
+	// Send-only keys can inspect their own key, application, route and enabled
+	// route channels without gaining access to admin configs or notification history.
+	api.GET("/send/context", adminOrSend, rateLimit, handlers.getSendContext)
 
 	router.NoRoute(func(c *gin.Context) {
 		respondError(c, http.StatusNotFound, "not_found", "route not found")
