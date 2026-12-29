@@ -7,7 +7,7 @@
 接入只需要三步：
 
 1. 由管理员在 notify-hub 中创建并启用目标渠道，创建归属接入方的应用，在应用下创建任务路由（配置渠道绑定及各渠道最低告警级别），再创建绑定该任务路由的发送密钥并提供给接入方。
-2. 外部程序调用 `GET /api/v1/send/channels` 查询当前密钥绑定路由中可用的渠道及 `min_severity`（可选，但推荐在启动或配置校验时调用）。
+2. 外部程序调用 `GET /api/v1/send/context` 查询当前密钥对应的应用、任务路由、路由启用状态及可用渠道与 `min_severity`（推荐在启动或配置校验时调用）。
 3. 外部程序调用 `POST /api/v1/notifications` 提交标题、内容、严重级别和 metadata；**不要传 `channels`**，服务端按密钥绑定的任务路由自动选择并过滤渠道。
 
 生产环境地址（以管理员提供的实际地址为准）：
@@ -33,7 +33,7 @@ API 基础地址：https://notify.example.com/api/v1
    - Bark 渠道：填写 Bark 服务地址、Bark App 中的设备密钥 `device_key`（只写字段，后续编辑留空保留）、可选通知分组 `group`（默认 `notify-hub`）、可选通知级别 `level`（默认 `active`，支持 `active`/`passive`/`timeSensitive`/`critical`）和可选超时。
    - 日志渠道：写入 notify-hub 本地日志。
 2. **创建应用、任务路由并分配发送密钥**：先在 Web 管理台「应用」创建归属业务系统的应用；展开该应用，在「任务路由」区域创建路由，填写名称、启用状态、至少一个渠道绑定及该渠道的最低接收级别（`info`/`warning`/`critical`；同一路由不能重复绑定同一渠道）。再点击「新建密钥」创建发送密钥并选择所属任务路由，把完整密钥通过安全渠道提供给接入方。完整内容只在创建时显示一次，关闭创建结果弹窗后无法再次查看。创建时可设置可选过期时间，到期后请求返回 `401`，需要管理员在同一应用下创建新密钥并重新分配（旧密钥可随后删除，历史通知仍关联原应用与路由）。管理员可随时停用应用：停用后该应用所有发送密钥的请求立即返回 `401` 且无法新建密钥，历史与密钥保留，重新启用后未过期密钥恢复可用。管理台发送密钥列表展示最近使用时间（`last_used_at`）与鉴权成功次数（`use_count`）；「轮换」会预填原密钥的任务路由，新密钥创建后可确认删除旧密钥（不会自动删除）；旧密钥无路由绑定时可用「调整路由」补绑。
-3. **确定任务投递策略**：路由按每个渠道绑定的 `min_severity` 过滤通知：`info < warning < critical`，通知级别低于渠道最低级别的记录为 `skipped`（原因 `severity_below_minimum`）且不会调用该渠道；已禁用渠道记录 `skipped`（`channel_disabled`），渠道缺失/不可用记录 `skipped`（`channel_unavailable`）。查询接口只返回绑定路由中已启用的渠道及 `min_severity`。同一应用可配置多个路由供不同业务任务使用，同一路由可被多个发送密钥共享；应用内发送密钥名称唯一，不同应用可以使用相同名称。
+3. **确定任务投递策略**：路由按每个渠道绑定的 `min_severity` 过滤通知：`info < warning < critical`，通知级别低于渠道最低级别的记录为 `skipped`（原因 `severity_below_minimum`）且不会调用该渠道；已禁用渠道记录 `skipped`（`channel_disabled`），渠道缺失/不可用记录 `skipped`（`channel_unavailable`）。上下文查询接口返回密钥对应的应用/路由信息，以及绑定路由中已启用的渠道及 `min_severity`。同一应用可配置多个路由供不同业务任务使用，同一路由可被多个发送密钥共享；应用内发送密钥名称唯一，不同应用可以使用相同名称。
 4. **提供接入信息**：API 基础地址、发送密钥、所属应用与任务路由（用于理解投递范围和级别阈值）、各渠道最低级别约定、通知级别约定、幂等键命名约定（如有）。使用发送密钥发送的通知会归属该密钥所属应用与任务路由，管理员可在通知记录中按应用或路由查询；管理员还可按时间范围、关键词、渠道、通知状态/投递状态（含 `skipped`）筛选、导出 CSV/JSON、删除通知，并查看每次投递尝试历史或在通知详情中手动重试失败渠道（`skipped` 不重试）。
 
 外部程序不需要也不应获取 SMTP 密码、Webhook 鉴权头、IM 推送桥密钥、Bark 设备密钥、管理员密钥或 Web 登录账号。
@@ -80,18 +80,27 @@ Authorization: Bearer <发送密钥>
 | 同步投递超时 | 服务端默认 15 秒；客户端请求超时建议不小于 25 秒 |
 | 通知保留期 | 默认 30 天（以服务端 `NOTIFY_RETENTION_DAYS` 配置为准） |
 
-## 4. 查询当前密钥可用渠道
+## 4. 查询当前密钥上下文与可用渠道
 
 ```http
-GET /api/v1/send/channels
+GET /api/v1/send/context
 X-API-Key: <发送密钥>
 ```
 
-返回当前发送密钥绑定任务路由中可投递的**已启用**渠道及每个渠道的最低级别，不包含渠道配置或任何敏感信息：
+仅发送密钥可用；管理员密钥或 Web 会话调用返回 `403 forbidden`。返回当前密钥元数据、所属应用、绑定任务路由和绑定路由中可投递的**已启用**渠道，不包含渠道配置、完整密钥或密钥摘要：
 
 ```json
 {
-  "items": [
+  "key_id": "0199c0b0-...",
+  "key_name": "production-sender",
+  "key_hint": "nh_send_…a1b2",
+  "expires_at": null,
+  "application_id": "0199c0b5-...",
+  "application_name": "告警系统",
+  "route_id": "0199c0d0-...",
+  "route_name": "生产告警",
+  "route_enabled": true,
+  "channels": [
     {
       "id": "0199c0a1-...",
       "name": "ops-mail",
@@ -112,17 +121,18 @@ X-API-Key: <发送密钥>
 
 | 字段 | 说明 |
 | --- | --- |
-| `id` | 渠道 ID（发送时不需要传渠道，可用于日志/审计关联） |
-| `name` | 渠道名称 |
-| `type` | 渠道类型：`webhook`、`email`、`im_push_bridge`、`bark` 或 `log` |
-| `min_severity` | 该渠道在绑定路由中的最低接收级别；仅用于说明/排查，不要求发送时传入 |
+| `key_id` / `key_name` / `key_hint` / `expires_at` | 当前发送密钥的 ID、名称、提示和过期时间；不返回完整密钥或摘要 |
+| `application_id` / `application_name` | 当前密钥所属应用 |
+| `route_id` / `route_name` / `route_enabled` | 当前绑定的任务路由及启用状态 |
+| `channels` | 绑定路由中已启用渠道的 `id`/`name`/`type`/`min_severity`；仅用于说明/排查，发送时不传渠道 |
 
 说明：
 
-- 已禁用渠道不会返回；结果按渠道名称稳定排序。
-- 发送密钥未绑定路由返回 `403 route_not_configured`，路由不存在或不属于所属应用返回 `403 route_unavailable`，路由已禁用返回 `403 route_disabled`；接口不存在则返回 `404`（服务端版本较旧）。
-- 应用/路由禁用或调整后返回内容随之变化；调用方应按 `POST /notifications` 返回的 `status`/`deliveries` 判断每次投递结果。
-- 路由调整（新增/移除/启停渠道或修改 `min_severity`）只影响之后创建的通知，不改变已创建通知的幂等重放结果。
+- 密钥有效时返回 `200`，即使路由未绑定、不可用或已禁用；此时 `route_enabled=false` 且 `channels=[]`（未绑定旧密钥的 `route_id`/`route_name` 为空；路由不可用时保留存储的 `route_id`、`route_name` 为空）。
+- `channels` 只包含已启用渠道，按渠道名称稳定排序，不含配置；路由禁用/未绑定/不可用或没有已启用渠道时为空数组。
+- 路由停用、未绑定或不可用时，新发送请求仍按原因返回 `403 route_not_configured` / `route_unavailable` / `route_disabled`；已有幂等键重放不受路由禁用影响。
+- 应用/路由禁用或调整后上下文随之变化；调用方应按 `POST /notifications` 返回的 `status`/`deliveries` 判断每次投递结果。
+- 旧 `GET /api/v1/send/channels` 接口已移除，调用返回 `404`；请改为 `/api/v1/send/context` 并读取 `channels` 字段。
 
 ## 5. 发送通知
 
@@ -289,7 +299,7 @@ Idempotency-Key: payment-order-12345-failed-20261216-1
 
 ## 8. 调用示例
 
-以下示例中目标渠道由管理员配置的任务路由决定；`GET /api/v1/send/channels` 可用于核对路由中已启用渠道的名称与 `min_severity`，但发送请求无需也不会传渠道。
+以下示例中目标渠道由管理员配置的任务路由决定；`GET /api/v1/send/context` 可用于核对密钥对应的应用/路由及启用渠道名称与 `min_severity`，但发送请求无需也不会传渠道。
 
 ### curl
 
@@ -300,10 +310,10 @@ export NOTIFY_HUB_BASE='https://notify.example.com'
 export NOTIFY_HUB_SEND_KEY='<由管理员安全提供的发送密钥>'
 ```
 
-查询当前可用渠道：
+查询当前密钥对应的应用、路由与可用渠道：
 
 ```bash
-curl -sS "$NOTIFY_HUB_BASE/api/v1/send/channels" \
+curl -sS "$NOTIFY_HUB_BASE/api/v1/send/context" \
   -H "X-API-Key: $NOTIFY_HUB_SEND_KEY"
 ```
 
@@ -334,15 +344,15 @@ BASE_URL = os.environ.get("NOTIFY_HUB_BASE", "https://notify.example.com").rstri
 SEND_KEY = os.environ["NOTIFY_HUB_SEND_KEY"]
 
 
-def list_channels(timeout=10):
-    """返回当前发送密钥绑定路由中的已启用渠道（含 min_severity）。"""
+def get_context(timeout=10):
+    """返回当前发送密钥的应用/路由上下文及可用渠道。"""
     resp = requests.get(
-        f"{BASE_URL}/api/v1/send/channels",
+        f"{BASE_URL}/api/v1/send/context",
         headers={"X-API-Key": SEND_KEY},
         timeout=timeout,
     )
     resp.raise_for_status()
-    return resp.json()["items"]
+    return resp.json()
 
 
 def send_notification(
@@ -390,8 +400,9 @@ def send_notification(
 
 
 if __name__ == "__main__":
-    available = list_channels()
-    print("route channels:", [(item["name"], item["min_severity"]) for item in available])
+    context = get_context()
+    print("application:", context["application_name"], "route:", context["route_name"], "enabled:", context["route_enabled"])
+    print("route channels:", [(item["name"], item["min_severity"]) for item in context["channels"]])
 
     result = send_notification(
         title="部署完成",
@@ -420,7 +431,7 @@ if __name__ == "__main__":
 
 实际投递是同步并发执行的，不会自动重试；每次实际投递尝试会记录尝试历史，`skipped` 投递不产生尝试记录。若需要失败重发，由调用方使用新的幂等键重新发送（如果路由规则或级别未变，低级别渠道仍会跳过），或联系管理员在通知详情中手动重试失败渠道（管理员重试使用当前渠道配置，只重试 `failed`，不改变已成功或已跳过投递，也不改变已有尝试记录）。
 
-发送密钥只能调用发送接口和渠道查询接口，不能查询通知历史、投递详情或管理渠道；需要历史记录或排查详情时联系管理员使用管理员密钥或 Web 管理台。
+发送密钥只能调用发送接口和上下文查询接口，不能查询通知历史、投递详情或管理渠道；需要历史记录或排查详情时联系管理员使用管理员密钥或 Web 管理台。
 
 ## 10. 上线检查清单
 
@@ -448,8 +459,8 @@ if __name__ == "__main__":
 - 应用/路由支持启用/停用，停用应用的发送密钥统一返回 `401` 且禁止新建密钥；禁用路由的新发送返回 `403 route_disabled`；
 - 发送密钥记录 `last_used_at` 与 `use_count`，管理台支持轮换预填任务路由并确认删除旧密钥；旧密钥未绑定路由返回 `403 route_not_configured`，不会自动把旧空 `allowed_channels` 转成广播；
 - 幂等键按绑定路由作用域隔离，不同路由/应用可复用同一 `Idempotency-Key`，同路由密钥轮换共享作用域；路由禁用后已有幂等键仍可重放；
-- `GET /api/v1/send/channels` 发送密钥返回路由绑定中已启用渠道及 `min_severity`，管理员返回全部启用渠道；路由未绑定/不可用/禁用返回对应 `403`；
+- `GET /api/v1/send/context` 仅发送密钥可用，返回密钥/应用/路由元数据及路由绑定中已启用渠道与 `min_severity`；管理员调用返回 `403`；路由未绑定/不可用/禁用时仍返回 `200`（`route_enabled=false`、`channels=[]`）；旧 `/api/v1/send/channels` 已移除返回 `404`；
 - 渠道类型新增 `bark`，支持自建 Bark 服务基础推送（`url`/只写 `device_key`/`timeout_seconds`/`group`/`level`），不支持其它高级参数；`group`/`level` 仅在管理员渠道配置中设置，下游发送请求不变；
 - 通知状态与投递状态筛选支持 `skipped`，通知筛选支持 `route_id`，管理员可导出 CSV/JSON（不含 `channel_config`；CSV 含 `route_id`/`route_name`/`skipped_count`）、删除通知、查看投递尝试历史并手动重试失败渠道（不重试 `skipped`）；渠道仍被路由绑定时禁止删除（`409 channel_in_use`）。
 
-接入前建议先调用一次 `GET /api/v1/send/channels` 验证版本与密钥；若返回 `403 route_not_configured` / `route_unavailable` / `route_disabled`，按错误码联系管理员处理路由绑定或启停；若返回 `404`，说明当前服务端版本尚未包含该接口，请联系管理员确认部署版本。旧版本可能仍要求传 `channels`，请勿同时兼容发送 `channels`，因为本版本会拒绝携带 `channels` 的发送密钥请求。
+接入前建议先调用一次 `GET /api/v1/send/context` 验证版本与密钥：`200` 时核对返回的应用/路由信息和 `route_enabled`，若 `route_enabled=false` 或 `channels=[]` 联系管理员检查路由绑定、渠道状态或启停；`401` 时检查密钥是否过期/删除或应用是否停用；`404` 说明当前服务端版本尚未包含该接口，请联系管理员确认部署版本。旧版本可能仍要求传 `channels`，请勿同时兼容发送 `channels`，因为本版本会拒绝携带 `channels` 的发送密钥请求。
