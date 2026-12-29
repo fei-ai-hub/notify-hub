@@ -176,24 +176,59 @@ func (s *Service) FindSendKeyByHash(ctx context.Context, hash string) (*model.Se
 	return key, nil
 }
 
-// ListRouteChannels returns enabled channels bound to the active route for a
-// send-only key, including each binding's minimum severity.
-func (s *Service) ListRouteChannels(ctx context.Context, applicationID, routeID string) ([]model.RouteChannel, error) {
-	route, err := s.ResolveSendRoute(ctx, applicationID, routeID)
+// SendKeyContext is the self-service view of a send key, its application,
+// bound route, and enabled route channels.
+type SendKeyContext struct {
+	KeyID           string
+	KeyName         string
+	KeyHint         string
+	ExpiresAt       *time.Time
+	ApplicationID   string
+	ApplicationName string
+	RouteID         string
+	RouteName       string
+	RouteEnabled    bool
+	Channels        []model.RouteChannel
+}
+
+// GetSendKeyContext resolves the key's application and route metadata for the
+// send-key self-query endpoint. A valid key always resolves successfully; an
+// unbound, unavailable, or disabled route is reported with RouteEnabled=false
+// and an empty channel list.
+func (s *Service) GetSendKeyContext(ctx context.Context, key *model.SendKey) (*SendKeyContext, error) {
+	if key == nil {
+		return nil, fmt.Errorf("%w: send key is required", ErrInvalidInput)
+	}
+	result := &SendKeyContext{
+		KeyID:           key.ID,
+		KeyName:         key.Name,
+		KeyHint:         key.KeyHint,
+		ExpiresAt:       key.ExpiresAt,
+		ApplicationID:   key.ApplicationID,
+		ApplicationName: key.ApplicationName,
+		RouteID:         key.RouteID,
+		Channels:        []model.RouteChannel{},
+	}
+	route, err := s.ResolveSendRoute(ctx, key.ApplicationID, key.RouteID)
+	if errors.Is(err, ErrRouteNotConfigured) || errors.Is(err, ErrRouteUnavailable) {
+		return result, nil
+	}
 	if err != nil {
 		return nil, err
 	}
+	result.RouteID = route.ID
+	result.RouteName = route.Name
+	result.RouteEnabled = route.Enabled
 	if !route.Enabled {
-		return nil, ErrRouteDisabled
+		return result, nil
 	}
-	channels := make([]model.RouteChannel, 0, len(route.Channels))
 	for _, binding := range route.Channels {
 		if binding.ChannelName == "" || binding.ChannelType == "" || !binding.ChannelEnabled {
 			continue
 		}
-		channels = append(channels, binding)
+		result.Channels = append(result.Channels, binding)
 	}
-	return channels, nil
+	return result, nil
 }
 
 func generateAPIKey(prefix string) (string, error) {
