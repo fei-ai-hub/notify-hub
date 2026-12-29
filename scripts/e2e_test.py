@@ -790,6 +790,8 @@ class Suite:
         )
 
         bark_device_key = f"e2e-bark-device-key-{self.suffix}"
+        bark_group = f"e2e-bark-group-{self.suffix}"
+        bark_group_updated = f"e2e-bark-group-updated-{self.suffix}"
         status, _, _ = self.create_channel(
             f"bad-bark-{self.suffix}",
             "bark",
@@ -803,14 +805,18 @@ class Suite:
             {
                 "url": f"http://{mock_host}:{self.mocks.bark_port}",
                 "device_key": bark_device_key,
+                "group": bark_group,
+                "level": "timeSensitive",
                 "timeout_seconds": 5,
             },
         )
         self.check(
-            "创建 Bark 渠道返回 201 且隐藏设备密钥",
+            "创建 Bark 渠道返回 201 且隐藏设备密钥并保留 group/level",
             status == 201
             and body.get("type") == "bark"
             and body.get("config", {}).get("url") == f"http://{mock_host}:{self.mocks.bark_port}"
+            and body.get("config", {}).get("group") == bark_group
+            and body.get("config", {}).get("level") == "timeSensitive"
             and body.get("config", {}).get("device_key") == "***"
             and body.get("config", {}).get("timeout_seconds") == 5
             and bark_device_key not in json.dumps(body, ensure_ascii=False),
@@ -824,14 +830,18 @@ class Suite:
             {
                 "config": {
                     "url": f"http://{mock_host}:{self.mocks.bark_port}",
+                    "group": bark_group_updated,
+                    "level": "passive",
                     "timeout_seconds": 6,
                 }
             },
         )
         self.check(
-            "Bark 更新省略 device_key 保留旧密钥",
+            "Bark 更新省略 device_key 保留旧密钥并更新 group/level",
             status == 200
             and body.get("config", {}).get("device_key") == "***"
+            and body.get("config", {}).get("group") == bark_group_updated
+            and body.get("config", {}).get("level") == "passive"
             and body.get("config", {}).get("timeout_seconds") == 6
             and bark_device_key not in json.dumps(body, ensure_ascii=False),
             f"{status} {body}",
@@ -970,7 +980,7 @@ class Suite:
                 f"{bridge_payload}",
             )
 
-        # 3.2 Bark delivery: PATCH preserved device_key; body only has basic fields.
+        # 3.2 Bark delivery: PATCH preserved device_key; body has group/level fields.
         bark_title = f"Bark 推送-{self.suffix}"
         bark_content = "通过 Bark 发送的测试内容"
         status, _, body = self.client.request(
@@ -993,6 +1003,8 @@ class Suite:
             and bark_deliveries[0].get("channel_type") == "bark"
             and bark_deliveries[0].get("status") == "success"
             and bark_deliveries[0].get("channel_config", {}).get("device_key") == "***"
+            and bark_deliveries[0].get("channel_config", {}).get("group") == bark_group_updated
+            and bark_deliveries[0].get("channel_config", {}).get("level") == "passive"
             and bark_device_key not in json.dumps(body, ensure_ascii=False),
             f"{status} {body}",
         )
@@ -1017,12 +1029,14 @@ class Suite:
                 f"{record}",
             )
             self.check(
-                "Bark 请求体仅包含 device_key/title/body 且保留旧密钥",
+                "Bark 请求体包含 device_key/title/body/group/level 且保留旧密钥",
                 bark_payload
                 == {
                     "device_key": bark_device_key,
                     "title": bark_title,
                     "body": bark_content,
+                    "group": bark_group_updated,
+                    "level": "passive",
                 },
                 f"{bark_payload}",
             )
