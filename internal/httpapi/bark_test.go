@@ -21,6 +21,8 @@ func TestBarkChannelAPIValidationRedactionAndPatchPreservation(t *testing.T) {
 	status, headers, data := createBarkChannel(t, api, "bark-alerts", map[string]any{
 		"url":             "https://bark.example.com",
 		"device_key":      "example-device-key",
+		"group":           "ops-alerts",
+		"level":           "timeSensitive",
 		"timeout_seconds": 7,
 	})
 	if status != http.StatusCreated {
@@ -36,7 +38,9 @@ func TestBarkChannelAPIValidationRedactionAndPatchPreservation(t *testing.T) {
 	if err := json.Unmarshal(created.Config, &createdConfig); err != nil {
 		t.Fatalf("decode created config: %v", err)
 	}
-	if createdConfig["url"] != "https://bark.example.com" || createdConfig["device_key"] != "***" || createdConfig["timeout_seconds"] != float64(7) {
+	if createdConfig["url"] != "https://bark.example.com" || createdConfig["device_key"] != "***" ||
+		createdConfig["group"] != "ops-alerts" || createdConfig["level"] != "timeSensitive" ||
+		createdConfig["timeout_seconds"] != float64(7) {
 		t.Fatalf("created redacted config = %v", createdConfig)
 	}
 	if strings.Contains(string(data), "example-device-key") {
@@ -52,8 +56,8 @@ func TestBarkChannelAPIValidationRedactionAndPatchPreservation(t *testing.T) {
 	if err := json.Unmarshal(stored.Config, &storedConfig); err != nil {
 		t.Fatalf("decode stored config: %v", err)
 	}
-	if storedConfig["device_key"] != "example-device-key" {
-		t.Fatalf("stored device_key = %v", storedConfig["device_key"])
+	if storedConfig["device_key"] != "example-device-key" || storedConfig["group"] != "ops-alerts" || storedConfig["level"] != "timeSensitive" {
+		t.Fatalf("stored config = %v", storedConfig)
 	}
 
 	for _, path := range []string{"/api/v1/channels/" + created.ID, "/api/v1/channels"} {
@@ -61,15 +65,18 @@ func TestBarkChannelAPIValidationRedactionAndPatchPreservation(t *testing.T) {
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("GET %s status = %d, body = %s", path, resp.StatusCode, body)
 		}
-		if strings.Contains(string(body), "example-device-key") || !strings.Contains(string(body), `"device_key":"***"`) {
-			t.Fatalf("GET %s did not redact device key: %s", path, body)
+		if strings.Contains(string(body), "example-device-key") || !strings.Contains(string(body), `"device_key":"***"`) ||
+			!strings.Contains(string(body), `"group":"ops-alerts"`) || !strings.Contains(string(body), `"level":"timeSensitive"`) {
+			t.Fatalf("GET %s did not return redacted config with group/level: %s", path, body)
 		}
 	}
 
-	// PATCH without device_key preserves the stored key.
+	// PATCH without device_key preserves the stored key and replaces non-secret fields.
 	resp, data := api.do(http.MethodPatch, "/api/v1/channels/"+created.ID, map[string]any{
 		"config": map[string]any{
 			"url":             "https://bark.example.com",
+			"group":           "ops-updated",
+			"level":           "passive",
 			"timeout_seconds": 12,
 		},
 	})
@@ -77,18 +84,20 @@ func TestBarkChannelAPIValidationRedactionAndPatchPreservation(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("PATCH preserve omitted key status = %d, body = %s", status, data)
 	}
-	assertBarkRedactedConfig(t, data, 12)
+	assertBarkRedactedConfig(t, data, 12, "ops-updated", "passive")
 	stored, err = api.st.GetChannel(t.Context(), created.ID)
 	if err != nil {
 		t.Fatalf("get stored channel after omitted key patch: %v", err)
 	}
-	assertStoredBarkConfig(t, stored.Config, "example-device-key", 12)
+	assertStoredBarkConfig(t, stored.Config, "example-device-key", 12, "ops-updated", "passive")
 
 	// PATCH with *** preserves the stored key too.
 	resp, data = api.do(http.MethodPatch, "/api/v1/channels/"+created.ID, map[string]any{
 		"config": map[string]any{
 			"url":             "https://bark.example.com/push",
 			"device_key":      "***",
+			"group":           "notify-hub",
+			"level":           "critical",
 			"timeout_seconds": 15,
 		},
 	})
@@ -96,14 +105,16 @@ func TestBarkChannelAPIValidationRedactionAndPatchPreservation(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("PATCH marker key status = %d, body = %s", status, data)
 	}
-	assertBarkRedactedConfig(t, data, 15)
+	assertBarkRedactedConfig(t, data, 15, "notify-hub", "critical")
 	stored, err = api.st.GetChannel(t.Context(), created.ID)
 	if err != nil {
 		t.Fatalf("get stored channel after marker key patch: %v", err)
 	}
-	assertStoredBarkConfig(t, stored.Config, "example-device-key", 15)
+	assertStoredBarkConfig(t, stored.Config, "example-device-key", 15, "notify-hub", "critical")
 
 	// A new key replaces the stored key while remaining masked in responses.
+	// Omitting group/level in PATCH replaces the whole non-secret config, so
+	// the stored config falls back to runtime defaults.
 	resp, data = api.do(http.MethodPatch, "/api/v1/channels/"+created.ID, map[string]any{
 		"config": map[string]any{
 			"url":             "https://bark.example.com",
@@ -115,7 +126,7 @@ func TestBarkChannelAPIValidationRedactionAndPatchPreservation(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("PATCH new key status = %d, body = %s", status, data)
 	}
-	assertBarkRedactedConfig(t, data, 10)
+	assertBarkRedactedConfig(t, data, 10, "", "")
 	if strings.Contains(string(data), "new-example-key") {
 		t.Fatalf("PATCH response leaked new device key: %s", data)
 	}
@@ -123,7 +134,17 @@ func TestBarkChannelAPIValidationRedactionAndPatchPreservation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get stored channel after new key patch: %v", err)
 	}
-	assertStoredBarkConfig(t, stored.Config, "new-example-key", 10)
+	assertStoredBarkConfig(t, stored.Config, "new-example-key", 10, "", "")
+	var storedAfterOmit map[string]any
+	if err := json.Unmarshal(stored.Config, &storedAfterOmit); err != nil {
+		t.Fatalf("decode stored config after omitted group/level: %v", err)
+	}
+	if _, ok := storedAfterOmit["group"]; ok {
+		t.Fatalf("stored config kept old group after whole replacement: %v", storedAfterOmit)
+	}
+	if _, ok := storedAfterOmit["level"]; ok {
+		t.Fatalf("stored config kept old level after whole replacement: %v", storedAfterOmit)
+	}
 
 	// Invalid create configs are rejected with the shared validation error.
 	invalidConfigs := []struct {
@@ -135,7 +156,11 @@ func TestBarkChannelAPIValidationRedactionAndPatchPreservation(t *testing.T) {
 		{"bad scheme", map[string]any{"url": "ftp://bark.example.com", "device_key": "example-device-key"}},
 		{"query in url", map[string]any{"url": "https://bark.example.com/?a=1", "device_key": "example-device-key"}},
 		{"private target", map[string]any{"url": "http://127.0.0.1", "device_key": "example-device-key"}},
-		{"unknown field", map[string]any{"url": "https://bark.example.com", "device_key": "example-device-key", "group": "test"}},
+		{"invalid group", map[string]any{"url": "https://bark.example.com", "device_key": "example-device-key", "group": strings.Repeat("g", 257)}},
+		{"group control", map[string]any{"url": "https://bark.example.com", "device_key": "example-device-key", "group": "bad\ngroup"}},
+		{"invalid level", map[string]any{"url": "https://bark.example.com", "device_key": "example-device-key", "level": "urgent"}},
+		{"uppercase level", map[string]any{"url": "https://bark.example.com", "device_key": "example-device-key", "level": "ACTIVE"}},
+		{"unknown field", map[string]any{"url": "https://bark.example.com", "device_key": "example-device-key", "sound": "alarm"}},
 	}
 	for _, tc := range invalidConfigs {
 		resp, body := api.do(http.MethodPost, "/api/v1/channels", map[string]any{
@@ -178,7 +203,7 @@ func createBarkChannel(t *testing.T, api *testAPI, name string, config map[strin
 	return resp.StatusCode, resp.Header, data
 }
 
-func assertBarkRedactedConfig(t *testing.T, body []byte, timeout float64) {
+func assertBarkRedactedConfig(t *testing.T, body []byte, timeout float64, wantGroup, wantLevel string) {
 	t.Helper()
 	var response struct {
 		Config map[string]any `json:"config"`
@@ -189,12 +214,18 @@ func assertBarkRedactedConfig(t *testing.T, body []byte, timeout float64) {
 	if response.Config["device_key"] != "***" || response.Config["timeout_seconds"] != timeout {
 		t.Fatalf("bark channel config = %v, want redacted device_key and timeout %v", response.Config, timeout)
 	}
+	if wantGroup != "" && response.Config["group"] != wantGroup {
+		t.Fatalf("bark channel group = %v, want %q", response.Config["group"], wantGroup)
+	}
+	if wantLevel != "" && response.Config["level"] != wantLevel {
+		t.Fatalf("bark channel level = %v, want %q", response.Config["level"], wantLevel)
+	}
 	if strings.Contains(string(body), "example-device-key") || strings.Contains(string(body), "new-example-key") {
 		t.Fatalf("bark channel response leaked device key: %s", body)
 	}
 }
 
-func assertStoredBarkConfig(t *testing.T, raw json.RawMessage, wantKey string, wantTimeout float64) {
+func assertStoredBarkConfig(t *testing.T, raw json.RawMessage, wantKey string, wantTimeout float64, wantGroup, wantLevel string) {
 	t.Helper()
 	var cfg map[string]any
 	if err := json.Unmarshal(raw, &cfg); err != nil {
@@ -202,5 +233,11 @@ func assertStoredBarkConfig(t *testing.T, raw json.RawMessage, wantKey string, w
 	}
 	if cfg["device_key"] != wantKey || cfg["timeout_seconds"] != wantTimeout {
 		t.Fatalf("stored bark config = %v, want key %q timeout %v", cfg, wantKey, wantTimeout)
+	}
+	if wantGroup != "" && cfg["group"] != wantGroup {
+		t.Fatalf("stored bark group = %v, want %q", cfg["group"], wantGroup)
+	}
+	if wantLevel != "" && cfg["level"] != wantLevel {
+		t.Fatalf("stored bark level = %v, want %q", cfg["level"], wantLevel)
 	}
 }
