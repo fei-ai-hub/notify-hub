@@ -1064,24 +1064,34 @@ class Suite:
             status, _, body = send_only_client.request("GET", path)
             self.check(f"发送密钥访问 {path} 返回 403", status == 403, f"{status} {body}")
 
-        status, _, body = send_only_client.request("GET", "/api/v1/send/channels")
-        supported_channels = body.get("items", []) if isinstance(body, dict) else []
+        status, _, body = send_only_client.request("GET", "/api/v1/send/context")
+        supported_channels = body.get("channels", []) if isinstance(body, dict) else []
         self.check(
-            "发送密钥可查询绑定路由中的启用渠道及 min_severity",
+            "发送密钥查询上下文包含应用、路由与启用渠道及 min_severity",
             status == 200
+            and body.get("key_id") is not None
+            and body.get("key_name") == f"send-only-{self.suffix}"
+            and body.get("application_id") == app_id
+            and body.get("application_name") == app_name
+            and body.get("route_id") == route_main_id
+            and body.get("route_name") == f"main-{self.suffix}"
+            and body.get("route_enabled") is True
             and len(supported_channels) == 1
             and supported_channels[0].get("name") == f"log-{self.suffix}"
             and supported_channels[0].get("min_severity") == "info"
             and "config" not in supported_channels[0],
             f"{status} {body}",
         )
-        status, _, body = self.client.request("GET", "/api/v1/send/channels")
-        admin_channels = body.get("items", []) if isinstance(body, dict) else []
+        status, _, body = self.client.request("GET", "/api/v1/send/context")
         self.check(
-            "管理员查询可用渠道包含全部启用渠道且不含 min_severity",
-            status == 200
-            and len(admin_channels) >= 5
-            and all("min_severity" not in item and "config" not in item for item in admin_channels),
+            "管理员密钥访问发送密钥上下文返回 403",
+            status == 403 and body.get("error", {}).get("code") == "forbidden",
+            f"{status} {body}",
+        )
+        status, _, body = send_only_client.request("GET", "/api/v1/send/channels")
+        self.check(
+            "旧 send/channels 接口已移除返回 404",
+            status == 404 and body.get("error", {}).get("code") == "not_found",
             f"{status} {body}",
         )
 
@@ -1214,11 +1224,16 @@ class Suite:
             f"{status} {body}",
         )
         managed_client = APIClient(self.client.base_url, managed_key)
-        status, _, body = managed_client.request("GET", "/api/v1/send/channels")
-        supported_managed = body.get("items", []) if isinstance(body, dict) else []
+        status, _, body = managed_client.request("GET", "/api/v1/send/context")
+        supported_managed = body.get("channels", []) if isinstance(body, dict) else []
         self.check(
             "托管发送密钥只能查询绑定路由渠道",
             status == 200
+            and body.get("key_id") == managed_id
+            and body.get("key_name") == f"managed-{self.suffix}"
+            and body.get("application_id") == app_id
+            and body.get("route_id") == route_main_id
+            and body.get("route_enabled") is True
             and len(supported_managed) == 1
             and supported_managed[0].get("name") == f"log-{self.suffix}"
             and supported_managed[0].get("min_severity") == "info",
@@ -1265,7 +1280,7 @@ class Suite:
             "DELETE", f"/api/v1/send-keys/{managed_id}"
         )
         self.check("管理员删除托管发送密钥返回 204", status == 204, str(status))
-        status, _, _ = managed_client.request("GET", "/api/v1/send/channels")
+        status, _, _ = managed_client.request("GET", "/api/v1/send/context")
         self.check("删除后托管发送密钥立即失效返回 401", status == 401, str(status))
 
         # Rotate the send key under the same application and verify history linkage.
@@ -1352,8 +1367,8 @@ class Suite:
             f"{status} {body}",
         )
         expiry_client = APIClient(self.client.base_url, expiry_key)
-        status, _, body = expiry_client.request("GET", "/api/v1/send/channels")
-        self.check("未过期发送密钥可访问发送渠道", status == 200, f"{status} {body}")
+        status, _, body = expiry_client.request("GET", "/api/v1/send/context")
+        self.check("未过期发送密钥可访问发送上下文", status == 200, f"{status} {body}")
         status, _, body = self.client.request("GET", "/api/v1/send-keys")
         expiry_items = body.get("items", []) if isinstance(body, dict) else []
         self.check(
@@ -1626,12 +1641,14 @@ class Suite:
         mixed_key_id = body.get("id") if isinstance(body, dict) else None
         self.check("创建混合路由发送密钥返回 201", status == 201, f"{status} {body}")
         mixed_client = APIClient(self.client.base_url, mixed_key_secret)
-        status, _, body = mixed_client.request("GET", "/api/v1/send/channels")
-        mixed_supported = body.get("items", []) if isinstance(body, dict) else []
+        status, _, body = mixed_client.request("GET", "/api/v1/send/context")
+        mixed_supported = body.get("channels", []) if isinstance(body, dict) else []
         mixed_supported_map = {item.get("id"): item for item in mixed_supported}
         self.check(
             "混合路由发送密钥查询渠道包含 min_severity",
             status == 200
+            and body.get("route_id") == route_mixed_id
+            and body.get("route_enabled") is True
             and len(mixed_supported) == 2
             and mixed_supported_map.get(log_id, {}).get("min_severity") == "info"
             and mixed_supported_map.get(webhook_fail_id, {}).get("min_severity") == "critical"
@@ -1873,10 +1890,14 @@ class Suite:
             status == 403 and body.get("error", {}).get("code") == "route_disabled",
             f"{status} {body}",
         )
-        status, _, body = disabled_route_key2.request("GET", "/api/v1/send/channels")
+        status, _, body = disabled_route_key2.request("GET", "/api/v1/send/context")
         self.check(
-            "禁用路由查询可用渠道返回 403 route_disabled",
-            status == 403 and body.get("error", {}).get("code") == "route_disabled",
+            "禁用路由查询上下文返回 200 且 route_enabled=false、channels 为空",
+            status == 200
+            and body.get("route_id") == route_disabled_id
+            and body.get("route_name") == f"disabled-route-{self.suffix}"
+            and body.get("route_enabled") is False
+            and body.get("channels") == [],
             f"{status} {body}",
         )
         status, _, body = self.send_via_key(
@@ -1907,8 +1928,12 @@ class Suite:
             "PATCH", f"/api/v1/routes/{route_disabled_id}", {"enabled": True}
         )
         self.check("重新启用路由返回 200", status == 200 and body.get("enabled") is True, f"{status} {body}")
-        status, _, _ = disabled_route_key2.request("GET", "/api/v1/send/channels")
-        self.check("重新启用后禁用流程密钥恢复可用", status == 200, str(status))
+        status, _, body = disabled_route_key2.request("GET", "/api/v1/send/context")
+        self.check(
+            "重新启用后禁用流程密钥上下文恢复 route_enabled=true",
+            status == 200 and body.get("route_enabled") is True and len(body.get("channels", [])) == 1,
+            f"{status} {body}",
+        )
 
         # Key route rebinding uses PATCH /send-keys/{id} only.
         status, _, body = self.create_send_key(
@@ -2340,8 +2365,8 @@ class Suite:
             status == 200 and body.get("enabled") is False,
             f"{status} {body}",
         )
-        status, _, _ = scope_client_b.request("GET", "/api/v1/send/channels")
-        self.check("停用应用的发送密钥查询渠道返回 401", status == 401, str(status))
+        status, _, _ = scope_client_b.request("GET", "/api/v1/send/context")
+        self.check("停用应用的发送密钥查询上下文返回 401", status == 401, str(status))
         status, _, _ = self.send_via_key(
             scope_client_b, "blocked", "blocked", severity="info"
         )
@@ -2368,7 +2393,7 @@ class Suite:
             status == 200 and body.get("enabled") is True,
             f"{status} {body}",
         )
-        status, _, _ = scope_client_b.request("GET", "/api/v1/send/channels")
+        status, _, _ = scope_client_b.request("GET", "/api/v1/send/context")
         self.check("重新启用后发送密钥恢复可用", status == 200, str(status))
 
         # 8.2 Notification filters, export, delete and retry.
