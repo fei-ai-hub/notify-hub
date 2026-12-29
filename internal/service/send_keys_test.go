@@ -158,7 +158,7 @@ func TestSendKeyRouteOwnershipAndDisabledRouteBinding(t *testing.T) {
 	}
 }
 
-func TestListRouteChannels(t *testing.T) {
+func TestGetSendKeyContext(t *testing.T) {
 	svc, _ := newTestService(t, 2*time.Second)
 	ctx := t.Context()
 	enabled := true
@@ -188,30 +188,76 @@ func TestListRouteChannels(t *testing.T) {
 		routeChannel(offChannel.ID, model.SeverityInfo),
 	)
 	foreign := createTestRoute(t, svc, other.ID, "foreign", routeChannel(activeChannel.ID, model.SeverityInfo))
-
-	channels, err := svc.ListRouteChannels(ctx, app.ID, route.ID)
-	if err != nil {
-		t.Fatalf("ListRouteChannels() error = %v", err)
-	}
-	if len(channels) != 1 || channels[0].ChannelID != activeChannel.ID ||
-		channels[0].MinSeverity != model.SeverityWarning || !channels[0].ChannelEnabled {
-		t.Fatalf("ListRouteChannels() = %+v", channels)
-	}
-	if _, err := svc.ListRouteChannels(ctx, app.ID, ""); !errors.Is(err, service.ErrRouteNotConfigured) {
-		t.Fatalf("ListRouteChannels(unbound) error = %v, want ErrRouteNotConfigured", err)
-	}
-	if _, err := svc.ListRouteChannels(ctx, app.ID, "missing"); !errors.Is(err, service.ErrRouteUnavailable) {
-		t.Fatalf("ListRouteChannels(missing) error = %v, want ErrRouteUnavailable", err)
-	}
-	if _, err := svc.ListRouteChannels(ctx, app.ID, foreign.ID); !errors.Is(err, service.ErrRouteUnavailable) {
-		t.Fatalf("ListRouteChannels(foreign) error = %v, want ErrRouteUnavailable", err)
-	}
 	disabledRoute := createTestRoute(t, svc, app.ID, "disabled-route", routeChannel(activeChannel.ID, model.SeverityInfo))
 	if _, err := svc.UpdateRoute(ctx, disabledRoute.ID, service.RoutePatch{Enabled: &disabled}); err != nil {
 		t.Fatalf("disable route: %v", err)
 	}
-	if _, err := svc.ListRouteChannels(ctx, app.ID, disabledRoute.ID); !errors.Is(err, service.ErrRouteDisabled) {
-		t.Fatalf("ListRouteChannels(disabled route) error = %v, want ErrRouteDisabled", err)
+	created, _, err := svc.CreateSendKey(ctx, service.SendKeyInput{
+		ApplicationID: app.ID, RouteID: route.ID, Name: "context-key",
+	})
+	if err != nil {
+		t.Fatalf("CreateSendKey(): %v", err)
+	}
+
+	info, err := svc.GetSendKeyContext(ctx, created)
+	if err != nil {
+		t.Fatalf("GetSendKeyContext() error = %v", err)
+	}
+	if info.KeyID != created.ID || info.KeyName != "context-key" || info.KeyHint != created.KeyHint ||
+		info.ApplicationID != app.ID || info.ApplicationName != "支付系统" ||
+		info.RouteID != route.ID || info.RouteName != "alerts" || !info.RouteEnabled {
+		t.Fatalf("GetSendKeyContext() = %+v", info)
+	}
+	if len(info.Channels) != 1 || info.Channels[0].ChannelID != activeChannel.ID ||
+		info.Channels[0].MinSeverity != model.SeverityWarning || !info.Channels[0].ChannelEnabled {
+		t.Fatalf("GetSendKeyContext() channels = %+v", info.Channels)
+	}
+
+	disabledKey := *created
+	disabledKey.ID = "disabled-key"
+	disabledKey.RouteID = disabledRoute.ID
+	disabledKey.RouteName = disabledRoute.Name
+	info, err = svc.GetSendKeyContext(ctx, &disabledKey)
+	if err != nil {
+		t.Fatalf("GetSendKeyContext(disabled route) error = %v", err)
+	}
+	if info.RouteID != disabledRoute.ID || info.RouteName != "disabled-route" || info.RouteEnabled || info.Channels == nil || len(info.Channels) != 0 {
+		t.Fatalf("GetSendKeyContext(disabled route) = %+v", info)
+	}
+
+	unbound := *created
+	unbound.RouteID = ""
+	unbound.RouteName = ""
+	info, err = svc.GetSendKeyContext(ctx, &unbound)
+	if err != nil {
+		t.Fatalf("GetSendKeyContext(unbound) error = %v", err)
+	}
+	if info.RouteID != "" || info.RouteName != "" || info.RouteEnabled || info.Channels == nil || len(info.Channels) != 0 {
+		t.Fatalf("GetSendKeyContext(unbound) = %+v", info)
+	}
+
+	missing := *created
+	missing.RouteID = "missing"
+	info, err = svc.GetSendKeyContext(ctx, &missing)
+	if err != nil {
+		t.Fatalf("GetSendKeyContext(missing) error = %v", err)
+	}
+	if info.RouteID != "missing" || info.RouteName != "" || info.RouteEnabled || info.Channels == nil || len(info.Channels) != 0 {
+		t.Fatalf("GetSendKeyContext(missing) = %+v", info)
+	}
+
+	foreignKey := *created
+	foreignKey.RouteID = foreign.ID
+	info, err = svc.GetSendKeyContext(ctx, &foreignKey)
+	if err != nil {
+		t.Fatalf("GetSendKeyContext(foreign) error = %v", err)
+	}
+	if info.RouteID != foreign.ID || info.RouteName != "" || info.RouteEnabled || info.Channels == nil || len(info.Channels) != 0 {
+		t.Fatalf("GetSendKeyContext(foreign) = %+v", info)
+	}
+
+	if _, err := svc.GetSendKeyContext(ctx, nil); !errors.Is(err, service.ErrInvalidInput) {
+		t.Fatalf("GetSendKeyContext(nil) error = %v, want ErrInvalidInput", err)
 	}
 }
 

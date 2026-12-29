@@ -355,9 +355,14 @@ func TestRouteSendHTTPAllSkippedDisabledReplayAndErrors(t *testing.T) {
 	disabledRouteKey := decode[struct {
 		APIKey string `json:"api_key"`
 	}](t, data).APIKey
-	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, disabledRouteKey)
-	if resp.StatusCode != http.StatusForbidden || errorCode(t, data) != "route_disabled" {
-		t.Fatalf("disabled route send/channels = %d %s, want 403 route_disabled", resp.StatusCode, data)
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/context", nil, disabledRouteKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("disabled route send/context = %d %s, want 200", resp.StatusCode, data)
+	}
+	disabledContext := decodeSendContext(t, data)
+	if disabledContext.RouteID != replayRouteID || disabledContext.RouteName != "replay-route" ||
+		disabledContext.RouteEnabled || disabledContext.Channels == nil || len(disabledContext.Channels) != 0 {
+		t.Fatalf("disabled route send/context = %+v", disabledContext)
 	}
 	resp, data = doReplaySend(replayKey2, replayPayload)
 	if resp.StatusCode != http.StatusCreated || decode[model.Notification](t, data).ID != original.ID {
@@ -399,9 +404,14 @@ func TestRouteSendHTTPAllSkippedDisabledReplayAndErrors(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed key with foreign route: %v", err)
 	}
-	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/channels", nil, missingRouteSecret)
-	if resp.StatusCode != http.StatusForbidden || errorCode(t, data) != "route_unavailable" {
-		t.Fatalf("missing route send/channels = %d %s, want 403 route_unavailable", resp.StatusCode, data)
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/context", nil, missingRouteSecret)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("foreign route send/context = %d %s, want 200", resp.StatusCode, data)
+	}
+	foreignContext := decodeSendContext(t, data)
+	if foreignContext.RouteID != foreignRouteID || foreignContext.RouteName != "" ||
+		foreignContext.RouteEnabled || foreignContext.Channels == nil || len(foreignContext.Channels) != 0 {
+		t.Fatalf("foreign route send/context = %+v", foreignContext)
 	}
 	resp, data = api.doWithKey(http.MethodPost, "/api/v1/notifications", map[string]any{
 		"title": "missing route", "content": "unavailable", "severity": "info",
