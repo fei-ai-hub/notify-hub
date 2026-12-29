@@ -817,13 +817,15 @@
     return `<span class="badge ${expired ? 'badge-expired' : 'badge-success'}">${expired ? '已过期' : '有效'}</span> <span class="nowrap">${esc(formatTime(expiresAt))}</span>`;
   }
 
-  function readOptionalExpiry(id) {
+  function readOptionalExpiryDays(id) {
     const raw = valueOf(id).trim();
     if (!raw) return { value: null };
-    const date = new Date(raw);
-    if (Number.isNaN(date.getTime())) return { error: '过期时间格式无效' };
-    if (date.getTime() <= Date.now()) return { error: '过期时间必须晚于当前时间' };
-    return { value: date.toISOString() };
+    if (!/^\d+$/.test(raw)) return { error: '有效期天数必须是正整数' };
+    const days = Number(raw);
+    if (!Number.isSafeInteger(days) || days < 1 || days > 36500) {
+      return { error: '有效期天数必须在 1-36500 之间' };
+    }
+    return { value: new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString() };
   }
 
   // ---------------------------------------------------------------------------
@@ -2098,9 +2100,9 @@
               <p class="hint">同一应用内名称唯一，不能重复。</p>
             </div>
             <div class="field">
-              <label for="send-key-expires">过期时间（可选）</label>
-              <input id="send-key-expires" type="datetime-local">
-              <p class="hint">留空表示永不过期；按浏览器本地时区选择，保存为 UTC 时间。到期后该密钥请求返回 401，密钥记录仍保留供管理员查看或删除。</p>
+              <label for="send-key-expires-days">有效期（天）</label>
+              <input id="send-key-expires-days" type="number" min="1" max="36500" step="1" inputmode="numeric" placeholder="留空表示永不过期">
+              <p class="hint">填写正整数表示从创建时起多少天后过期；留空表示永不过期。到期后该密钥请求返回 401，密钥记录仍保留供管理员查看或删除。</p>
             </div>
             <div class="form-error" id="send-key-error" ${editor.error ? '' : 'hidden'}>${esc(editor.error)}</div>
             <div class="form-actions">
@@ -2211,9 +2213,9 @@
               <p class="hint">用于识别调用方；名称唯一，不能重复。</p>
             </div>
             <div class="field">
-              <label for="admin-key-expires">过期时间（可选）</label>
-              <input id="admin-key-expires" type="datetime-local">
-              <p class="hint">留空表示永不过期；按浏览器本地时区选择，保存为 UTC 时间。到期后该密钥请求返回 401，密钥记录仍保留供管理员查看或删除。</p>
+              <label for="admin-key-expires-days">有效期（天）</label>
+              <input id="admin-key-expires-days" type="number" min="1" max="36500" step="1" inputmode="numeric" placeholder="留空表示永不过期">
+              <p class="hint">填写正整数表示从创建时起多少天后过期；留空表示永不过期。到期后该密钥请求返回 401，密钥记录仍保留供管理员查看或删除。</p>
             </div>
             <div class="form-error" id="admin-key-error" ${editor.error ? '' : 'hidden'}>${esc(editor.error)}</div>
             <div class="form-actions">
@@ -2835,7 +2837,7 @@
       showFormError('send-key-error', '请输入发送密钥名称');
       return;
     }
-    const expiry = readOptionalExpiry('send-key-expires');
+    const expiry = readOptionalExpiryDays('send-key-expires-days');
     if (expiry.error) {
       showFormError('send-key-error', expiry.error);
       return;
@@ -2918,7 +2920,7 @@
       showFormError('admin-key-error', '请输入管理员密钥名称');
       return;
     }
-    const expiry = readOptionalExpiry('admin-key-expires');
+    const expiry = readOptionalExpiryDays('admin-key-expires-days');
     if (expiry.error) {
       showFormError('admin-key-error', expiry.error);
       return;
