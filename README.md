@@ -143,7 +143,7 @@ SQLite
 1. 鉴权并解析发送密钥绑定的任务路由：旧密钥未绑定路由返回 `403 route_not_configured`，路由不存在或不属于密钥所属应用返回 `403 route_unavailable`。
 2. 校验标题、内容、必填的 `severity`、metadata 和幂等键；发送密钥请求禁止出现 `channels`，管理员/Web 会话手动发送要求非空 `channels`。
 3. 带 `Idempotency-Key` 时按路由作用域检查已有通知（发送密钥为所属路由，管理员/Web 会话为空作用域；升级前旧通知兼容应用作用域）：同一作用域内容指纹一致返回已有结果（即使路由已禁用也可重放），不一致返回 `409`；不同路由/应用互不影响。新发送请求要求路由启用，否则返回 `403 route_disabled`。
-4. 解析目标渠道：邮件渠道加载共享发信配置并合并为完整的 SMTP 运行时配置；IM 推送桥在投递前校验共享出站白名单并构造不超过 4000 UTF-16 字符的纯文本请求；Bark 向配置服务的 `/push` 发送标题和正文。发送密钥按路由绑定的每个渠道判定：渠道缺失/不可用、渠道禁用、`severity < min_severity` 分别记录对应 `skip_reason` 的 `skipped` 投递，不发起外呼、不写尝试记录；其余为待投递记录。
+4. 解析目标渠道：邮件渠道加载共享发信配置并合并为完整的 SMTP 运行时配置；IM 推送桥在投递前校验共享出站白名单并构造不超过 4000 UTF-16 字符的纯文本请求；Bark 向配置服务的 `/push` 发送标题、正文及渠道配置的 `group`/`level`。发送密钥按路由绑定的每个渠道判定：渠道缺失/不可用、渠道禁用、`severity < min_severity` 分别记录对应 `skip_reason` 的 `skipped` 投递，不发起外呼、不写尝试记录；其余为待投递记录。
 5. 在一个事务中写入通知与全部投递记录（含 `skipped`）；发送密钥请求同时记录所属 `application_id` 与 `route_id`，管理员密钥或 Web 会话请求不归属应用/路由。全部跳过时直接完成并返回 `skipped`。
 6. 仅对实际投递渠道并发调用，受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 和 `NOTIFY_DISPATCH_TIMEOUT` 限制。
 7. 写回实际投递结果并追加投递尝试记录，仅按实际投递汇总通知状态为 `success` / `partial` / `failed`；全部跳过为 `skipped`。
@@ -272,7 +272,7 @@ notify-hub/
 
 ### Bark（bark）
 
-用于对接自建 Bark 推送服务，将通知标题和正文推送到 iOS 设备。首版只支持基础配置：
+用于对接自建 Bark 推送服务，将通知标题和正文推送到 iOS 设备。支持通知分组（`group`）和中断级别（`level`）配置，不暴露 `sound`、`icon`、点击跳转等其它 Bark 高级参数：
 
 ```json
 {
@@ -281,16 +281,21 @@ notify-hub/
   "config": {
     "url": "https://bark.example.com",
     "device_key": "example-device-key",
+    "group": "notify-hub",
+    "level": "active",
     "timeout_seconds": 10
   }
 }
 ```
 
 - `url` 必填：Bark 服务地址，仅允许 `http`/`https`，禁止 userinfo、query、fragment；路径只允许为空、`/` 或 `/push`，发送时统一调用 `/push`
-- `device_key` 必填：Bark App 中的设备推送密钥；作为只写敏感字段，API 响应和投递快照中显示为 `***`，PATCH 省略或回传 `***` 保留旧值，新值替换旧值；数据库使用 `NOTIFY_SECRET_KEY` 加密存储
+- `device_key` 必填：Bark App 中的设备推送密钥（不是 64 位十六进制的 APNs device token）；作为只写敏感字段，API 响应和投递快照中显示为 `***`，PATCH 省略或回传 `***` 保留旧值，新值替换旧值；数据库使用 `NOTIFY_SECRET_KEY` 加密存储
+- `group` 可选：通知分组，去除首尾空白后为空默认 `notify-hub`，最多 256 个 Unicode 字符且禁止控制字符
+- `level` 可选：通知中断级别，去除首尾空白后为空默认 `active`，可选 `active`（正常提醒）、`passive`（静默通知）、`timeSensitive`（时效性通知）、`critical`（重要警告，需要 iOS 重要警告权限）
 - `timeout_seconds` 可选：默认 `10`，范围 `1-120`
-- 请求体只包含 `device_key`、`title`、`body`；不附加严重级别、metadata 或额外页脚；禁止跟随重定向
+- 请求体只包含 `device_key`、`title`、`body`、`group`、`level`；不附加严重级别、metadata 或额外页脚；禁止跟随重定向
 - HTTP 2xx 视为成功；若响应 JSON 中存在 `code` 且不等于 `200` 则视为失败；错误响应最多记录 512 字节并脱敏 `device_key`
+- 已有 Bark 渠道未配置 `group`/`level` 时继续可用，发送时使用默认值
 - 与 Webhook/IM 推送桥共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 出站白名单策略：默认只允许公网目标；自建服务位于内网或配置了受限白名单时，需要把对应主机加入白名单
 
 ### 发信配置（共享 SMTP）

@@ -31,7 +31,7 @@ web/                 内嵌 Web 管理台（HTML/CSS/JS，编译进二进制）
 2. 校验标题、内容、必填的 `severity`（`info`/`warning`/`critical`）、metadata 和幂等键；发送密钥请求体不得出现 `channels`（任何形式均返回 `400 invalid_request`），管理员/Web 会话手动发送要求显式非空 `channels`（至少一个渠道 ID 或名称，避免隐式广播）。
 3. 如果带 `Idempotency-Key`，按路由作用域（发送密钥为 `route:<route_id>`；迁移前旧通知兼容 `application:<application_id>`；管理员/Web 会话为空作用域）查已有记录；内容指纹一致则直接返回（即使路由当前已禁用），不一致返回 `409`。新请求要求路由启用，否则返回 `403 route_disabled`。
 4. 发送密钥按路由绑定逐渠道判定：渠道记录缺失/不可读/配置不可用 → `skipped`/`channel_unavailable`；渠道禁用 → `skipped`/`channel_disabled`；`severity < min_severity` → `skipped`/`severity_below_minimum`；其余为实际投递。`skipped` 不发起外呼、不创建尝试记录，保存脱敏配置快照且 `finished_at` 等于通知创建时间。管理员/Web 会话按显式渠道解析并校验启用状态（禁用或不存在返回 `400`）。
-5. 解析邮件渠道的共享发信配置：邮件渠道只保存 `sender_id` 和收件人 `to`，投递前加载发信配置并合并为完整 SMTP 运行时配置，再生成脱敏投递快照。其他渠道（含 IM 推送桥、Bark）直接使用已保存的加密配置；IM 推送桥发送前再次校验共享出站白名单，并按纯文本 4000 字符上限构造请求，配置了 `alias`/`target`/`bot` 时随请求体发送目标路由（`alias` 推荐，`target`/`bot` 覆盖别名的对应部分）。Bark 渠道向配置服务的 `/push` 发送仅含 `device_key`、`title`、`body` 的 JSON，禁止重定向，2xx 且无显式非 200 `code` 视为成功，错误片段脱敏 `device_key`。
+5. 解析邮件渠道的共享发信配置：邮件渠道只保存 `sender_id` 和收件人 `to`，投递前加载发信配置并合并为完整 SMTP 运行时配置，再生成脱敏投递快照。其他渠道（含 IM 推送桥、Bark）直接使用已保存的加密配置；IM 推送桥发送前再次校验共享出站白名单，并按纯文本 4000 字符上限构造请求，配置了 `alias`/`target`/`bot` 时随请求体发送目标路由（`alias` 推荐，`target`/`bot` 覆盖别名的对应部分）。Bark 渠道向配置服务的 `/push` 发送仅含 `device_key`、`title`、`body`、`group`、`level` 的 JSON，禁止重定向，2xx 且无显式非 200 `code` 视为成功，错误片段脱敏 `device_key`。
 6. 在一个事务中写入通知与全部投递记录；使用发送密钥创建的通知写入所属应用 `application_id` 与 `route_id`，管理员密钥或 Web 会话创建的通知不归属应用/路由。应用停用时其发送密钥在鉴权阶段即返回 `401`，不进入发送流程。全部跳过时通知直接完成并标记 `skipped`。
 7. 仅对实际投递渠道并发调用，受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 限制，整体受 `NOTIFY_DISPATCH_TIMEOUT` 限制。
 8. 每个实际投递结果写回 `success` / `failed`，并在同一事务中向 `delivery_attempts` 追加一次尝试记录；仅按实际投递汇总通知状态：
@@ -121,6 +121,6 @@ pending -> success
 
 - 同步发送和同步手动重试：请求等待所有渠道完成；未实现后台自动重试、异步队列或死信队列，失败渠道由管理员在通知详情中手动重试。
 - IM 推送桥只发送纯文本（标题 + 正文最多 4000 个 UTF-16 字符），目标聊天和 IM 平台连接由上游 DSH `im-push-bridge` 插件维护，notify-hub 可按渠道配置携带可选 `alias`/`target`/`bot` 请求字段（`alias` 推荐，`target`/`bot` 覆盖别名的对应部分）；未配置时仅在上游唯一会话下自动选择，多会话返回 `409 chat-ambiguous`，未知别名返回 `404 alias-not-found`；超长文本不会截断，该渠道投递会失败。
-- Bark 渠道首版只支持服务地址、只写设备密钥和超时，不暴露 Bark 的 `group`/`level`/`sound`/`icon`/点击跳转等高级参数；请求体只包含 `device_key`/`title`/`body`。
+- Bark 渠道支持服务地址、只写设备密钥、超时、通知分组 `group`（默认 `notify-hub`）和中断级别 `level`（默认 `active`，支持 `active`/`passive`/`timeSensitive`/`critical`），不暴露 Bark 的 `sound`/`icon`/点击跳转等其它高级参数；请求体只包含 `device_key`/`title`/`body`/`group`/`level`。
 - 单进程内存限流，多副本需要外部共享限流。
 - 渠道配置使用应用层加密落库，加密密钥必须与数据库分开保管；发送密钥通过任务路由支持应用内多任务共享渠道策略、多密钥和手动轮换/调整路由；管理员密钥不归属应用；应用与路由不可删除但可停用；`Idempotency-Key` 按路由作用域隔离（旧通知兼容应用作用域，管理员/会话为空作用域）；升级前旧密钥无路由绑定且不会自动迁移旧 `allowed_channels`，需管理员补绑；迁移 012-015 后旧版本程序不感知任务路由、跳过状态、应用停用、作用域幂等和尝试记录，完整回滚需同时恢复升级前备份（详见运维文档）。
