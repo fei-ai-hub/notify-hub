@@ -32,6 +32,7 @@ var configEnvKeys = []string{
 	"NOTIFY_RETENTION_DAYS",
 	"NOTIFY_AUTH_FAILURE_LIMIT",
 	"NOTIFY_WEBHOOK_ALLOWED_HOSTS",
+	"NOTIFY_BOT_BRIDGE_URL",
 }
 
 func clearConfigEnv(t *testing.T) {
@@ -95,6 +96,9 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if len(cfg.WebhookAllowedHosts) != 0 {
 		t.Fatalf("WebhookAllowedHosts = %v", cfg.WebhookAllowedHosts)
+	}
+	if cfg.BotBridgeURL != "http://bot-bridge:8080" {
+		t.Fatalf("BotBridgeURL = %q", cfg.BotBridgeURL)
 	}
 }
 
@@ -235,6 +239,26 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 			name:    "negative auth failure limit",
 			env:     map[string]string{"NOTIFY_AUTH_FAILURE_LIMIT": "-1"},
 			wantErr: "NOTIFY_AUTH_FAILURE_LIMIT",
+		},
+		{
+			name:    "invalid bot bridge scheme",
+			env:     map[string]string{"NOTIFY_BOT_BRIDGE_URL": "ftp://bot-bridge:8080"},
+			wantErr: "NOTIFY_BOT_BRIDGE_URL",
+		},
+		{
+			name:    "bot bridge userinfo",
+			env:     map[string]string{"NOTIFY_BOT_BRIDGE_URL": "http://user:pass@bot-bridge:8080"},
+			wantErr: "NOTIFY_BOT_BRIDGE_URL",
+		},
+		{
+			name:    "bot bridge query",
+			env:     map[string]string{"NOTIFY_BOT_BRIDGE_URL": "http://bot-bridge:8080?x=1"},
+			wantErr: "NOTIFY_BOT_BRIDGE_URL",
+		},
+		{
+			name:    "bot bridge fragment",
+			env:     map[string]string{"NOTIFY_BOT_BRIDGE_URL": "http://bot-bridge:8080#frag"},
+			wantErr: "NOTIFY_BOT_BRIDGE_URL",
 		},
 	}
 

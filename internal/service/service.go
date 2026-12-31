@@ -418,6 +418,16 @@ func (s *Service) resolveDeliveryConfigs(ctx context.Context, channels []model.C
 	copy(resolved, channels)
 	senderCache := make(map[string]*model.Sender)
 	for i := range resolved {
+		if resolved[i].Type == model.ChannelTypeQQBot {
+			cfg, err := channel.ParseQQBotConfig(resolved[i].Config)
+			if err != nil {
+				return nil, fmt.Errorf("%w: channel %q: %v", ErrChannelUnavailable, resolved[i].Name, err)
+			}
+			if _, err := s.store.GetQQBotAccount(ctx, cfg.AccountID); err != nil {
+				return nil, fmt.Errorf("%w: qq_bot account %q for channel %q is unavailable", ErrChannelUnavailable, cfg.AccountID, resolved[i].Name)
+			}
+			continue
+		}
 		if resolved[i].Type != model.ChannelTypeEmail {
 			continue
 		}
