@@ -92,6 +92,8 @@
   };
 
   let notificationsSeq = 0;
+  let qqbotBindPollTimer = null;
+  let qqbotBindPollSeq = 0;
 
   // ---------------------------------------------------------------------------
   // Utilities
@@ -278,6 +280,7 @@
   }
 
   function clearSession(message) {
+    cancelActiveQQBotBindSession();
     notificationsSeq += 1;
     state.username = '';
     state.csrfToken = '';
@@ -536,6 +539,7 @@
   }
 
   function openChannelEditor(channel) {
+    cancelActiveQQBotBindSession();
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.qqbotAccountEditor = null;
     state.senderEditor = null;
@@ -550,6 +554,10 @@
       type: channel ? channel.type : 'webhook',
       channel: channel || null,
       error: '',
+      qqbotTargets: null,
+      qqbotTargetsError: '',
+      qqbotStatus: null,
+      qqbotStatusError: '',
     };
     renderModal();
     {
@@ -581,6 +589,7 @@
   }
 
   function openQQBotAccountEditor(account) {
+    cancelActiveQQBotBindSession();
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.channelEditor = null;
     state.senderEditor = null;
@@ -594,6 +603,15 @@
       mode: account ? 'edit' : 'create',
       account: account || null,
       error: '',
+      draftName: account ? account.name || '' : '',
+      draftAppId: account ? account.app_id || '' : '',
+      bindSessionId: '',
+      bindQrUrl: '',
+      bindStatus: '',
+      bindAppId: '',
+      bindExpiresAt: '',
+      bindError: '',
+      bindStarting: false,
     };
     renderModal();
     {
@@ -764,6 +782,7 @@
   }
 
   function closeModal() {
+    cancelActiveQQBotBindSession();
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.channelEditor = null;
     state.qqbotAccountEditor = null;
@@ -2013,10 +2032,48 @@
     `;
   }
 
+  function renderQQBotBindPanel(editor) {
+    const buttonLabel = editor.bindStarting
+      ? '创建中…'
+      : (editor.bindSessionId || editor.bindStatus === 'succeeded' ? '重新扫码' : '扫码绑定机器人');
+    let statusHtml = '';
+    if (editor.bindStatus === 'pending') {
+      statusHtml = `
+        <div id="qqbot-bind-status" class="qqbot-bind-pending">
+          <img id="qqbot-bind-qr" class="qqbot-bind-qr" src="${esc(editor.bindQrUrl)}" alt="QQ 机器人绑定二维码">
+          <p class="hint">请使用手机 QQ 扫描二维码并选择机器人确认授权；二维码会自动刷新。</p>
+        </div>
+      `;
+    } else if (editor.bindStatus === 'succeeded') {
+      statusHtml = `<div id="qqbot-bind-status" class="notice">扫码绑定成功，已识别 AppID <code>${esc(editor.bindAppId)}</code>；点击保存即可完成账号绑定。</div>`;
+    } else if (editor.bindStatus === 'starting') {
+      statusHtml = '<div id="qqbot-bind-status" class="notice">正在生成绑定二维码…</div>';
+    } else if (editor.bindStatus === 'expired' || editor.bindStatus === 'failed') {
+      statusHtml = `<div id="qqbot-bind-status" class="form-error">${esc(editor.bindError || '扫码绑定失败')}</div>`;
+    }
+    return `
+      <div class="qqbot-bind-panel">
+        <div class="qqbot-bind-head">
+          <div>
+            <div class="cell-title">扫码绑定机器人</div>
+            <p class="hint">通过手机 QQ 扫码授权并创建机器人；完成后直接保存，无需填写 Client Secret。</p>
+          </div>
+          <button class="btn btn-sm btn-secondary" type="button" data-action="start-qqbot-bind" ${editor.bindStarting ? 'disabled' : ''}>${esc(buttonLabel)}</button>
+        </div>
+        ${statusHtml}
+      </div>
+    `;
+  }
+
   function renderQQBotAccountEditorModal() {
     const editor = state.qqbotAccountEditor;
     const isEdit = editor.mode === 'edit';
     const account = editor.account || {};
+    const bindSucceeded = editor.bindStatus === 'succeeded';
+    const draftName = editor.draftName !== undefined ? editor.draftName : (account.name || '');
+    const draftAppId = editor.draftAppId !== undefined ? editor.draftAppId : (account.app_id || '');
+    const appIdValue = bindSucceeded ? editor.bindAppId : draftAppId;
+    const appIdDisabled = isEdit || bindSucceeded;
     return `
       <div class="modal-backdrop">
         <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="qqbot-account-modal-title">
@@ -2027,17 +2084,19 @@
           <form data-form="qqbot-account" class="modal-body form-stack" novalidate>
             <div class="field">
               <label for="qqbot-account-name">名称</label>
-              <input id="qqbot-account-name" type="text" maxlength="100" value="${esc(account.name || '')}" placeholder="例如：运维通知机器人" required>
+              <input id="qqbot-account-name" type="text" maxlength="100" value="${esc(draftName)}" placeholder="例如：运维通知机器人" required>
             </div>
+            ${renderQQBotBindPanel(editor)}
+            <p class="hint">也可以不扫码，直接在下方手动填写 AppID 和 Client Secret。</p>
             <div class="field">
               <label for="qqbot-account-app-id">AppID</label>
-              <input id="qqbot-account-app-id" type="text" maxlength="64" inputmode="numeric" value="${esc(account.app_id || '')}" placeholder="QQ 开放平台机器人 AppID" ${isEdit ? 'disabled' : 'required'}>
-              <p class="hint">${isEdit ? 'AppID 创建后不可修改；更换 AppID 请新建机器人账号。' : '填写 QQ 开放平台机器人的 AppID。'}</p>
+              <input id="qqbot-account-app-id" type="text" maxlength="64" inputmode="numeric" value="${esc(appIdValue)}" placeholder="QQ 开放平台机器人 AppID" ${appIdDisabled ? 'disabled' : 'required'}>
+              <p class="hint">${isEdit ? 'AppID 创建后不可修改；更换 AppID 请新建机器人账号。' : (bindSucceeded ? 'AppID 来自扫码绑定结果。' : '填写 QQ 开放平台机器人的 AppID，或使用上方扫码绑定。')}</p>
             </div>
             <div class="field">
               <label for="qqbot-account-secret">Client Secret</label>
-              <input id="qqbot-account-secret" type="password" value="" autocomplete="new-password" placeholder="${isEdit ? '留空保留原密钥' : 'QQ 开放平台机器人 AppSecret'}" ${isEdit ? '' : 'required'}>
-              <p class="hint">${isEdit ? '密钥只写不显示，留空或回传 *** 会保留原密钥；输入新值会替换。' : '密钥加密保存，创建后列表和接口只显示 ***。'}</p>
+              <input id="qqbot-account-secret" type="password" value="" autocomplete="new-password" placeholder="${bindSucceeded ? '扫码成功后将使用绑定凭证' : (isEdit ? '留空保留原密钥' : 'QQ 开放平台机器人 AppSecret')}" ${isEdit || bindSucceeded ? '' : 'required'} ${bindSucceeded ? 'disabled' : ''}>
+              <p class="hint">${bindSucceeded ? '已获取绑定凭证，提交时将一次性保存并销毁临时会话。' : (isEdit ? '密钥只写不显示，留空或回传 *** 会保留原密钥；输入新值会替换。' : '密钥加密保存，创建后列表和接口只显示 ***。')}</p>
             </div>
             <div class="form-error" id="qqbot-account-error" ${editor.error ? '' : 'hidden'}>${esc(editor.error)}</div>
             <div class="form-actions">
@@ -2408,6 +2467,44 @@
     `;
   }
 
+  function renderQQBotTargetHelper(editor) {
+    if (editor.qqbotTargetsError) {
+      return `<div class="form-error">${esc(editor.qqbotTargetsError)}</div>`;
+    }
+    const data = editor.qqbotTargets;
+    if (!data) {
+      return '<p class="hint">点击「获取最近目标 ID」加载机器人最近收到的目标。请先在群内 @机器人或私聊机器人发送一条消息，目标仅在内存保留 10 分钟。</p>';
+    }
+    const groups = Array.isArray(data.groups) ? data.groups : [];
+    const c2c = Array.isArray(data.c2c) ? data.c2c : [];
+    if (!groups.length && !c2c.length) {
+      return '<p class="hint">暂未捕获到目标 ID，请先在群内 @机器人或私聊机器人发送消息后重新刷新。</p>';
+    }
+    const candidate = (targetType, item) => `
+      <button class="btn btn-sm btn-ghost qqbot-target-candidate" type="button" data-action="select-qqbot-target" data-target-type="${esc(targetType)}" data-target-id="${esc(item.id)}">
+        <span class="badge badge-muted">${targetType === 'group' ? '群聊' : '单聊'}</span>
+        <code>${esc(item.id)}</code>
+        <span class="muted small">${esc(formatTime(item.last_seen_at))}</span>
+      </button>
+    `;
+    return `
+      <div class="qqbot-target-list">
+        ${groups.map((item) => candidate('group', item)).join('')}
+        ${c2c.map((item) => candidate('c2c', item)).join('')}
+      </div>
+    `;
+  }
+
+  function renderQQBotStatusHelper(editor) {
+    if (editor.qqbotStatusError) {
+      return `<div class="form-error">${esc(editor.qqbotStatusError)}</div>`;
+    }
+    const status = editor.qqbotStatus;
+    if (!status) return '';
+    const lastError = status.last_error ? ` · 最近错误：${esc(status.last_error)}` : '';
+    return `<div class="notice qqbot-status-box">连接状态：${esc(status.state || 'unknown')}${lastError}</div>`;
+  }
+
   function renderChannelConfigFields(type, config, isEdit) {
     const cfg = config || {};
     if (type === 'email') {
@@ -2516,6 +2613,16 @@
           </div>
         </div>
         <p class="hint">目标 ID 与机器人 AppID 及环境绑定；更换机器人账号或切换沙箱后需要重新获取目标 ID。</p>
+        ${isEdit ? `
+          <div class="qqbot-target-helper">
+            <div class="qqbot-target-helper-actions">
+              <button class="btn btn-sm btn-ghost" type="button" data-action="load-qqbot-targets">获取最近目标 ID</button>
+              <button class="btn btn-sm btn-ghost" type="button" data-action="load-qqbot-status">刷新连接状态</button>
+            </div>
+            <div id="qqbot-target-helper">${renderQQBotTargetHelper(state.channelEditor || {})}</div>
+            <div id="qqbot-status-helper">${renderQQBotStatusHelper(state.channelEditor || {})}</div>
+          </div>
+        ` : '<p class="hint">保存渠道后可在编辑时获取最近目标 ID 和连接状态。</p>'}
         <div class="form-row">
           <div class="field checkbox-field">
             <label class="checkbox-label"><input id="channel-qqbot-sandbox" type="checkbox" ${cfg.sandbox ? 'checked' : ''}> 使用沙箱环境（sandbox）</label>
@@ -2850,17 +2957,230 @@
     }
   }
 
+  function stopQQBotBindPolling() {
+    qqbotBindPollSeq += 1;
+    if (qqbotBindPollTimer !== null) {
+      window.clearTimeout(qqbotBindPollTimer);
+      qqbotBindPollTimer = null;
+    }
+  }
+
+  function clearQQBotBindFields(editor) {
+    if (!editor) return;
+    editor.bindSessionId = '';
+    editor.bindQrUrl = '';
+    editor.bindStatus = '';
+    editor.bindAppId = '';
+    editor.bindExpiresAt = '';
+    editor.bindError = '';
+    editor.bindStarting = false;
+  }
+
+  function cancelQQBotBindSession(editor, options) {
+    if (!editor) return;
+    const opts = options || {};
+    const sessionId = editor.bindSessionId;
+    stopQQBotBindPolling();
+    clearQQBotBindFields(editor);
+    if (sessionId && !opts.skipRemote) {
+      apiRequest('/qqbot/bind-sessions/' + encodeURIComponent(sessionId), { method: 'DELETE' }).catch(() => {});
+    }
+  }
+
+  function cancelActiveQQBotBindSession() {
+    if (state.qqbotAccountEditor) {
+      cancelQQBotBindSession(state.qqbotAccountEditor);
+    } else {
+      stopQQBotBindPolling();
+    }
+  }
+
+  function syncQQBotAccountDraft() {
+    const editor = state.qqbotAccountEditor;
+    if (!editor) return;
+    const nameInput = byId('qqbot-account-name');
+    if (nameInput) editor.draftName = nameInput.value;
+    const appIdInput = byId('qqbot-account-app-id');
+    if (appIdInput && !appIdInput.disabled) editor.draftAppId = appIdInput.value;
+  }
+
+  function scheduleQQBotBindPoll(editor, seq) {
+    if (qqbotBindPollTimer !== null) window.clearTimeout(qqbotBindPollTimer);
+    qqbotBindPollTimer = window.setTimeout(() => {
+      qqbotBindPollTimer = null;
+      pollQQBotBind(editor, seq);
+    }, 1500);
+  }
+
+  async function pollQQBotBind(editor, seq) {
+    if (
+      seq !== qqbotBindPollSeq ||
+      state.qqbotAccountEditor !== editor ||
+      editor.bindStatus !== 'pending' ||
+      !editor.bindSessionId
+    ) return;
+    const sessionId = editor.bindSessionId;
+    try {
+      const result = await apiRequest('/qqbot/bind-sessions/' + encodeURIComponent(sessionId));
+      if (
+        seq !== qqbotBindPollSeq ||
+        state.qqbotAccountEditor !== editor ||
+        editor.bindStatus !== 'pending'
+      ) return;
+      if (result.status === 'pending') {
+        scheduleQQBotBindPoll(editor, seq);
+        return;
+      }
+      if (result.status === 'succeeded') {
+        editor.bindStatus = 'succeeded';
+        editor.bindAppId = result.app_id || '';
+        editor.bindError = '';
+        renderModal();
+        return;
+      }
+      if (result.status === 'failed') {
+        editor.bindStatus = 'failed';
+        editor.bindError = result.error || '扫码绑定失败';
+        editor.bindSessionId = '';
+        editor.bindQrUrl = '';
+        apiRequest('/qqbot/bind-sessions/' + encodeURIComponent(sessionId), { method: 'DELETE' }).catch(() => {});
+        renderModal();
+        return;
+      }
+      scheduleQQBotBindPoll(editor, seq);
+    } catch (err) {
+      if (
+        seq !== qqbotBindPollSeq ||
+        state.qqbotAccountEditor !== editor
+      ) return;
+      if (handleUnauthorized(err)) return;
+      editor.bindSessionId = '';
+      editor.bindQrUrl = '';
+      apiRequest('/qqbot/bind-sessions/' + encodeURIComponent(sessionId), { method: 'DELETE' }).catch(() => {});
+      if (err.status === 404 || err.status === 410 || err.code === 'bind_session_expired') {
+        editor.bindStatus = 'expired';
+        editor.bindError = '二维码或绑定会话已过期，请重新扫码';
+      } else {
+        editor.bindStatus = 'failed';
+        editor.bindError = err.message || '扫码绑定状态查询失败';
+      }
+      renderModal();
+    }
+  }
+
+  async function startQQBotBind() {
+    const editor = state.qqbotAccountEditor;
+    if (!editor || editor.bindStarting) return;
+    syncQQBotAccountDraft();
+    cancelQQBotBindSession(editor);
+    const seq = qqbotBindPollSeq;
+    editor.bindStarting = true;
+    editor.bindStatus = 'starting';
+    editor.bindError = '';
+    renderModal();
+    try {
+      const created = await apiRequest('/qqbot/bind-sessions', { method: 'POST' });
+      if (state.qqbotAccountEditor !== editor || seq !== qqbotBindPollSeq) {
+        apiRequest('/qqbot/bind-sessions/' + encodeURIComponent(created.id), { method: 'DELETE' }).catch(() => {});
+        return;
+      }
+      editor.bindStarting = false;
+      editor.bindStatus = 'pending';
+      editor.bindSessionId = created.id;
+      editor.bindQrUrl = created.qr_svg_url;
+      editor.bindExpiresAt = created.expires_at;
+      editor.bindAppId = '';
+      editor.bindError = '';
+      renderModal();
+      scheduleQQBotBindPoll(editor, seq);
+    } catch (err) {
+      if (state.qqbotAccountEditor !== editor || seq !== qqbotBindPollSeq) return;
+      if (handleUnauthorized(err)) return;
+      editor.bindStarting = false;
+      editor.bindStatus = 'failed';
+      editor.bindError = err.message || '无法创建扫码绑定会话';
+      renderModal();
+      showToast(editor.bindError, 'error');
+    }
+  }
+
+  async function loadQQBotTargets(button) {
+    const editor = state.channelEditor;
+    if (!editor || editor.mode !== 'edit' || !editor.channel || !editor.channel.id) return;
+    setButtonLoading(button, true, '获取中…');
+    try {
+      const data = await apiRequest('/channels/' + encodeURIComponent(editor.channel.id) + '/qqbot-targets');
+      if (state.channelEditor !== editor) return;
+      editor.qqbotTargets = {
+        groups: Array.isArray(data && data.groups) ? data.groups : [],
+        c2c: Array.isArray(data && data.c2c) ? data.c2c : [],
+      };
+      editor.qqbotTargetsError = '';
+      const helper = byId('qqbot-target-helper');
+      if (helper) helper.innerHTML = renderQQBotTargetHelper(editor);
+    } catch (err) {
+      if (state.channelEditor !== editor) return;
+      if (handleUnauthorized(err)) return;
+      editor.qqbotTargetsError = err.message || '获取最近目标失败';
+      const helper = byId('qqbot-target-helper');
+      if (helper) helper.innerHTML = renderQQBotTargetHelper(editor);
+      showToast(editor.qqbotTargetsError, 'error');
+    } finally {
+      if (button && button.isConnected) setButtonLoading(button, false);
+    }
+  }
+
+  async function loadQQBotStatus(button) {
+    const editor = state.channelEditor;
+    if (!editor || editor.mode !== 'edit' || !editor.channel || !editor.channel.id) return;
+    setButtonLoading(button, true, '刷新中…');
+    try {
+      const status = await apiRequest('/channels/' + encodeURIComponent(editor.channel.id) + '/qqbot-status');
+      if (state.channelEditor !== editor) return;
+      editor.qqbotStatus = status || null;
+      editor.qqbotStatusError = '';
+    } catch (err) {
+      if (state.channelEditor !== editor) return;
+      if (handleUnauthorized(err)) return;
+      editor.qqbotStatus = null;
+      editor.qqbotStatusError = err.message || '刷新连接状态失败';
+      showToast(editor.qqbotStatusError, 'error');
+    } finally {
+      if (button && button.isConnected) setButtonLoading(button, false);
+    }
+    const helper = byId('qqbot-status-helper');
+    if (helper) helper.innerHTML = renderQQBotStatusHelper(editor);
+  }
+
+  function selectQQBotTarget(element) {
+    const targetType = element.dataset.targetType || '';
+    const targetId = element.dataset.targetId || '';
+    if (!['group', 'c2c'].includes(targetType) || !targetId) return;
+    const typeSelect = byId('channel-qqbot-target-type');
+    if (typeSelect) typeSelect.value = targetType;
+    const targetInput = byId('channel-qqbot-target-id');
+    if (targetInput) {
+      targetInput.value = targetId;
+      targetInput.focus();
+    }
+    showToast('已填入最近目标 ID', 'success');
+  }
+
   async function handleQQBotAccountSubmit(form) {
     const editor = state.qqbotAccountEditor;
     if (!editor) return;
+    syncQQBotAccountDraft();
     const isEdit = editor.mode === 'edit';
     const name = valueOf('qqbot-account-name').trim();
     if (!name) {
       showFormError('qqbot-account-error', '请输入机器人账号名称');
       return;
     }
+    const usingBind = editor.bindStatus === 'succeeded' && Boolean(editor.bindSessionId);
     const body = { name };
-    if (!isEdit) {
+    if (usingBind) {
+      body.bind_session_id = editor.bindSessionId;
+    } else if (!isEdit) {
       const appId = valueOf('qqbot-account-app-id').trim();
       const secret = valueOf('qqbot-account-secret').trim();
       if (!appId) {
@@ -2889,6 +3209,8 @@
       } else {
         await apiRequest('/qqbot-accounts', { method: 'POST', body });
       }
+      stopQQBotBindPolling();
+      clearQQBotBindFields(editor);
       state.qqbotAccountEditor = null;
       renderModal();
       showToast(isEdit ? '机器人账号已更新' : '机器人账号已创建', 'success');
@@ -2896,7 +3218,12 @@
     } catch (err) {
       setButtonLoading(button, false);
       if (handleUnauthorized(err)) return;
-      showFormError('qqbot-account-error', err.message);
+      if (usingBind) {
+        stopQQBotBindPolling();
+        clearQQBotBindFields(editor);
+      }
+      editor.error = err.message;
+      renderModal();
       showToast(err.message, 'error');
     }
   }
@@ -3633,6 +3960,18 @@
       }
       case 'delete-qqbot-account':
         deleteQQBotAccount(element);
+        break;
+      case 'start-qqbot-bind':
+        startQQBotBind();
+        break;
+      case 'load-qqbot-targets':
+        loadQQBotTargets(element);
+        break;
+      case 'load-qqbot-status':
+        loadQQBotStatus(element);
+        break;
+      case 'select-qqbot-target':
+        selectQQBotTarget(element);
         break;
       case 'new-sender':
         openSenderEditor(null);

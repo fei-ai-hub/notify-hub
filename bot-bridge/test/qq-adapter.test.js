@@ -265,6 +265,49 @@ test("QQ adapter reports disconnected with sanitized error when gateway closes f
   }
 });
 
+test("QQ adapter captures recent group and c2c targets without treating member_openid as c2c", async () => {
+  const mock = await startMockQQPlatform();
+  const adapter = createAdapter(mock);
+  try {
+    const startPromise = adapter.start();
+    startPromise.catch(() => {});
+    await adapter.waitReady({ deadline: Date.now() + 3000 });
+    assert.deepEqual(adapter.getObservedTargets(), { groups: [], c2c: [] });
+
+    mock.sendEvent("GROUP_AT_MESSAGE_CREATE", {
+      id: "group-message-1",
+      content: "message-body-secret",
+      timestamp: "2026-12-31T12:00:00+08:00",
+      author: { member_openid: "member-openid-1" },
+      group_openid: "group-openid-1",
+      message_type: 0,
+    });
+    mock.sendEvent("C2C_MESSAGE_CREATE", {
+      id: "c2c-message-1",
+      content: "c2c-body-secret",
+      timestamp: "2026-12-31T12:00:01+08:00",
+      author: { user_openid: "user-openid-1" },
+      message_type: 0,
+    });
+    await waitFor(
+      () => adapter.getObservedTargets().groups.length === 1 &&
+        adapter.getObservedTargets().c2c.length === 1,
+      2000,
+      "observed targets captured",
+    );
+    const targets = adapter.getObservedTargets();
+    assert.equal(targets.groups[0].id, "group-openid-1");
+    assert.equal(targets.c2c[0].id, "user-openid-1");
+    assert.equal(JSON.stringify(targets).includes("member-openid-1"), false);
+    assert.equal(JSON.stringify(targets).includes("message-body-secret"), false);
+    assert.equal(JSON.stringify(targets).includes("c2c-body-secret"), false);
+    assert.ok(!Number.isNaN(Date.parse(targets.groups[0].last_seen_at)));
+  } finally {
+    await adapter.stop();
+    await mock.close();
+  }
+});
+
 test("QQ adapter works through AccountRegistry and stop closes its websocket", async () => {
   const mock = await startMockQQPlatform();
   const registry = new AccountRegistry({

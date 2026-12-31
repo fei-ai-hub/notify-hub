@@ -115,6 +115,15 @@ export async function startMockQQPlatform() {
     }
   });
 
+  let eventSequence = 1;
+  mock.sendEvent = (type, data) => {
+    eventSequence += 1;
+    const packet = JSON.stringify({ op: 0, s: eventSequence, t: type, d: data });
+    for (const ws of state.openSockets) {
+      if (ws.readyState === 1) ws.send(packet);
+    }
+  };
+
   const wss = new WebSocketServer({ noServer: true });
   server.on("upgrade", (request, socket, head) => {
     const url = new URL(request.url || "/", "http://mock-qq");

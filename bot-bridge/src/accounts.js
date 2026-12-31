@@ -6,6 +6,7 @@ import {
   TimeoutError,
   sanitizeMessage,
 } from "./errors.js";
+import { normalizeQQStatus } from "./adapters/qq/status.js";
 
 const ACCOUNT_KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}:(true|false)$/;
 const CONTROL_PATTERN = /[\p{Cc}]/u;
@@ -351,14 +352,39 @@ export class AccountRegistry {
       this.warn("qq bot adapter status failed", error, [runtime.credentials.clientSecret]);
       rawStatus = { state: "disconnected", last_error: error?.message };
     }
-    const state = typeof rawStatus.state === "string" ? rawStatus.state : runtime.startError ? "disconnected" : "connecting";
-    const rawError = rawStatus.last_error ?? runtime.startError?.message;
-    const response = { account_key: normalizedKey, state };
-    if (rawError) {
-      const message = sanitizeMessage(String(rawError), [runtime.credentials.clientSecret]);
-      if (message) response.last_error = message;
+    return {
+      account_key: normalizedKey,
+      ...normalizeQQStatus(rawStatus, {
+        startError: runtime.startError,
+        secrets: [runtime.credentials.clientSecret],
+      }),
+    };
+  }
+
+  getObservedTargets(key) {
+    const { key: normalizedKey } = parseAccountKey(key);
+    const runtime = this.accounts.get(normalizedKey);
+    if (!runtime) {
+      throw new BridgeError(ErrorCodes.AccountUnavailable, "account is not loaded", 503);
     }
-    return response;
+    let raw = { groups: [], c2c: [] };
+    try {
+      raw = runtime.adapter?.getObservedTargets?.() || raw;
+    } catch (error) {
+      this.warn("qq bot adapter observed targets failed", error, [runtime.credentials.clientSecret]);
+      raw = { groups: [], c2c: [] };
+    }
+    const normalizeList = (items) => {
+      if (!Array.isArray(items)) return [];
+      return items
+        .filter((item) => item && typeof item.id === "string" && typeof item.last_seen_at === "string")
+        .map((item) => ({ id: item.id, last_seen_at: item.last_seen_at }))
+        .slice(0, 10);
+    };
+    return {
+      groups: normalizeList(raw?.groups),
+      c2c: normalizeList(raw?.c2c),
+    };
   }
 
   async send(body) {

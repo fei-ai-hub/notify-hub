@@ -51,6 +51,10 @@ func (h *Handlers) serviceError(c *gin.Context, err error) {
 		respondError(c, http.StatusConflict, "qq_bot_account_in_use", err.Error())
 	case errors.Is(err, service.ErrQQBotAccountAppIDMismatch):
 		respondError(c, http.StatusConflict, "qq_bot_account_app_id_mismatch", err.Error())
+	case errors.Is(err, service.ErrQQBotBindSessionExpired):
+		respondError(c, http.StatusBadRequest, "bind_session_expired", err.Error())
+	case errors.Is(err, service.ErrQQBotBridgeUnavailable):
+		respondError(c, http.StatusServiceUnavailable, "qq_bot_bridge_unavailable", "qq bot bridge is unavailable")
 	case errors.Is(err, service.ErrApplicationNotFound):
 		respondError(c, http.StatusNotFound, "application_not_found", "application not found")
 	case errors.Is(err, service.ErrNotificationProcessing):

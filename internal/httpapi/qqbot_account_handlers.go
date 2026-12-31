@@ -56,18 +56,21 @@ func (h *Handlers) getQQBotAccount(c *gin.Context) {
 
 func (h *Handlers) createQQBotAccount(c *gin.Context) {
 	var req struct {
-		Name         string `json:"name"`
-		AppID        string `json:"app_id"`
-		ClientSecret string `json:"client_secret"`
+		Name          string `json:"name"`
+		AppID         string `json:"app_id"`
+		ClientSecret  string `json:"client_secret"`
+		BindSessionID string `json:"bind_session_id"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeBindError(c, err)
 		return
 	}
 	created, err := h.service.CreateQQBotAccount(c.Request.Context(), service.QQBotAccountInput{
-		Name:         req.Name,
-		AppID:        req.AppID,
-		ClientSecret: req.ClientSecret,
+		Name:          req.Name,
+		AppID:         req.AppID,
+		ClientSecret:  req.ClientSecret,
+		BindSessionID: req.BindSessionID,
+		Principal:     adminPrincipalFrom(c),
 	})
 	if err != nil {
 		h.serviceError(c, err)
@@ -80,9 +83,10 @@ func (h *Handlers) createQQBotAccount(c *gin.Context) {
 
 func (h *Handlers) updateQQBotAccount(c *gin.Context) {
 	var req struct {
-		Name         *string         `json:"name"`
-		ClientSecret *string         `json:"client_secret"`
-		AppID        json.RawMessage `json:"app_id"`
+		Name          *string         `json:"name"`
+		ClientSecret  *string         `json:"client_secret"`
+		BindSessionID *string         `json:"bind_session_id"`
+		AppID         json.RawMessage `json:"app_id"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeBindError(c, err)
@@ -93,8 +97,10 @@ func (h *Handlers) updateQQBotAccount(c *gin.Context) {
 		return
 	}
 	updated, err := h.service.UpdateQQBotAccount(c.Request.Context(), c.Param("id"), service.QQBotAccountPatch{
-		Name:         req.Name,
-		ClientSecret: req.ClientSecret,
+		Name:          req.Name,
+		ClientSecret:  req.ClientSecret,
+		BindSessionID: req.BindSessionID,
+		Principal:     adminPrincipalFrom(c),
 	})
 	if err != nil {
 		h.serviceError(c, err)

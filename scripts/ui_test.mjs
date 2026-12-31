@@ -40,6 +40,16 @@ const qqAccountSecret = 'browser-qq-account-secret';
 const qqChannelName = `browser-qq-channel-${suffix}`;
 const qqTargetId = `group-openid-${suffix}`;
 const qqTargetIdEdited = `user-openid-${suffix}`;
+const mockBridgeURL = (process.env.NOTIFY_UI_MOCK_BRIDGE_URL || 'http://127.0.0.1:18082').replace(/\/+$/, '');
+const qqScanAccountName = `browser-qq-scan-${suffix}`;
+const qqScanAppID = '1000000201';
+const qqScanSecret = 'mock-scanned-secret-1';
+const qqScanMismatchAppID = '1000000202';
+const qqScanMismatchSecret = 'mock-scanned-secret-2';
+const qqScanExpiredName = `browser-qq-expired-${suffix}`;
+const qqScanCancelName = `browser-qq-cancel-${suffix}`;
+const mockGroupTarget = 'mock-group-openid-1';
+const mockC2CTarget = 'mock-user-openid-1';
 const qqSkipAccountName = `browser-qq-skip-account-${suffix}`;
 const qqSkipAccountAppID = '1000000102';
 const qqSkipAccountSecret = 'browser-qq-skip-secret';
@@ -129,6 +139,22 @@ async function downloadText(trigger) {
   const target = join(downloadDir, `${Date.now()}-${suggestedFilename}`);
   await download.saveAs(target);
   return { suggestedFilename, text: await readFile(target, 'utf8') };
+}
+
+async function mockBridgeState() {
+  const response = await fetch(`${mockBridgeURL}/__mock/state`);
+  assert.equal(response.status, 200, 'mock bridge state endpoint must be reachable');
+  return response.json();
+}
+
+async function waitForMockBridgeDeleted(sessionId) {
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const state = await mockBridgeState();
+    if ((state.deleted || []).includes(sessionId)) return state;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`mock bridge did not receive DELETE for ${sessionId}`);
 }
 
 try {
@@ -529,6 +555,37 @@ try {
   assert.ok(qqUpdatedSummary.includes('timeout=15s'));
   assert.ok(!qqUpdatedSummary.includes('sandbox'));
 
+  // 2.3.1. Recent target helper fills target type/id from bridge candidates.
+  await qqChannelRow().locator('button[data-action="edit-channel"]').click();
+  await page.locator('#channel-modal-title').waitFor({ state: 'visible' });
+  await page.locator('button[data-action="load-qqbot-targets"]').click();
+  const groupCandidate = page.locator(`button[data-action="select-qqbot-target"][data-target-id="${mockGroupTarget}"]`);
+  await groupCandidate.waitFor({ state: 'visible' });
+  assert.ok((await page.locator('#qqbot-target-helper').textContent()).includes(mockC2CTarget));
+  await groupCandidate.click();
+  assert.equal(await page.inputValue('#channel-qqbot-target-type'), 'group');
+  assert.equal(await page.inputValue('#channel-qqbot-target-id'), mockGroupTarget);
+  const c2cCandidate = page.locator(`button[data-action="select-qqbot-target"][data-target-id="${mockC2CTarget}"]`);
+  await c2cCandidate.click();
+  assert.equal(await page.inputValue('#channel-qqbot-target-type'), 'c2c');
+  assert.equal(await page.inputValue('#channel-qqbot-target-id'), mockC2CTarget);
+  const helperPatchResponse = await submitAndWait(
+    'form[data-form="channel"]',
+    'PATCH',
+    `/api/v1/channels/${qqChannel.id}`,
+    200,
+  );
+  const helperPatched = await helperPatchResponse.json();
+  assert.equal(helperPatched.config.target_type, 'c2c');
+  assert.equal(helperPatched.config.target_id, mockC2CTarget);
+  await page.locator('#channel-modal-title').waitFor({ state: 'detached' });
+  await qqChannelRow().locator('.config-summary', { hasText: mockC2CTarget }).waitFor({ state: 'visible' });
+  const mockStateAfterTargets = await mockBridgeState();
+  assert.ok(
+    mockStateAfterTargets.target_requests.some((key) => key.startsWith(`${qqAccount.id}:`)),
+    'target helper must query the channel account key',
+  );
+
   await page.locator('button.tab[data-tab="qqbot-accounts"]').click();
   await qqAccountRow().waitFor({ state: 'visible' });
   await clickWithConfirm(
@@ -561,6 +618,66 @@ try {
     /确定删除机器人账号/,
   );
   await qqAccountRow().waitFor({ state: 'detached' });
+
+  // 2.3.2. QR binding: create via scan, mismatch on edit, expired prompt, and
+  // cancel-on-close cleanup. The mock bridge sessions are consumed in order.
+  await page.locator('button[data-action="new-qqbot-account"]').click();
+  await page.locator('#qqbot-account-modal-title').waitFor({ state: 'visible' });
+  await page.fill('#qqbot-account-name', qqScanAccountName);
+  await page.locator('button[data-action="start-qqbot-bind"]').click();
+  await page.locator('#qqbot-bind-qr').waitFor({ state: 'visible' });
+  assert.match(await page.locator('#qqbot-bind-qr').getAttribute('src'), /^\/api\/v1\/qqbot\/bind-sessions\/mock-bind-1\/qr$/);
+  await page.locator('#qqbot-bind-status', { hasText: '扫码绑定成功' }).waitFor({ state: 'visible', timeout: 10000 });
+  assert.ok((await page.locator('#qqbot-bind-status').textContent()).includes(qqScanAppID));
+  assert.equal((await page.locator('body').textContent()).includes(qqScanSecret), false, 'scan secret must never reach the page');
+  const scanAccountResponsePromise = page.waitForResponse(responseMatches('POST', '/api/v1/qqbot-accounts', 201));
+  await page.locator('form[data-form="qqbot-account"] button[type="submit"]').click();
+  const scanAccountResponse = await scanAccountResponsePromise;
+  const scanAccountData = await scanAccountResponse.json();
+  assert.equal(scanAccountData.client_secret, '***');
+  assert.equal(scanAccountData.app_id, qqScanAppID);
+  assert.equal(JSON.stringify(scanAccountData).includes(qqScanSecret), false);
+  await page.locator('#qqbot-account-modal-title').waitFor({ state: 'detached' });
+  const scanAccountRow = () => page.locator('.table-card .data-table tbody tr', { hasText: qqScanAppID });
+  await scanAccountRow().waitFor({ state: 'visible' });
+  assert.equal((await page.locator('body').textContent()).includes(qqScanSecret), false);
+
+  await scanAccountRow().locator('button[data-action="edit-qqbot-account"]').click();
+  await page.locator('#qqbot-account-modal-title').waitFor({ state: 'visible' });
+  await page.locator('button[data-action="start-qqbot-bind"]').click();
+  await page.locator('#qqbot-bind-status', { hasText: qqScanMismatchAppID }).waitFor({ state: 'visible', timeout: 10000 });
+  assert.equal((await page.locator('body').textContent()).includes(qqScanMismatchSecret), false);
+  const mismatchResponsePromise = page.waitForResponse(
+    responseMatches('PATCH', `/api/v1/qqbot-accounts/${scanAccountData.id}`, 409),
+  );
+  await page.locator('form[data-form="qqbot-account"] button[type="submit"]').click();
+  const mismatchResponse = await mismatchResponsePromise;
+  const mismatchBody = await mismatchResponse.json();
+  assert.equal(mismatchBody.error.code, 'qq_bot_account_app_id_mismatch');
+  await page.locator('#qqbot-account-error', { hasText: /app_id mismatch/i }).waitFor({ state: 'visible' });
+  assert.equal((await page.locator('body').textContent()).includes(qqScanMismatchSecret), false);
+  await page.locator('#qqbot-account-modal-title').locator('..').locator('button[data-action="close-modal"]').click();
+  await page.locator('#qqbot-account-modal-title').waitFor({ state: 'detached' });
+
+  await page.locator('button[data-action="new-qqbot-account"]').click();
+  await page.locator('#qqbot-account-modal-title').waitFor({ state: 'visible' });
+  await page.fill('#qqbot-account-name', qqScanExpiredName);
+  await page.locator('button[data-action="start-qqbot-bind"]').click();
+  await page.locator('#qqbot-bind-qr').waitFor({ state: 'visible' });
+  await page.locator('#qqbot-bind-status', { hasText: '已过期' }).waitFor({ state: 'visible', timeout: 10000 });
+  await page.locator('#qqbot-account-modal-title').locator('..').locator('button[data-action="close-modal"]').click();
+  await page.locator('#qqbot-account-modal-title').waitFor({ state: 'detached' });
+
+  await page.locator('button[data-action="new-qqbot-account"]').click();
+  await page.locator('#qqbot-account-modal-title').waitFor({ state: 'visible' });
+  await page.fill('#qqbot-account-name', qqScanCancelName);
+  await page.locator('button[data-action="start-qqbot-bind"]').click();
+  await page.locator('#qqbot-bind-qr').waitFor({ state: 'visible' });
+  const cancelSrc = await page.locator('#qqbot-bind-qr').getAttribute('src');
+  const cancelSessionId = cancelSrc.split('/').slice(-2, -1)[0];
+  await page.locator('#qqbot-account-modal-title').locator('..').locator('button[data-action="close-modal"]').click();
+  await page.locator('#qqbot-account-modal-title').waitFor({ state: 'detached' });
+  await waitForMockBridgeDeleted(cancelSessionId);
 
   await page.locator('button[data-action="new-qqbot-account"]').click();
   await page.locator('#qqbot-account-modal-title').waitFor({ state: 'visible' });

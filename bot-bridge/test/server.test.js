@@ -4,6 +4,7 @@ import test from "node:test";
 
 import { AccountRegistry } from "../src/accounts.js";
 import { createRequestHandler } from "../src/app.js";
+import { BindSessionManager } from "../src/bindings.js";
 import { ErrorCodes, PlatformError } from "../src/errors.js";
 
 function createFakeAdapterFactory() {
@@ -24,6 +25,12 @@ function createFakeAdapterFactory() {
       getStatus() {
         return { state: this.state, last_error: this.last_error };
       },
+      getObservedTargets() {
+        return {
+          groups: [{ id: "group-openid-1", last_seen_at: "2026-12-31T12:00:00.000Z" }],
+          c2c: [],
+        };
+      },
       async stop() {
         this.stopped = true;
       },
@@ -36,21 +43,28 @@ function createFakeAdapterFactory() {
 
 async function startTestServer(options = {}) {
   const { factory, created } = createFakeAdapterFactory();
+  const logger = options.logger ?? { warn() {}, error() {}, info() {} };
   const registry = new AccountRegistry({
     createAdapter: options.createAdapter ?? factory,
     maxConcurrentSendsPerAccount: 4,
-    logger: options.logger ?? { warn() {}, error() {}, info() {} },
+    logger,
   });
-  const server = http.createServer(createRequestHandler({ registry, logger: options.logger }));
+  const startQrConnect = options.startQrConnect ?? ((callbacks) => {
+    callbacks.onQrDisplayed?.("https://q.qq.com/connect?task=test");
+    return () => {};
+  });
+  const bindings = options.bindings ?? new BindSessionManager({ startQrConnect, logger });
+  const server = http.createServer(createRequestHandler({ registry, bindings, logger }));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   return {
     baseURL: `http://127.0.0.1:${address.port}`,
     registry,
+    bindings,
     created,
     close: async () => {
       await new Promise((resolve) => server.close(resolve));
-      await registry.close();
+      await Promise.all([registry.close(), bindings.close()]);
     },
   };
 }
@@ -88,6 +102,16 @@ test("internal HTTP routes support account sync, status and send", async () => {
     assert.equal(resp.status, 200);
     assert.equal((await resp.json()).state, "connected");
 
+    resp = await fetch(`${testServer.baseURL}/internal/qqbot/accounts/acct-1:false/observed-targets`);
+    assert.equal(resp.status, 200);
+    assert.deepEqual(await resp.json(), {
+      groups: [{ id: "group-openid-1", last_seen_at: "2026-12-31T12:00:00.000Z" }],
+      c2c: [],
+    });
+    resp = await fetch(`${testServer.baseURL}/internal/qqbot/accounts/missing:false/observed-targets`);
+    assert.equal(resp.status, 503);
+    assert.equal((await resp.json()).error.code, ErrorCodes.AccountUnavailable);
+
     resp = await fetch(`${testServer.baseURL}/internal/qqbot/send`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -106,6 +130,68 @@ test("internal HTTP routes support account sync, status and send", async () => {
     resp = await fetch(`${testServer.baseURL}/healthz`, { method: "POST" });
     assert.equal(resp.status, 405);
     assert.equal((await resp.json()).error.code, "method_not_allowed");
+  } finally {
+    await testServer.close();
+  }
+});
+
+test("internal HTTP supports bind session creation, polling, one-time credentials and cancellation", async () => {
+  const connectors = [];
+  const startQrConnect = (callbacks, options) => {
+    const call = { callbacks, options, stopped: false };
+    connectors.push(call);
+    callbacks.onQrDisplayed?.("https://q.qq.com/connect?task=bridge-test");
+    return () => {
+      call.stopped = true;
+    };
+  };
+  const testServer = await startTestServer({ startQrConnect });
+  try {
+    let resp = await fetch(`${testServer.baseURL}/internal/qqbot/bind-sessions`, {
+      method: "POST",
+    });
+    assert.equal(resp.status, 201);
+    const created = await resp.json();
+    assert.ok(created.id);
+    assert.equal(created.qr_url, "https://q.qq.com/connect?task=bridge-test");
+    assert.ok(Date.parse(created.expires_at) > Date.now());
+    assert.equal(connectors[0].options.displayQrCodeToConsole, false);
+
+    resp = await fetch(`${testServer.baseURL}/internal/qqbot/bind-sessions/${created.id}`);
+    assert.equal(resp.status, 200);
+    const pending = await resp.json();
+    assert.equal(pending.status, "pending");
+    assert.equal(pending.qr_url, created.qr_url);
+
+    connectors[0].callbacks.onSuccess([
+      { appId: "1000000001", appSecret: "scanned-secret-value" },
+    ]);
+    resp = await fetch(`${testServer.baseURL}/internal/qqbot/bind-sessions/${created.id}`);
+    assert.equal(resp.status, 200);
+    const succeeded = await resp.json();
+    assert.deepEqual(succeeded, {
+      status: "succeeded",
+      app_id: "1000000001",
+      client_secret: "scanned-secret-value",
+    });
+    assert.equal(connectors[0].stopped, true);
+
+    resp = await fetch(`${testServer.baseURL}/internal/qqbot/bind-sessions/${created.id}`);
+    assert.equal(resp.status, 404);
+    const expired = await resp.json();
+    assert.equal(expired.error.code, ErrorCodes.BindSessionExpired);
+
+    resp = await fetch(`${testServer.baseURL}/internal/qqbot/bind-sessions`, {
+      method: "POST",
+    });
+    const second = await resp.json();
+    resp = await fetch(`${testServer.baseURL}/internal/qqbot/bind-sessions/${second.id}`, {
+      method: "DELETE",
+    });
+    assert.equal(resp.status, 204);
+    resp = await fetch(`${testServer.baseURL}/internal/qqbot/bind-sessions/${second.id}`);
+    assert.equal(resp.status, 404);
+    assert.equal((await resp.json()).error.code, ErrorCodes.BindSessionExpired);
   } finally {
     await testServer.close();
   }
