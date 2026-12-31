@@ -1,7 +1,7 @@
 # QQ 官方机器人平台 Go/No-Go 验证
 
 > 日期：2026-12-31
-> 结论：**Go（P0）**；P1 扫码绑定受 connector 许可约束，默认不实施。
+> 结论：**Go（P0 + P1 扫码绑定/目标辅助）**；connector 随镜像分发许可已由用户/维护者确认，P1 已实现并通过自动化验证；真实手机扫码/目标捕获需在部署环境中按本章冒烟步骤复核。
 
 ## 验证环境
 
@@ -32,7 +32,9 @@
 ## P1 connector 许可结论
 
 - `@tencent-connect/qqbot-connector@1.2.0` 的 npm 许可标记为 `UNLICENSED`。
-- 当前没有允许随容器镜像分发的明确许可结论，因此 P1 扫码绑定默认不实施；仅交付手动填写 AppID/AppSecret 的 P0。若取得明确许可，再按计划 Task 11-12 实施。
+- 2026-12-31 用户/维护者确认已取得许可，允许将该依赖随 `bot-bridge` 镜像分发；因此按计划实施 P1：官方 connector 扫码绑定、最近目标 openid 捕获辅助、连接状态展示，同时保留手动填写 AppID/AppSecret 主路径。
+- P1 自动化验证：Node 单元/集成测试使用假 connector 和 mock QQ 平台覆盖绑定会话、目标捕获与状态；Go 单元/HTTP 测试覆盖内存绑定会话、principal 隔离、二维码 SVG、目标/状态接口；浏览器 E2E 使用 `scripts/mock_qq_bot_bridge.py` 覆盖扫码、过期/冲突提示、取消清理与最近目标填写。
+- 真实 QQ 平台扫码绑定与手机发消息捕获目标 ID 属于部署环境冒烟项；本仓库文档和测试不包含真实 AppID/AppSecret/openid。
 
 ## 安全记录
 
