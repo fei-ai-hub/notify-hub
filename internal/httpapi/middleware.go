@@ -27,6 +27,7 @@ const (
 	authRouteIDKey       = "auth_route_id"
 	authApplicationIDKey = "auth_application_id"
 	authSendKeyKey       = "auth_send_key"
+	authPrincipalKey     = "auth_principal"
 
 	authScopeAdmin = "admin"
 	authScopeSend  = "send"
@@ -118,6 +119,7 @@ func authMiddleware(allowSend bool, sessions *session.Manager, authFailures *aut
 					authFailures.reset(clientIP)
 					c.Set(authScopeKey, authScopeAdmin)
 					c.Set(authRateLimitKey, authScopeAdmin)
+					c.Set(authPrincipalKey, "admin-key:"+key.ID)
 					c.Next()
 					return
 				}
@@ -172,6 +174,7 @@ func authMiddleware(allowSend bool, sessions *session.Manager, authFailures *aut
 					authFailures.reset(clientIP)
 					c.Set(authScopeKey, authScopeAdmin)
 					c.Set(authRateLimitKey, authScopeAdmin)
+					c.Set(authPrincipalKey, "session:"+sess.ID)
 					c.Next()
 					return
 				}
@@ -216,6 +219,15 @@ func authApplicationIDFrom(c *gin.Context) string {
 	}
 	id, _ := value.(string)
 	return id
+}
+
+func adminPrincipalFrom(c *gin.Context) string {
+	value, ok := c.Get(authPrincipalKey)
+	if !ok {
+		return ""
+	}
+	principal, _ := value.(string)
+	return principal
 }
 
 func authSendKeyFrom(c *gin.Context) *model.SendKey {

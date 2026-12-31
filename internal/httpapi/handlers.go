@@ -45,6 +45,12 @@ func (h *Handlers) serviceError(c *gin.Context, err error) {
 		respondError(c, http.StatusNotFound, "sender_not_found", "email sender not found")
 	case errors.Is(err, service.ErrSenderInUse):
 		respondError(c, http.StatusConflict, "sender_in_use", err.Error())
+	case errors.Is(err, service.ErrQQBotAccountNotFound):
+		respondError(c, http.StatusNotFound, "qq_bot_account_not_found", err.Error())
+	case errors.Is(err, service.ErrQQBotAccountInUse):
+		respondError(c, http.StatusConflict, "qq_bot_account_in_use", err.Error())
+	case errors.Is(err, service.ErrQQBotAccountAppIDMismatch):
+		respondError(c, http.StatusConflict, "qq_bot_account_app_id_mismatch", err.Error())
 	case errors.Is(err, service.ErrApplicationNotFound):
 		respondError(c, http.StatusNotFound, "application_not_found", "application not found")
 	case errors.Is(err, service.ErrNotificationProcessing):
