@@ -27,6 +27,8 @@ type fakeBindBridge struct {
 	secret     string
 	expiresAt  time.Time
 	failCreate bool
+	getBlock   chan struct{}
+	getStarted chan struct{}
 }
 
 func newFakeBindBridge() *fakeBindBridge {
@@ -71,7 +73,18 @@ func (f *fakeBindBridge) handler(w http.ResponseWriter, r *http.Request) {
 		appID := f.appID
 		secret := f.secret
 		expiresAt := f.expiresAt
+		getBlock := f.getBlock
+		getStarted := f.getStarted
 		f.mu.Unlock()
+		if getStarted != nil {
+			select {
+			case getStarted <- struct{}{}:
+			default:
+			}
+		}
+		if getBlock != nil {
+			<-getBlock
+		}
 		if status == "expired" {
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"error":{"code":"bind_session_expired","message":"expired"}}`))
@@ -321,6 +334,160 @@ func TestBindSessionManagerExpiryBridgeErrorsAndFailure(t *testing.T) {
 	}
 	if _, err := manager.Consume("session:one", cached.ID); err != nil {
 		t.Fatalf("Consume(cached success) error = %v", err)
+	}
+}
+
+func TestBindSessionManagerPollRefreshesQRRevision(t *testing.T) {
+	bridge := newFakeBindBridge()
+	server := httptest.NewServer(http.HandlerFunc(bridge.handler))
+	defer server.Close()
+	client, _ := NewClient(server.URL)
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	manager := NewBindSessionManager(client, 5*time.Minute)
+	manager.now = func() time.Time { return now }
+	bridge.expiresAt = now.Add(5 * time.Minute)
+	created, err := manager.Create(context.Background(), "session:one")
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	first, err := manager.Poll(context.Background(), "session:one", created.ID)
+	if err != nil {
+		t.Fatalf("Poll(first) error = %v", err)
+	}
+	if first.QRRevision != "1" {
+		t.Fatalf("first QRRevision = %q, want 1", first.QRRevision)
+	}
+	qrBefore, err := manager.QRCode("session:one", created.ID)
+	if err != nil {
+		t.Fatalf("QRCode(before refresh) error = %v", err)
+	}
+	bridge.mu.Lock()
+	bridge.qrURL = "https://q.qq.com/connect?task=rotated"
+	bridge.mu.Unlock()
+	second, err := manager.Poll(context.Background(), "session:one", created.ID)
+	if err != nil {
+		t.Fatalf("Poll(second) error = %v", err)
+	}
+	if second.QRRevision != "2" {
+		t.Fatalf("second QRRevision = %q, want 2", second.QRRevision)
+	}
+	qrAfter, err := manager.QRCode("session:one", created.ID)
+	if err != nil {
+		t.Fatalf("QRCode(after refresh) error = %v", err)
+	}
+	if string(qrBefore) == string(qrAfter) {
+		t.Fatal("QR SVG did not change after QR URL rotation")
+	}
+}
+
+func TestBindSessionManagerPollReleasesLockDuringBridgeCall(t *testing.T) {
+	bridge := newFakeBindBridge()
+	bridge.getBlock = make(chan struct{})
+	bridge.getStarted = make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(bridge.handler))
+	defer server.Close()
+	client, _ := NewClient(server.URL)
+	manager := NewBindSessionManager(client, 5*time.Minute)
+	ctx := context.Background()
+	first, err := manager.Create(ctx, "session:a")
+	if err != nil {
+		t.Fatalf("Create(first) error = %v", err)
+	}
+
+	pollDone := make(chan error, 1)
+	go func() {
+		_, pollErr := manager.Poll(ctx, "session:a", first.ID)
+		pollDone <- pollErr
+	}()
+	select {
+	case <-bridge.getStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Poll did not reach bridge GET")
+	}
+
+	// A slow poll for one principal must not block another principal's create.
+	createDone := make(chan error, 1)
+	go func() {
+		_, createErr := manager.Create(ctx, "session:b")
+		createDone <- createErr
+	}()
+	select {
+	case err := <-createDone:
+		if err != nil {
+			t.Fatalf("Create(other principal) error = %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Create(other principal) blocked behind an in-flight Poll")
+	}
+
+	// A concurrent Poll of the same session waits for the in-flight result
+	// instead of issuing a duplicate bridge GET.
+	secondPollDone := make(chan error, 1)
+	go func() {
+		result, pollErr := manager.Poll(ctx, "session:a", first.ID)
+		if pollErr == nil && result.Status != "pending" {
+			pollErr = fmt.Errorf("status = %q, want pending", result.Status)
+		}
+		secondPollDone <- pollErr
+	}()
+	time.Sleep(30 * time.Millisecond)
+	bridge.mu.Lock()
+	getsWhileBlocked := bridge.gets
+	bridge.mu.Unlock()
+	if getsWhileBlocked != 1 {
+		t.Fatalf("bridge GET count while first poll blocked = %d, want 1", getsWhileBlocked)
+	}
+	close(bridge.getBlock)
+	for name, done := range map[string]chan error{"first poll": pollDone, "second poll": secondPollDone} {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("%s error = %v", name, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s did not finish after bridge release", name)
+		}
+	}
+}
+
+func TestBindSessionManagerConcurrentCreatesRespectPrincipalLimit(t *testing.T) {
+	bridge := newFakeBindBridge()
+	ctx := context.Background()
+	// Hold the bridge POST briefly so concurrent callers overlap in time.
+	slowBridge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(20 * time.Millisecond)
+		bridge.handler(w, r)
+	}))
+	defer slowBridge.Close()
+	slowClient, _ := NewClient(slowBridge.URL)
+	manager := NewBindSessionManager(slowClient, 5*time.Minute)
+
+	const total = 6
+	results := make(chan error, total)
+	for i := 0; i < total; i++ {
+		go func() {
+			_, err := manager.Create(ctx, "session:same")
+			results <- err
+		}()
+	}
+	for i := 0; i < total; i++ {
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Fatalf("Create(%d) error = %v", i, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("concurrent Create did not finish")
+		}
+	}
+	manager.mu.Lock()
+	live := len(manager.sessions)
+	manager.mu.Unlock()
+	if live != maxBindSessionsPerPrincipal {
+		t.Fatalf("live bind sessions for one principal = %d, want %d", live, maxBindSessionsPerPrincipal)
+	}
+	if _, err := manager.Poll(ctx, "session:same", "sess-1"); !errors.Is(err, ErrBindSessionExpired) {
+		t.Fatalf("Poll(oldest evicted) error = %v, want ErrBindSessionExpired", err)
 	}
 }
 

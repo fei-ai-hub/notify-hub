@@ -673,7 +673,12 @@ try {
   await page.fill('#qqbot-account-name', qqScanCancelName);
   await page.locator('button[data-action="start-qqbot-bind"]').click();
   await page.locator('#qqbot-bind-qr').waitFor({ state: 'visible' });
+  await page.waitForFunction(() => {
+    const image = document.querySelector('#qqbot-bind-qr');
+    return image && image.getAttribute('src')?.includes('?v=2');
+  }, null, { timeout: 10000 });
   const cancelSrc = await page.locator('#qqbot-bind-qr').getAttribute('src');
+  assert.match(cancelSrc, /\?v=2$/, 'QR image must refresh when the connector rotates the task');
   const cancelSessionId = cancelSrc.split('/').slice(-2, -1)[0];
   await page.locator('#qqbot-account-modal-title').locator('..').locator('button[data-action="close-modal"]').click();
   await page.locator('#qqbot-account-modal-title').waitFor({ state: 'detached' });

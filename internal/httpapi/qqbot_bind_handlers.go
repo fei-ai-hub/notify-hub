@@ -41,13 +41,18 @@ func (h *Handlers) getQQBotBindSession(c *gin.Context) {
 		return
 	}
 	response := struct {
-		Status string `json:"status"`
-		AppID  string `json:"app_id,omitempty"`
-		Error  string `json:"error,omitempty"`
+		Status   string `json:"status"`
+		AppID    string `json:"app_id,omitempty"`
+		Error    string `json:"error,omitempty"`
+		QRSVGURL string `json:"qr_svg_url,omitempty"`
 	}{
 		Status: result.Status,
 		AppID:  result.AppID,
 		Error:  result.Error,
+	}
+	if result.Status == "pending" && result.QRRevision != "" {
+		response.QRSVGURL = "/api/v1/qqbot/bind-sessions/" + url.PathEscape(c.Param("id")) +
+			"/qr?v=" + url.QueryEscape(result.QRRevision)
 	}
 	c.JSON(http.StatusOK, response)
 }

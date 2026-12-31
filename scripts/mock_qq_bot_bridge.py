@@ -141,12 +141,15 @@ class MockBridgeHandler(BaseHTTPRequestHandler):
                     error_response(self, 404, "bind_session_expired", "bind session expired")
                     return
                 if number % 4 == 0:
+                    qr_url = session["qr_url"]
+                    if polls > 1:
+                        qr_url = f"https://q.qq.com/connect?task=mock-{number}-refreshed"
                     json_response(
                         self,
                         200,
                         {
                             "status": "pending",
-                            "qr_url": session["qr_url"],
+                            "qr_url": qr_url,
                             "expires_at": session["expires_at"],
                         },
                     )

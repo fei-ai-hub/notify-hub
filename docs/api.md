@@ -517,7 +517,7 @@ QQ 官方机器人凭证作为共享账号单独管理，仅管理员密钥/管�
 
 ### `GET /qqbot/bind-sessions/{id}`
 
-轮询会话状态，仅会话所属管理员凭据可访问；返回 `{"status":"pending"}`、`{"status":"succeeded","app_id":"..."}` 或 `{"status":"failed","error":"..."}`，**永不返回** `client_secret`。不存在/已过期/已取消/已消费/属于其他管理员凭据返回 `404 bind_session_expired`。扫码成功后 bot-bridge 仅一次性返回凭证，notify-hub 只在内存缓存并在保存账号时消费。
+轮询会话状态，仅会话所属管理员凭据可访问；返回 `{"status":"pending","qr_svg_url":"/api/v1/qqbot/bind-sessions/<id>/qr?v=<n>"}`（pending 时带当前二维码版本地址，connector 刷新二维码后版本变化，前端据此更新图片）、`{"status":"succeeded","app_id":"..."}` 或 `{"status":"failed","error":"..."}`，**永不返回** `client_secret`。不存在/已过期/已取消/已消费/属于其他管理员凭据返回 `404 bind_session_expired`。扫码成功后 bot-bridge 仅一次性返回凭证，notify-hub 只在内存缓存并在保存账号时消费。
 
 ### `GET /qqbot/bind-sessions/{id}/qr`
 
