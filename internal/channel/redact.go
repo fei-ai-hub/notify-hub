@@ -88,7 +88,11 @@ func RedactConfig(channelType model.ChannelType, raw json.RawMessage) json.RawMe
 				sanitized[key] = value
 			}
 		}
-		return marshalConfigObject(sanitized)
+		candidate := marshalConfigObject(sanitized)
+		if normalized, err := NormalizeQQBotConfig(candidate); err == nil {
+			return normalized
+		}
+		return candidate
 
 	default:
 		return json.RawMessage(`{}`)

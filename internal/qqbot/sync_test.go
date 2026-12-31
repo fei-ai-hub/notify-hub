@@ -281,6 +281,58 @@ func TestSyncerReconcileRetriesFailedPutAndDelete(t *testing.T) {
 	recorder.mu.Unlock()
 }
 
+func TestSyncerReconcileRetriesFailedDeleteAfterNotifyHubRestart(t *testing.T) {
+	st := newSyncStore(t)
+	ctx := t.Context()
+	seedSyncAccount(t, st, "acct-a", "a", "1000000001", "secret-a")
+	seedSyncChannel(t, st, "ch-prod", "prod", "acct-a", false, true)
+
+	recorder := newBridgeRecorder()
+	server := httptest.NewServer(recorder.handler(t))
+	defer server.Close()
+	client, _ := NewClient(server.URL)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	syncer := NewSyncer(st, client, logger, time.Hour)
+
+	if err := syncer.Reconcile(ctx); err != nil {
+		t.Fatalf("initial Reconcile() error = %v", err)
+	}
+	if err := st.DeleteChannel(ctx, "ch-prod"); err != nil {
+		t.Fatalf("delete channel: %v", err)
+	}
+	recorder.mu.Lock()
+	recorder.failDelete["acct-a:false"] = true
+	recorder.mu.Unlock()
+	if err := syncer.Reconcile(ctx); err == nil {
+		t.Fatal("Reconcile() error = nil when DELETE failed")
+	}
+
+	// A new process loses in-memory state and must resume the persisted cleanup.
+	restarted := NewSyncer(st, client, logger, time.Hour)
+	recorder.mu.Lock()
+	recorder.failDelete["acct-a:false"] = false
+	recorder.mu.Unlock()
+	if err := restarted.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile(after notify-hub restart) error = %v", err)
+	}
+	recorder.mu.Lock()
+	if recorder.deleteSuccess["acct-a:false"] != 1 {
+		t.Fatalf("DELETE successes after notify-hub restart = %+v", recorder.deleteSuccess)
+	}
+	attemptsAfterSuccess := recorder.deleteAttempts["acct-a:false"]
+	recorder.mu.Unlock()
+
+	if err := restarted.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile(after successful cleanup) error = %v", err)
+	}
+	recorder.mu.Lock()
+	if recorder.deleteAttempts["acct-a:false"] != attemptsAfterSuccess {
+		t.Fatalf("completed cleanup was repeated: attempts = %d, want %d",
+			recorder.deleteAttempts["acct-a:false"], attemptsAfterSuccess)
+	}
+	recorder.mu.Unlock()
+}
+
 func TestSyncerReconcileReputsAccountsAfterBridgeRestart(t *testing.T) {
 	st := newSyncStore(t)
 	ctx := t.Context()

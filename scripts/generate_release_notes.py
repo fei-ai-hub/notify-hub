@@ -45,6 +45,7 @@ def main():
     parser.add_argument("--version", required=True)
     parser.add_argument("--commit", default="HEAD")
     parser.add_argument("--image", default="")
+    parser.add_argument("--bot-bridge-image", default="")
     parser.add_argument("--output", default="")
     args = parser.parse_args()
 
@@ -95,6 +96,11 @@ def main():
         sections[categorize(subject)].append((short_sha, subject))
 
     image = args.image or f"ghcr.io/{args.repo.lower()}:{args.version}"
+    image_owner = args.repo.split("/", 1)[0].lower()
+    bot_bridge_image = (
+        args.bot_bridge_image
+        or f"ghcr.io/{image_owner}/bot-bridge:{args.version}"
+    )
     lines = [f"## notify-hub {args.version}", ""]
     for title in ("新增", "修复与安全加固", "工程与部署"):
         entries = sections[title]
@@ -115,7 +121,7 @@ def main():
         f"{compare_base}...{args.version}"
     )
     lines.append("")
-    lines.append(f"**镜像**：`{image}`")
+    lines.append(f"**镜像**：`{image}`、`{bot_bridge_image}`")
     content = "\n".join(lines) + "\n"
 
     if args.output:

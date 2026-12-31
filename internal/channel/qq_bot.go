@@ -78,6 +78,20 @@ func ParseQQBotConfig(raw json.RawMessage) (QQBotConfig, error) {
 	}, nil
 }
 
+// NormalizeQQBotConfig validates the config and returns its canonical JSON
+// representation with trimmed fields and default sandbox/timeout values.
+func NormalizeQQBotConfig(raw json.RawMessage) (json.RawMessage, error) {
+	cfg, err := ParseQQBotConfig(raw)
+	if err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("encode normalized qq_bot config: %w", err)
+	}
+	return json.RawMessage(encoded), nil
+}
+
 // QQBotAccountID validates the config and returns the referenced account ID.
 func QQBotAccountID(raw json.RawMessage) (string, error) {
 	cfg, err := ParseQQBotConfig(raw)

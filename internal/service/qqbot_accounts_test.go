@@ -12,6 +12,50 @@ import (
 	"notify-hub/internal/store"
 )
 
+func TestDeleteQQBotAccountIgnoresUnrelatedMalformedChannels(t *testing.T) {
+	svc, st := newTestService(t, 2*time.Second)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	for _, account := range []*model.QQBotAccount{
+		{ID: "acct-a", Name: "bot-a", AppID: "1000000001"},
+		{ID: "acct-b", Name: "bot-b", AppID: "1000000002"},
+	} {
+		account.ClientSecret = "secret-" + account.ID
+		account.CreatedAt = now
+		account.UpdatedAt = now
+		if err := st.CreateQQBotAccount(ctx, account); err != nil {
+			t.Fatalf("seed account %s: %v", account.ID, err)
+		}
+	}
+	for _, channel := range []*model.Channel{
+		{
+			ID: "ch-broken-json", Name: "a-broken-json", Type: model.ChannelTypeQQBot,
+			Enabled: true, Config: json.RawMessage(`{`),
+		},
+		{
+			ID: "ch-malformed-b", Name: "b-malformed", Type: model.ChannelTypeQQBot,
+			Enabled: true, Config: json.RawMessage(`{"account_id":"acct-b","target_type":"group"}`),
+		},
+		{
+			ID: "ch-malformed-none", Name: "c-malformed-none", Type: model.ChannelTypeQQBot,
+			Enabled: true, Config: json.RawMessage(`{"target_type":"group","target_id":"gid"}`),
+		},
+	} {
+		channel.CreatedAt = now
+		channel.UpdatedAt = now
+		if err := st.CreateChannel(ctx, channel); err != nil {
+			t.Fatalf("seed channel %s: %v", channel.ID, err)
+		}
+	}
+
+	if err := svc.DeleteQQBotAccount(ctx, "acct-a"); err != nil {
+		t.Fatalf("DeleteQQBotAccount(unrelated to malformed channels) error = %v", err)
+	}
+	if err := svc.DeleteQQBotAccount(ctx, "acct-b"); !errors.Is(err, service.ErrQQBotAccountInUse) {
+		t.Fatalf("DeleteQQBotAccount(referenced by malformed channel) error = %v, want ErrQQBotAccountInUse", err)
+	}
+}
+
 func TestQQBotAccountServiceValidationAndSecretSemantics(t *testing.T) {
 	svc, st := newTestService(t, 2*time.Second)
 	ctx := t.Context()

@@ -36,9 +36,10 @@ type Syncer struct {
 	interval time.Duration
 	trigger  chan struct{}
 
-	stateMu       sync.Mutex
-	applied       map[string]string
-	pendingDelete map[string]struct{}
+	stateMu           sync.Mutex
+	applied           map[string]string
+	pendingDelete     map[string]struct{}
+	pendingDeletesSet bool
 }
 
 // NewSyncer creates a reconciler. A non-positive interval selects 30 seconds.
@@ -102,6 +103,9 @@ func (s *Syncer) reconcileAndLog(ctx context.Context) {
 // reference was removed. Desired accounts are always re-PUT so a restarted
 // bot-bridge can recover even when notify-hub's credentials did not change.
 func (s *Syncer) Reconcile(ctx context.Context) error {
+	if err := s.ensurePendingDeletesLoaded(ctx); err != nil {
+		return err
+	}
 	channels, err := s.store.ListChannels(ctx)
 	if err != nil {
 		return fmt.Errorf("list channels for qq bot sync: %w", err)
@@ -151,8 +155,18 @@ func (s *Syncer) Reconcile(ctx context.Context) error {
 		}
 		s.stateMu.Lock()
 		s.applied[key] = accountFingerprint(account.AppID, account.ClientSecret)
-		delete(s.pendingDelete, key)
+		_, hadPending := s.pendingDelete[key]
+		if hadPending {
+			delete(s.pendingDelete, key)
+		}
+		var persistErr error
+		if hadPending {
+			persistErr = s.persistPendingDeletesLocked(ctx)
+		}
 		s.stateMu.Unlock()
+		if persistErr != nil {
+			errs = append(errs, persistErr)
+		}
 	}
 
 	s.stateMu.Lock()
@@ -167,7 +181,12 @@ func (s *Syncer) Reconcile(ctx context.Context) error {
 		}
 	}
 	deleteKeys := sortedStringSet(s.pendingDelete)
+	persistErr := s.persistPendingDeletesLocked(ctx)
 	s.stateMu.Unlock()
+	if persistErr != nil {
+		errs = append(errs, persistErr)
+		return errors.Join(errs...)
+	}
 
 	for _, key := range deleteKeys {
 		if err := ctx.Err(); err != nil {
@@ -186,15 +205,48 @@ func (s *Syncer) Reconcile(ctx context.Context) error {
 		s.stateMu.Lock()
 		delete(s.applied, key)
 		delete(s.pendingDelete, key)
+		persistErr := s.persistPendingDeletesLocked(ctx)
 		s.stateMu.Unlock()
+		if persistErr != nil {
+			errs = append(errs, persistErr)
+		}
 	}
 	return errors.Join(errs...)
+}
+
+func (s *Syncer) ensurePendingDeletesLoaded(ctx context.Context) error {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.pendingDeletesSet {
+		return nil
+	}
+	keys, err := s.store.ListQQBotPendingDeleteKeys(ctx)
+	if err != nil {
+		return fmt.Errorf("load pending qq bot deletes: %w", err)
+	}
+	for _, key := range keys {
+		if key != "" {
+			s.pendingDelete[key] = struct{}{}
+		}
+	}
+	s.pendingDeletesSet = true
+	return nil
+}
+
+func (s *Syncer) persistPendingDeletesLocked(ctx context.Context) error {
+	if err := s.store.ReplaceQQBotPendingDeleteKeys(ctx, sortedStringSet(s.pendingDelete)); err != nil {
+		return fmt.Errorf("persist pending qq bot deletes: %w", err)
+	}
+	return nil
 }
 
 // SyncAccount synchronizes one account+sandbox pair. It is used by the sender
 // for a single resync-and-retry when bot-bridge reports account_unavailable.
 // It never waits on a global reconciliation lock and honors ctx cancellation.
 func (s *Syncer) SyncAccount(ctx context.Context, accountID string, sandbox bool) error {
+	if err := s.ensurePendingDeletesLoaded(ctx); err != nil {
+		return err
+	}
 	account, err := s.store.GetQQBotAccount(ctx, accountID)
 	if err != nil {
 		return fmt.Errorf("load qq bot account %q: %s", accountID, sanitizeText(err.Error()))
@@ -205,8 +257,18 @@ func (s *Syncer) SyncAccount(ctx context.Context, accountID string, sandbox bool
 	}
 	s.stateMu.Lock()
 	s.applied[key] = accountFingerprint(account.AppID, account.ClientSecret)
-	delete(s.pendingDelete, key)
+	_, hadPending := s.pendingDelete[key]
+	if hadPending {
+		delete(s.pendingDelete, key)
+	}
+	var persistErr error
+	if hadPending {
+		persistErr = s.persistPendingDeletesLocked(ctx)
+	}
 	s.stateMu.Unlock()
+	if persistErr != nil {
+		return persistErr
+	}
 	return nil
 }
 

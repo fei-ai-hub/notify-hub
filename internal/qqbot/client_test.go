@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestAccountKey(t *testing.T) {
@@ -103,6 +104,37 @@ func TestClientRequestsUseExplicitSandboxAndContracts(t *testing.T) {
 		sendBody["target_id"] != "group-openid" || sendBody["text"] != "title\nbody" ||
 		sendBody["timeout_seconds"] != float64(7) {
 		t.Fatalf("send body = %+v", sendBody)
+	}
+}
+
+func TestBridgeErrorFormattedOutputIsBounded(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]string{
+				"code":    "platform_error",
+				"message": strings.Repeat("错", 1000),
+			},
+		})
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL)
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+	err = client.Send(context.Background(), SendRequest{
+		AccountKey: "acct:false", TargetType: "c2c", TargetID: "user",
+		Text: "body", TimeoutSeconds: 5,
+	})
+	if err == nil {
+		t.Fatal("Send() error = nil")
+	}
+	message := err.Error()
+	if len(message) > maxErrorBytes {
+		t.Fatalf("formatted BridgeError length = %d, want <= %d", len(message), maxErrorBytes)
+	}
+	if !utf8.ValidString(message) {
+		t.Fatalf("formatted BridgeError is not valid UTF-8: %q", message)
 	}
 }
 

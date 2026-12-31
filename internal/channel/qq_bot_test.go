@@ -93,6 +93,48 @@ func TestValidateQQBotConfigRejectsInvalidValues(t *testing.T) {
 	}
 }
 
+func TestNormalizeQQBotConfigPersistsDefaultsAndTrimsFields(t *testing.T) {
+	raw := json.RawMessage(`{"account_id":" acct-1 ","target_type":" C2C ","target_id":" user-openid "}`)
+	normalized, err := NormalizeQQBotConfig(raw)
+	if err != nil {
+		t.Fatalf("NormalizeQQBotConfig() error = %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(normalized, &got); err != nil {
+		t.Fatalf("decode normalized config: %v", err)
+	}
+	if got["account_id"] != "acct-1" || got["target_type"] != "c2c" || got["target_id"] != "user-openid" {
+		t.Fatalf("normalized fields = %+v", got)
+	}
+	if sandbox, ok := got["sandbox"].(bool); !ok || sandbox {
+		t.Fatalf("normalized sandbox = %v, want false", got["sandbox"])
+	}
+	if timeout, ok := got["timeout_seconds"].(float64); !ok || timeout != 10 {
+		t.Fatalf("normalized timeout_seconds = %v, want 10", got["timeout_seconds"])
+	}
+}
+
+func TestRedactQQBotConfigNormalizesDefaults(t *testing.T) {
+	raw := json.RawMessage(`{"account_id":" acct-1 ","target_type":" GROUP ","target_id":" group-openid "}`)
+	redacted := RedactConfig(model.ChannelTypeQQBot, raw)
+	var got map[string]any
+	if err := json.Unmarshal(redacted, &got); err != nil {
+		t.Fatalf("decode redacted config: %v", err)
+	}
+	if got["account_id"] != "acct-1" || got["target_type"] != "group" || got["target_id"] != "group-openid" {
+		t.Fatalf("redacted fields = %+v", got)
+	}
+	if sandbox, ok := got["sandbox"].(bool); !ok || sandbox {
+		t.Fatalf("redacted sandbox = %v, want false", got["sandbox"])
+	}
+	if timeout, ok := got["timeout_seconds"].(float64); !ok || timeout != 10 {
+		t.Fatalf("redacted timeout_seconds = %v, want 10", got["timeout_seconds"])
+	}
+	if len(got) != 5 {
+		t.Fatalf("redacted config keys = %v, want only the 5 documented fields", got)
+	}
+}
+
 func TestRedactQQBotConfigDropsSecretLikeFields(t *testing.T) {
 	raw := json.RawMessage(`{"account_id":"a","target_type":"group","target_id":"gid","sandbox":false,"timeout_seconds":10,"client_secret":"super-secret","app_id":"10001","token":"tok"}`)
 	redacted := RedactConfig(model.ChannelTypeQQBot, raw)

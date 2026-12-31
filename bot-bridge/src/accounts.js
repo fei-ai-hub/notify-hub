@@ -12,6 +12,7 @@ const CONTROL_PATTERN = /[\p{Cc}]/u;
 const DIGITS_PATTERN = /^\d{1,64}$/;
 const ACCOUNT_FIELDS = new Set(["app_id", "client_secret", "sandbox"]);
 const SEND_FIELDS = new Set(["account_key", "target_type", "target_id", "text", "timeout_seconds"]);
+export const MAX_PENDING_SENDS_PER_ACCOUNT = 64;
 
 function invalidRequest(message, status = 400) {
   return new BridgeError(ErrorCodes.InvalidRequest, message, status);
@@ -196,6 +197,11 @@ class Semaphore {
     if (this.active < this.limit) {
       this.active += 1;
       return Promise.resolve(this.release.bind(this));
+    }
+    if (this.waiters.length >= MAX_PENDING_SENDS_PER_ACCOUNT) {
+      return Promise.reject(
+        new BridgeError(ErrorCodes.BridgeBusy, "too many pending sends for account", 503),
+      );
     }
     return new Promise((resolve, reject) => {
       const waiter = { resolve, reject, timer: null };

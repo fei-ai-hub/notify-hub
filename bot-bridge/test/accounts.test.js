@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { AccountRegistry } from "../src/accounts.js";
+import {
+  AccountRegistry,
+  MAX_PENDING_SENDS_PER_ACCOUNT,
+} from "../src/accounts.js";
 import {
   AccountUnavailableError,
   BridgeError,
@@ -191,6 +194,43 @@ test("send enforces per-account concurrency with bridge_busy on exhausted budget
   assert.ok(Date.now() - startedAt >= 800, "busy waited for the timeout budget");
   releaseFirst();
   await first;
+  await registry.close();
+});
+
+test("send rejects immediately when the per-account waiter queue is full", async () => {
+  const { factory, created } = createFakeAdapterFactory();
+  const registry = new AccountRegistry({ createAdapter: factory, maxConcurrentSendsPerAccount: 1 });
+  await registry.putAccount("acct-1:false", validAccount());
+  let releaseFirst;
+  let blockFirst = true;
+  const firstStarted = new Promise((resolve) => {
+    created[0].sendImpl = () => {
+      if (!blockFirst) return Promise.resolve();
+      blockFirst = false;
+      resolve();
+      return new Promise((done) => {
+        releaseFirst = done;
+      });
+    };
+  });
+  const first = registry.send(validSend({ timeout_seconds: 5 }));
+  await firstStarted;
+  const queued = [];
+  for (let i = 0; i < MAX_PENDING_SENDS_PER_ACCOUNT; i += 1) {
+    queued.push(registry.send(validSend({ timeout_seconds: 5 })));
+  }
+  const startedAt = Date.now();
+  await assert.rejects(
+    () => registry.send(validSend({ timeout_seconds: 5 })),
+    (err) => err instanceof BridgeError && err.code === ErrorCodes.BridgeBusy && err.status === 503,
+  );
+  assert.ok(Date.now() - startedAt < 500, "queue overflow rejected without waiting for timeout");
+  releaseFirst();
+  await first;
+  const results = await Promise.allSettled(queued);
+  for (const result of results) {
+    assert.equal(result.status, "fulfilled");
+  }
   await registry.close();
 });
 

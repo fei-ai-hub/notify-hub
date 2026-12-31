@@ -28,10 +28,14 @@ func sanitizeText(value string, secrets ...string) string {
 	}
 	message = credentialPattern.ReplaceAllString(message, "$1$2***")
 	message = authorizationPattern.ReplaceAllString(message, "$1***")
-	if len(message) <= maxErrorBytes {
-		return message
+	return truncateUTF8Bytes(message, maxErrorBytes)
+}
+
+func truncateUTF8Bytes(value string, maxBytes int) string {
+	if len(value) <= maxBytes {
+		return value
 	}
-	truncated := message[:maxErrorBytes]
+	truncated := value[:maxBytes]
 	for len(truncated) > 0 && !utf8.ValidString(truncated) {
 		truncated = truncated[:len(truncated)-1]
 	}
