@@ -96,6 +96,68 @@ func TestCreateQQBotChannelRequiresExistingAccountWithoutStoringSecret(t *testin
 	}
 }
 
+func TestQQBotChannelPersistsNormalizedDefaultsOnCreateAndUpdate(t *testing.T) {
+	svc, st := newTestService(t, 2*time.Second)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if err := st.CreateQQBotAccount(ctx, &model.QQBotAccount{
+		ID: "acct-1", Name: "ops-bot", AppID: "1000000001",
+		ClientSecret: "channel-default-secret", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed qq bot account: %v", err)
+	}
+
+	created, err := svc.CreateChannel(ctx, service.ChannelInput{
+		Name: "defaults-qq", Type: model.ChannelTypeQQBot,
+		Config: json.RawMessage(`{"account_id":" acct-1 ","target_type":" C2C ","target_id":" user-openid "}`),
+	})
+	if err != nil {
+		t.Fatalf("CreateChannel() error = %v", err)
+	}
+	assertNormalizedQQBotConfig(t, created.Config, map[string]any{
+		"account_id": "acct-1", "target_type": "c2c", "target_id": "user-openid",
+		"sandbox": false, "timeout_seconds": float64(10),
+	})
+	stored, err := st.GetChannel(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetChannel() error = %v", err)
+	}
+	assertNormalizedQQBotConfig(t, stored.Config, map[string]any{
+		"account_id": "acct-1", "target_type": "c2c", "target_id": "user-openid",
+		"sandbox": false, "timeout_seconds": float64(10),
+	})
+
+	updated, err := svc.UpdateChannel(ctx, created.ID, service.ChannelPatch{
+		Config: json.RawMessage(`{"account_id":"acct-1","target_type":" GROUP ","target_id":" group-openid "}`),
+	})
+	if err != nil {
+		t.Fatalf("UpdateChannel() error = %v", err)
+	}
+	assertNormalizedQQBotConfig(t, updated.Config, map[string]any{
+		"account_id": "acct-1", "target_type": "group", "target_id": "group-openid",
+		"sandbox": false, "timeout_seconds": float64(10),
+	})
+	stored, err = st.GetChannel(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetChannel(after update) error = %v", err)
+	}
+	assertNormalizedQQBotConfig(t, stored.Config, map[string]any{
+		"account_id": "acct-1", "target_type": "group", "target_id": "group-openid",
+		"sandbox": false, "timeout_seconds": float64(10),
+	})
+}
+
+func assertNormalizedQQBotConfig(t *testing.T, raw json.RawMessage, want map[string]any) {
+	t.Helper()
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("decode qq_bot config %s: %v", raw, err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("qq_bot config = %s (%+v), want %+v", raw, got, want)
+	}
+}
+
 func jsonEqual(t *testing.T, left, right json.RawMessage) bool {
 	t.Helper()
 	var leftValue, rightValue any

@@ -121,6 +121,35 @@ func (s *SQLiteStore) DeleteQQBotAccount(ctx context.Context, id string) error {
 	return nil
 }
 
+// validateQQBotAccountSecrets verifies all stored bot secrets can be decrypted
+// with the active NOTIFY_SECRET_KEY during startup, matching channel and sender
+// config validation so a wrong key fails fast even when only bot accounts exist.
+func (s *SQLiteStore) validateQQBotAccountSecrets(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, client_secret FROM qq_bot_accounts`)
+	if err != nil {
+		return fmt.Errorf("read qq bot account secrets: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var id, secret string
+		if err := rows.Scan(&id, &secret); err != nil {
+			return fmt.Errorf("scan qq bot account secret: %w", err)
+		}
+		plaintext, err := s.cipher.Decrypt(secret)
+		if err != nil {
+			return fmt.Errorf("decrypt existing qq bot account %s secret with NOTIFY_SECRET_KEY: %w", id, err)
+		}
+		if len(plaintext) == 0 {
+			return fmt.Errorf("decrypt existing qq bot account %s secret with NOTIFY_SECRET_KEY: empty secret", id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read qq bot account secrets: %w", err)
+	}
+	return nil
+}
+
 func (s *SQLiteStore) encryptQQBotSecret(secret string) (string, error) {
 	if secret == "" {
 		return "", errors.New("client secret is required")

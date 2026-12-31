@@ -37,9 +37,9 @@ func (e *BridgeError) Error() string {
 		return ""
 	}
 	if e.Code != "" {
-		return fmt.Sprintf("qq bot bridge %s: %s", e.Code, e.Message)
+		return truncateUTF8Bytes(fmt.Sprintf("qq bot bridge %s: %s", e.Code, e.Message), maxErrorBytes)
 	}
-	return fmt.Sprintf("qq bot bridge HTTP %d: %s", e.StatusCode, e.Message)
+	return truncateUTF8Bytes(fmt.Sprintf("qq bot bridge HTTP %d: %s", e.StatusCode, e.Message), maxErrorBytes)
 }
 
 // AccountCredentials is the internal account synchronization payload.
@@ -182,6 +182,7 @@ func parseBridgeError(statusCode int, body []byte, redactValues ...string) *Brid
 		code = envelope.Error.Code
 		message = envelope.Error.Message
 	}
+	code = sanitizeText(code, redactValues...)
 	if code == "" {
 		code = "bridge_error"
 	}

@@ -133,14 +133,12 @@ func TestQQBotAccountRequiresMatchingEncryptionKey(t *testing.T) {
 		t.Fatalf("Close() error = %v", err)
 	}
 
-	other, err := Open(ctx, path, keyB)
-	if err != nil {
-		t.Fatalf("Open(keyB) error = %v", err)
-	}
-	defer other.Close()
-	if _, err := other.GetQQBotAccount(ctx, "qqa_key"); err == nil {
-		t.Fatal("GetQQBotAccount() with wrong key succeeded")
+	if other, err := Open(ctx, path, keyB); err == nil {
+		other.Close()
+		t.Fatal("Open() with wrong key succeeded when only qq bot accounts exist")
+	} else if !strings.Contains(err.Error(), "NOTIFY_SECRET_KEY") {
+		t.Fatalf("Open() wrong key error = %v, want NOTIFY_SECRET_KEY hint", err)
 	} else if strings.Contains(err.Error(), "qqbot-plain-secret") {
-		t.Fatalf("decrypt error leaked plaintext: %v", err)
+		t.Fatalf("Open() wrong key error leaked plaintext: %v", err)
 	}
 }

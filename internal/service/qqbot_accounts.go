@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -135,7 +136,15 @@ func (s *Service) DeleteQQBotAccount(ctx context.Context, id string) error {
 		}
 		accountID, err := channel.QQBotAccountID(channels[i].Config)
 		if err != nil {
-			return fmt.Errorf("inspect qq_bot channel %q: %w", channels[i].Name, err)
+			s.logger.Warn("skip malformed qq_bot channel while checking account references",
+				"channel_id", channels[i].ID,
+				"channel_name", channels[i].Name,
+				"error", err)
+			rawAccountID, ok := rawQQBotAccountID(channels[i].Config)
+			if !ok {
+				continue
+			}
+			accountID = rawAccountID
 		}
 		if accountID == id {
 			return fmt.Errorf("%w: qq bot account is referenced by channel %q", ErrQQBotAccountInUse, channels[i].Name)
@@ -149,6 +158,20 @@ func (s *Service) DeleteQQBotAccount(ctx context.Context, id string) error {
 	}
 	s.notifyQQBotChanged()
 	return nil
+}
+
+func rawQQBotAccountID(raw json.RawMessage) (string, bool) {
+	var probe struct {
+		AccountID string `json:"account_id"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return "", false
+	}
+	accountID := strings.TrimSpace(probe.AccountID)
+	if accountID == "" {
+		return "", false
+	}
+	return accountID, true
 }
 
 func validateQQBotAccountName(raw string) (string, error) {

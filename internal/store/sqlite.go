@@ -91,6 +91,10 @@ func Open(ctx context.Context, path string, secretKey []byte) (*SQLiteStore, err
 		db.Close()
 		return nil, err
 	}
+	if err := s.validateQQBotAccountSecrets(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err := s.cleanupChannelConfigRemnants(ctx, migratedEmailChannels || migratedChannelConfigs || migratedSenderConfigs); err != nil {
 		db.Close()
 		return nil, err

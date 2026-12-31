@@ -39,6 +39,8 @@ type Store interface {
 	ListQQBotAccounts(ctx context.Context) ([]model.QQBotAccount, error)
 	UpdateQQBotAccount(ctx context.Context, account *model.QQBotAccount) error
 	DeleteQQBotAccount(ctx context.Context, id string) error
+	ListQQBotPendingDeleteKeys(ctx context.Context) ([]string, error)
+	ReplaceQQBotPendingDeleteKeys(ctx context.Context, keys []string) error
 
 	CreateApplication(ctx context.Context, app *model.Application) error
 	GetApplication(ctx context.Context, id string) (*model.Application, error)

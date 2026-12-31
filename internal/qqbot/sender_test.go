@@ -244,7 +244,7 @@ func TestSenderRedactsSecretTextAndTokensInErrors(t *testing.T) {
 			t.Fatalf("Send error leaked %q: %q", leak, message)
 		}
 	}
-	if len(message) > 700 {
-		t.Fatalf("Send error too long: %d", len(message))
+	if len(message) > maxErrorBytes {
+		t.Fatalf("Send error too long: %d, want <= %d", len(message), maxErrorBytes)
 	}
 }
