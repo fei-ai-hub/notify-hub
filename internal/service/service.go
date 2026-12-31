@@ -75,15 +75,33 @@ const (
 	defaultMaxConcurrentDeliveries = 64
 )
 
+// QQBotSyncNotifier schedules asynchronous QQ bot account reconciliation.
+type QQBotSyncNotifier interface {
+	Trigger()
+}
+
 // Service implements notification and channel use cases.
 type Service struct {
-	store           store.Store
-	channels        *channel.Registry
-	logger          *slog.Logger
-	dispatchTimeout time.Duration
-	deliverySlots   chan struct{}
-	retryMu         sync.Mutex
-	now             func() time.Time
+	store             store.Store
+	channels          *channel.Registry
+	logger            *slog.Logger
+	dispatchTimeout   time.Duration
+	deliverySlots     chan struct{}
+	retryMu           sync.Mutex
+	now               func() time.Time
+	qqbotSyncNotifier QQBotSyncNotifier
+}
+
+// SetQQBotSyncNotifier wires the asynchronous bridge reconciler used after
+// account and channel mutations. It should be called during startup.
+func (s *Service) SetQQBotSyncNotifier(notifier QQBotSyncNotifier) {
+	s.qqbotSyncNotifier = notifier
+}
+
+func (s *Service) notifyQQBotChanged() {
+	if s.qqbotSyncNotifier != nil {
+		s.qqbotSyncNotifier.Trigger()
+	}
 }
 
 // New creates a Service. maxConcurrentDeliveries bounds outbound channel calls

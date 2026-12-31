@@ -1,0 +1,235 @@
+package qqbot
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"sync"
+	"time"
+
+	"notify-hub/internal/channel"
+	"notify-hub/internal/model"
+	"notify-hub/internal/store"
+)
+
+const (
+	defaultSyncInterval = 30 * time.Second
+	bridgeCallTimeout   = 10 * time.Second
+)
+
+type desiredAccount struct {
+	accountID string
+	sandbox   bool
+}
+
+// Syncer reconciles referenced QQ bot accounts into bot-bridge and removes
+// released runtime connections. It is safe for concurrent use by the
+// background loop, mutation triggers, and delivery resync retries.
+type Syncer struct {
+	store    store.Store
+	client   *Client
+	logger   *slog.Logger
+	interval time.Duration
+	trigger  chan struct{}
+
+	opMu          sync.Mutex
+	applied       map[string]string
+	pendingDelete map[string]struct{}
+}
+
+// NewSyncer creates a reconciler. A non-positive interval selects 30 seconds.
+func NewSyncer(st store.Store, client *Client, logger *slog.Logger, interval time.Duration) *Syncer {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if interval <= 0 {
+		interval = defaultSyncInterval
+	}
+	return &Syncer{
+		store:         st,
+		client:        client,
+		logger:        logger,
+		interval:      interval,
+		trigger:       make(chan struct{}, 1),
+		applied:       make(map[string]string),
+		pendingDelete: make(map[string]struct{}),
+	}
+}
+
+// Trigger requests a reconcile without blocking. Multiple pending triggers are
+// coalesced into one.
+func (s *Syncer) Trigger() {
+	if s == nil || s.trigger == nil {
+		return
+	}
+	select {
+	case s.trigger <- struct{}{}:
+	default:
+	}
+}
+
+// Run performs an initial reconcile, then reconciles on triggers and the
+// configured interval until ctx is canceled. Sync failures are logged and do
+// not terminate the loop.
+func (s *Syncer) Run(ctx context.Context) {
+	s.reconcileAndLog(ctx)
+	ticker := time.NewTicker(s.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.reconcileAndLog(ctx)
+		case <-s.trigger:
+			s.reconcileAndLog(ctx)
+		}
+	}
+}
+
+func (s *Syncer) reconcileAndLog(ctx context.Context) {
+	if err := s.Reconcile(ctx); err != nil {
+		s.logger.Warn("qq bot account sync failed", "error", sanitizeText(err.Error()))
+	}
+}
+
+// Reconcile synchronizes all accounts referenced by qq_bot channels (including
+// disabled channels) and deletes connections whose last reference was removed.
+func (s *Syncer) Reconcile(ctx context.Context) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return s.reconcileLocked(ctx)
+}
+
+func (s *Syncer) reconcileLocked(ctx context.Context) error {
+	channels, err := s.store.ListChannels(ctx)
+	if err != nil {
+		return fmt.Errorf("list channels for qq bot sync: %w", err)
+	}
+	desired := make(map[string]desiredAccount)
+	for i := range channels {
+		if channels[i].Type != model.ChannelTypeQQBot {
+			continue
+		}
+		cfg, err := channel.ParseQQBotConfig(channels[i].Config)
+		if err != nil {
+			s.logger.Warn("skip qq bot channel during sync",
+				"channel_id", channels[i].ID,
+				"channel_name", channels[i].Name,
+				"error", sanitizeText(err.Error()))
+			continue
+		}
+		key := AccountKey(cfg.AccountID, cfg.Sandbox)
+		desired[key] = desiredAccount{accountID: cfg.AccountID, sandbox: cfg.Sandbox}
+	}
+
+	var errs []error
+	for _, key := range sortedDesiredKeys(desired) {
+		target := desired[key]
+		account, err := s.store.GetQQBotAccount(ctx, target.accountID)
+		if err != nil {
+			message := sanitizeText(err.Error())
+			s.logger.Warn("skip qq bot account during sync",
+				"account_id", target.accountID,
+				"sandbox", target.sandbox,
+				"error", message)
+			errs = append(errs, fmt.Errorf("load qq bot account %q: %s", target.accountID, message))
+			continue
+		}
+		fingerprint := accountFingerprint(account.AppID, account.ClientSecret)
+		if s.applied[key] == fingerprint {
+			delete(s.pendingDelete, key)
+			continue
+		}
+		if err := s.putAccountLocked(ctx, key, target.sandbox, account); err != nil {
+			message := sanitizeText(err.Error(), account.ClientSecret)
+			s.logger.Warn("sync qq bot account failed",
+				"account_id", target.accountID,
+				"sandbox", target.sandbox,
+				"error", message)
+			errs = append(errs, fmt.Errorf("sync qq bot account %q: %s", target.accountID, message))
+			continue
+		}
+		s.applied[key] = fingerprint
+		delete(s.pendingDelete, key)
+	}
+
+	for key := range s.applied {
+		if _, stillDesired := desired[key]; !stillDesired {
+			s.pendingDelete[key] = struct{}{}
+		}
+	}
+	for _, key := range sortedStringSet(s.pendingDelete) {
+		if _, stillDesired := desired[key]; stillDesired {
+			delete(s.pendingDelete, key)
+			continue
+		}
+		callCtx, cancel := context.WithTimeout(ctx, bridgeCallTimeout)
+		err := s.client.DeleteAccount(callCtx, key)
+		cancel()
+		if err != nil {
+			message := sanitizeText(err.Error())
+			s.logger.Warn("delete qq bot account from bridge failed", "account_key", key, "error", message)
+			errs = append(errs, fmt.Errorf("delete qq bot account %q: %s", key, message))
+			continue
+		}
+		delete(s.applied, key)
+		delete(s.pendingDelete, key)
+	}
+	return errors.Join(errs...)
+}
+
+// SyncAccount synchronizes one account+sandbox pair. It is used by the sender
+// for a single resync-and-retry when bot-bridge reports account_unavailable.
+func (s *Syncer) SyncAccount(ctx context.Context, accountID string, sandbox bool) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	account, err := s.store.GetQQBotAccount(ctx, accountID)
+	if err != nil {
+		return fmt.Errorf("load qq bot account %q: %s", accountID, sanitizeText(err.Error()))
+	}
+	key := AccountKey(accountID, sandbox)
+	if err := s.putAccountLocked(ctx, key, sandbox, account); err != nil {
+		return fmt.Errorf("sync qq bot account %q: %s", accountID, sanitizeText(err.Error(), account.ClientSecret))
+	}
+	s.applied[key] = accountFingerprint(account.AppID, account.ClientSecret)
+	delete(s.pendingDelete, key)
+	return nil
+}
+
+func (s *Syncer) putAccountLocked(ctx context.Context, key string, sandbox bool, account *model.QQBotAccount) error {
+	callCtx, cancel := context.WithTimeout(ctx, bridgeCallTimeout)
+	defer cancel()
+	return s.client.PutAccount(callCtx, key, AccountCredentials{
+		AppID:        account.AppID,
+		ClientSecret: account.ClientSecret,
+		Sandbox:      sandbox,
+	})
+}
+
+func accountFingerprint(appID, secret string) string {
+	sum := sha256.Sum256([]byte(appID + "\x00" + secret))
+	return hex.EncodeToString(sum[:])
+}
+
+func sortedDesiredKeys(desired map[string]desiredAccount) []string {
+	keys := make([]string, 0, len(desired))
+	for key := range desired {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func sortedStringSet(set map[string]struct{}) []string {
+	keys := make([]string, 0, len(set))
+	for key := range set {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}

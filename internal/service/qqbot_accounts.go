@@ -79,6 +79,7 @@ func (s *Service) CreateQQBotAccount(ctx context.Context, in QQBotAccountInput) 
 	if err := s.store.CreateQQBotAccount(ctx, account); err != nil {
 		return nil, fmt.Errorf("create qq bot account: %w", err)
 	}
+	s.notifyQQBotChanged()
 	return account, nil
 }
 
@@ -117,6 +118,7 @@ func (s *Service) UpdateQQBotAccount(ctx context.Context, id string, patch QQBot
 		}
 		return nil, fmt.Errorf("update qq bot account %q: %w", id, err)
 	}
+	s.notifyQQBotChanged()
 	return existing, nil
 }
 
@@ -145,6 +147,7 @@ func (s *Service) DeleteQQBotAccount(ctx context.Context, id string) error {
 		}
 		return fmt.Errorf("delete qq bot account %q: %w", id, err)
 	}
+	s.notifyQQBotChanged()
 	return nil
 }
 

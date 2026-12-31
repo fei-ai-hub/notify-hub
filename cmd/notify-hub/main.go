@@ -15,6 +15,8 @@ import (
 	"notify-hub/internal/channel"
 	"notify-hub/internal/config"
 	"notify-hub/internal/httpapi"
+	"notify-hub/internal/model"
+	"notify-hub/internal/qqbot"
 	"notify-hub/internal/service"
 	"notify-hub/internal/store"
 )
@@ -65,11 +67,28 @@ func run() error {
 			"username", cfg.AdminUsername)
 	}
 
-	registry, err := channel.NewRegistryWithPolicy(logger, cfg.WebhookAllowedHosts)
+	bridgeClient, err := qqbot.NewClient(cfg.BotBridgeURL)
+	if err != nil {
+		return fmt.Errorf("configure qq bot bridge client: %w", err)
+	}
+	syncer := qqbot.NewSyncer(st, bridgeClient, logger, 30*time.Second)
+	qqBotSender := &qqbot.Sender{
+		Accounts: st,
+		Client:   bridgeClient,
+		Resyncer: syncer,
+		Logger:   logger,
+	}
+	registry, err := channel.NewRegistryWithOptions(logger, cfg.WebhookAllowedHosts, channel.RegistryOptions{
+		ExtraSenders: map[model.ChannelType]channel.Sender{
+			model.ChannelTypeQQBot: qqBotSender,
+		},
+	})
 	if err != nil {
 		return fmt.Errorf("configure channel registry: %w", err)
 	}
 	svc := service.New(st, registry, logger, cfg.DispatchTimeout, cfg.MaxConcurrentDeliveries)
+	svc.SetQQBotSyncNotifier(syncer)
+	go syncer.Run(ctx)
 
 	recovered, err := svc.RecoverInterrupted(ctx)
 	if err != nil {

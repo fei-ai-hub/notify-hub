@@ -90,6 +90,7 @@ func (s *Service) CreateChannel(ctx context.Context, in ChannelInput) (*model.Ch
 	if err := s.store.CreateChannel(ctx, created); err != nil {
 		return nil, err
 	}
+	s.notifyQQBotChanged()
 	return created, nil
 }
 
@@ -144,6 +145,7 @@ func (s *Service) UpdateChannel(ctx context.Context, id string, patch ChannelPat
 	if err := s.store.UpdateChannel(ctx, existing); err != nil {
 		return nil, err
 	}
+	s.notifyQQBotChanged()
 	return existing, nil
 }
 
@@ -171,7 +173,11 @@ func (s *Service) DeleteChannel(ctx context.Context, id string) error {
 	if active {
 		return ErrNotificationProcessing
 	}
-	return s.store.DeleteChannel(ctx, id)
+	if err := s.store.DeleteChannel(ctx, id); err != nil {
+		return err
+	}
+	s.notifyQQBotChanged()
+	return nil
 }
 
 func (s *Service) ensureQQBotAccountExists(ctx context.Context, raw json.RawMessage) error {
