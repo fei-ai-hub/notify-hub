@@ -150,3 +150,16 @@ jobs:
     with:
       image_name: notify-hub
       visibility: public
+
+  publish_bot_bridge:
+    needs: publish
+    permissions:
+      contents: read
+      packages: write
+    uses: fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main
+    with:
+      image_name: bot-bridge
+      context: bot-bridge
+      dockerfile: bot-bridge/Dockerfile
+      version_build_arg: ""
+      visibility: public
