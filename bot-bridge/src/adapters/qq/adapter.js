@@ -5,10 +5,11 @@ import {
   TimeoutError,
   sanitizeMessage,
 } from "../../errors.js";
-import { mapQQSendError, mapQQStartError } from "./errors.js";
+import { encodeQQTargetId, mapQQSendError, mapQQStartError } from "./errors.js";
 
 const GROUP_AND_C2C_INTENT = 1 << 25;
 const DEFAULT_SEND_TIMEOUT_MS = 10_000;
+const SEND_TIMEOUT_MARGIN_MS = 25;
 const NOOP_LOGGER = Object.freeze({
   debug() {},
   info() {},
@@ -187,25 +188,58 @@ export function createQQAdapter({
     });
   }
 
-  async function send({ targetType, targetId, text, timeoutMs = DEFAULT_SEND_TIMEOUT_MS, signal } = {}) {
+  async function send({
+    targetType,
+    targetId,
+    text,
+    timeoutMs = DEFAULT_SEND_TIMEOUT_MS,
+    deadline: deadlineInput,
+    signal,
+  } = {}) {
     if (!bot) {
       throw new AccountUnavailableError("qq bot is not started");
     }
     if (state !== "connected") {
       await waitReady({ deadline: Date.now() + timeoutMs, signal });
     }
-    if (!bot) {
+    const currentBot = bot;
+    if (!currentBot) {
       throw new AccountUnavailableError("qq bot is not started");
     }
+    const deadline =
+      typeof deadlineInput === "number" ? deadlineInput : Date.now() + timeoutMs;
+    const budgetMs = () =>
+      Math.max(1, Math.floor(deadline - Date.now()) - SEND_TIMEOUT_MARGIN_MS);
+    if (deadline - Date.now() <= 0) {
+      throw new TimeoutError("qq bot send timed out");
+    }
+    const scope = targetType === "group" ? "groups" : "users";
+    const path = `/v2/${scope}/${encodeQQTargetId(targetId)}/messages`;
+
+    let token;
     try {
-      const result = bot.sendText(
-        { scope: targetType, targetId },
-        text,
-        { signal, timeoutMs },
-      );
-      await withTimeoutAndAbort(result, { timeoutMs, signal });
+      token = await withTimeoutAndAbort(currentBot.api.getToken(), {
+        timeoutMs: budgetMs(),
+        signal,
+      });
     } catch (error) {
-      if (error instanceof AccountUnavailableError) throw error;
+      if (error instanceof TimeoutError || error?.name === "AbortError") {
+        throw new TimeoutError("qq bot send timed out");
+      }
+      throw mapQQSendError(error, { secret: appSecret, text, targetId });
+    }
+    if (deadline - Date.now() <= 0) {
+      throw new TimeoutError("qq bot send timed out");
+    }
+    try {
+      await currentBot.apiClient.request(
+        token,
+        "POST",
+        path,
+        { content: text, msg_type: 0 },
+        { timeoutMs: budgetMs() },
+      );
+    } catch (error) {
       throw mapQQSendError(error, { secret: appSecret, text, targetId });
     }
   }

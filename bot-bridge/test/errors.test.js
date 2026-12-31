@@ -14,6 +14,22 @@ test("sanitizeMessage removes exact secrets and credential-looking values", () =
   assert.ok(message.length > 0);
 });
 
+test("sanitizeMessage redacts any authorization scheme and token labels", () => {
+  const cases = [
+    ["Authorization: QQBot tok123", ["tok123"]],
+    ["authorization=Bearer tok456", ["tok456"]],
+    ["token is tok789", ["tok789"]],
+    ["refresh_token=ref123 client_secret=sec123", ["ref123", "sec123"]],
+  ];
+  for (const [input, secrets] of cases) {
+    const message = sanitizeMessage(input);
+    assert.ok(!message.includes("$2"), `unexpected replacement artifact in ${message}`);
+    for (const secret of secrets) {
+      assert.ok(!message.includes(secret), `leaked ${secret} in ${message}`);
+    }
+  }
+});
+
 test("sanitizeMessage truncates to at most 512 UTF-8 bytes", () => {
   const message = sanitizeMessage("错误".repeat(500));
   assert.ok(Buffer.byteLength(message, "utf8") <= 512);

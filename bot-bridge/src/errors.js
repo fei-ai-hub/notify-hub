@@ -41,8 +41,11 @@ export class AccountUnavailableError extends Error {
 }
 
 const CREDENTIAL_PATTERNS = [
-  /(access[_-]?token|refresh[_-]?token|token|client[_-]?secret|app[_-]?secret)(["'\s:=]+)[^\s",}]+/gi,
-  /(authorization["'\s:=]+)(?:Bearer\s+)?[^\s",}]+/gi,
+  [
+    /(access[_-]?token|refresh[_-]?token|token|client[_-]?secret|app[_-]?secret)(\s+is\s+|["'\s:=]+)[^\s",}]+/gi,
+    "$1$2***",
+  ],
+  [/(authorization["'\s:=]+)(?:[a-z]+\s+)?[^\s",}]+/gi, "$1***"],
 ];
 
 function truncateUtf8(value, maxBytes) {
@@ -61,8 +64,8 @@ export function sanitizeMessage(value, secrets = []) {
     if (typeof secret !== "string" || secret.length === 0) continue;
     message = message.split(secret).join("***");
   }
-  for (const pattern of CREDENTIAL_PATTERNS) {
-    message = message.replace(pattern, "$1$2***");
+  for (const [pattern, replacement] of CREDENTIAL_PATTERNS) {
+    message = message.replace(pattern, replacement);
   }
   message = message.replace(/\s+/g, " ");
   return truncateUtf8(message, 512).trim();
