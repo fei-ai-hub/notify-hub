@@ -1,6 +1,6 @@
 # notify-hub
 
-统一通知网关。业务系统只需调用一个 HTTP API，即可把通知并发投递到 Webhook、SMTP 邮件、IM 推送桥、Bark 或本地日志渠道，并保留完整的发送审计记录。
+统一通知网关。业务系统只需调用一个 HTTP API，即可把通知并发投递到 Webhook、SMTP 邮件、IM 推送桥、Bark、QQ 官方机器人或本地日志渠道，并保留完整的发送审计记录。
 
 当前版本：`v0.16.0`。提供 HTTP API 和内置 Web 管理台（访问服务根路径 `/`），静态资源已编译进二进制，无需额外前端服务。
 
@@ -16,9 +16,10 @@
 - **密钥由管理员在控制台创建**：管理员 API 密钥默认关闭且不归属应用；发送密钥归属应用并绑定任务路由，可在管理台按有效期天数设置过期时间（留空永不过期）；完整密钥只在创建时显示一次，服务端只保存 SHA-256 摘要
 - **发送密钥上下文查询**：`GET /api/v1/send/context` 仅发送密钥可用，返回密钥元数据、所属应用、绑定路由（含启用状态）及路由绑定中已启用的渠道与 `min_severity`；管理员调用返回 `403`
 - **共享发信配置**：多个邮件渠道可复用同一 SMTP 发送端（主机、端口、账号、密码、发件人只保存一份），每个收件目标作为独立邮件渠道管理
-- **内置渠道**：Webhook、SMTP 邮件、IM 推送桥（DSH `im-push-bridge`）、Bark（自建服务）、本地日志五种
+- **内置渠道**：Webhook、SMTP 邮件、IM 推送桥（DSH `im-push-bridge`）、Bark（自建服务）、QQ 官方机器人（单向文本，独立 `bot-bridge` 容器）、本地日志六种
+- **QQ 官方机器人**：共享机器人账号保存 AppID/加密 AppSecret；qq_bot 渠道只保存账号引用、目标类型（群聊/单聊）、目标 openid、沙箱开关与超时，通过专用内部网络的 `bot-bridge` 容器使用 QQ 官方 Node.js SDK 发送；AppSecret 仅在 notify-hub 加密存储和 bot-bridge 内存，不进入投递快照、日志或浏览器
 - **发送审计与检索**：通知与每个渠道的投递结果落库，支持时间范围、关键词、应用、路由、渠道、通知状态与投递状态（含 `skipped`）筛选与分页；支持 CSV/JSON 导出和单条删除；每次投递尝试保留历史记录，管理员可手动重试失败渠道（不重试跳过渠道）
-- **加密存储**：共享发信配置密码、Webhook 鉴权头、IM 推送桥密钥、Bark 设备密钥等敏感配置使用 AES-256-GCM 加密后写入 SQLite
+- **加密存储**：共享发信配置密码、Webhook 鉴权头、IM 推送桥密钥、Bark 设备密钥、QQ 机器人 `client_secret` 等敏感配置使用 AES-256-GCM 加密后写入 SQLite
 - **Web 管理台**：用户名密码登录、首次登录强制改密、发送通知、查看投递详情/尝试历史、手动重试失败渠道、筛选/导出/删除通知、管理应用/任务路由/发送密钥绑定与轮换/渠道/发信配置/管理员密钥
 - **安全防护**：API Key 鉴权、按凭据限流、登录与鉴权失败限流、Webhook / IM 推送桥 / Bark SSRF 防护（默认限制公网目标，可配置主机白名单）
 - **可靠性与可观测性**：SQLite WAL + 崩溃恢复、结构化日志、请求 ID、Prometheus 指标、优雅停机
@@ -129,11 +130,12 @@ Notification Service ──────► Channel Registry
     │                         ├── email (SMTP)
     │                         ├── im_push_bridge
     │                         ├── bark
+    │                         ├── qq_bot ──► bot-bridge (Node.js, internal Docker network)
     │                         └── log
     ▼
 SQLite
   ├── applications
-  ├── channels / senders
+  ├── channels / senders / qq_bot_accounts
   ├── notifications / deliveries
   └── send_keys / admin_keys
 ```
@@ -143,7 +145,7 @@ SQLite
 1. 鉴权并解析发送密钥绑定的任务路由：旧密钥未绑定路由返回 `403 route_not_configured`，路由不存在或不属于密钥所属应用返回 `403 route_unavailable`。
 2. 校验标题、内容、必填的 `severity`、metadata 和幂等键；发送密钥请求禁止出现 `channels`，管理员/Web 会话手动发送要求非空 `channels`。
 3. 带 `Idempotency-Key` 时按路由作用域检查已有通知（发送密钥为所属路由，管理员/Web 会话为空作用域；升级前旧通知兼容应用作用域）：同一作用域内容指纹一致返回已有结果（即使路由已禁用也可重放），不一致返回 `409`；不同路由/应用互不影响。新发送请求要求路由启用，否则返回 `403 route_disabled`。
-4. 解析目标渠道：邮件渠道加载共享发信配置并合并为完整的 SMTP 运行时配置；IM 推送桥在投递前校验共享出站白名单并构造不超过 4000 UTF-16 字符的纯文本请求；Bark 向配置服务的 `/push` 发送标题、正文及渠道配置的 `group`/`level`。发送密钥按路由绑定的每个渠道判定：渠道缺失/不可用、渠道禁用、`severity < min_severity` 分别记录对应 `skip_reason` 的 `skipped` 投递，不发起外呼、不写尝试记录；其余为待投递记录。
+4. 解析目标渠道：邮件渠道加载共享发信配置并合并为完整的 SMTP 运行时配置；IM 推送桥在投递前校验共享出站白名单并构造不超过 4000 UTF-16 字符的纯文本请求；Bark 向配置服务的 `/push` 发送标题、正文及渠道配置的 `group`/`level`；QQ 机器人渠道校验引用的机器人账号存在且可解密，再通过固定内部地址 `NOTIFY_BOT_BRIDGE_URL` 调用 `bot-bridge`（文本为 `<title>\n<content>`，最多 5000 个 UTF-16 码元）。发送密钥按路由绑定的每个渠道判定：渠道缺失/不可用、渠道禁用、`severity < min_severity` 分别记录对应 `skip_reason` 的 `skipped` 投递，不发起外呼、不写尝试记录；其余为待投递记录。
 5. 在一个事务中写入通知与全部投递记录（含 `skipped`）；发送密钥请求同时记录所属 `application_id` 与 `route_id`，管理员密钥或 Web 会话请求不归属应用/路由。全部跳过时直接完成并返回 `skipped`。
 6. 仅对实际投递渠道并发调用，受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 和 `NOTIFY_DISPATCH_TIMEOUT` 限制。
 7. 写回实际投递结果并追加投递尝试记录，仅按实际投递汇总通知状态为 `success` / `partial` / `failed`；全部跳过为 `skipped`。
@@ -163,11 +165,13 @@ notify-hub/
 │   ├── httpapi/           # 路由、鉴权、中间件、处理器、指标
 │   ├── metrics/           # Prometheus 指标定义
 │   ├── model/             # 领域模型
+│   ├── qqbot/             # QQ 机器人内部桥客户端、发送器、账号同步与加密账号 API 支持
 │   ├── secure/            # AES-256-GCM 加密
 │   ├── service/           # 通知编排、密钥、发信配置、幂等与并发投递
 │   ├── session/           # Web 会话与 CSRF token（内存）
 │   └── store/             # SQLite 连接、迁移、查询与加密存储
-├── scripts/e2e_test.py    # HTTP/API 与容器端到端测试
+├── bot-bridge/            # Node.js QQ 官方机器人 WebSocket/内部发送服务与镜像
+├── scripts/e2e_test.py    # HTTP/API 与容器端到端测试（含 mock QQ 平台/WebSocket）
 ├── scripts/ui_test.mjs    # Playwright 浏览器端到端测试
 ├── scripts/check_release_pr.py # 发布 PR 元数据校验
 ├── scripts/bump_version.py # 统一更新全部版本声明并校验
@@ -216,7 +220,7 @@ notify-hub/
 
 ## 渠道配置
 
-渠道对象包含 `id`、`name`、`type`、`enabled`、`config`、`created_at`、`updated_at`。`type` 支持 `webhook`、`email`、`im_push_bridge`、`bark`、`log`，创建后不可修改类型。
+渠道对象包含 `id`、`name`、`type`、`enabled`、`config`、`created_at`、`updated_at`。`type` 支持 `webhook`、`email`、`im_push_bridge`、`bark`、`qq_bot`、`log`，创建后不可修改类型。
 
 ### Webhook
 
@@ -297,6 +301,44 @@ notify-hub/
 - HTTP 2xx 视为成功；若响应 JSON 中存在 `code` 且不等于 `200` 则视为失败；错误响应最多记录 512 字节并脱敏 `device_key`
 - 已有 Bark 渠道未配置 `group`/`level` 时继续可用，发送时使用默认值
 - 与 Webhook/IM 推送桥共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 出站白名单策略：默认只允许公网目标；自建服务位于内网或配置了受限白名单时，需要把对应主机加入白名单
+
+### QQ 官方机器人（qq_bot）
+
+用于向 QQ 群聊（`group_openid`）或单聊（`user_openid`）单向发送纯文本通知。机器人凭证作为共享「机器人账号」单独管理，一个账号可被多个 `qq_bot` 渠道复用；QQ 官方 WebSocket/发送由独立 `bot-bridge` 容器（Node.js 22.24.0、官方 `@tencent-connect/qqbot-nodejs` 1.1.0）执行。**部署前需满足**：真实 QQ 官方机器人已验证 WebSocket 可连接且可主动发送，群聊目标需群主在群机器人资料卡开启「机器人主动在群聊内发言」；含 URL 的正文可能需要配置 QQ 开放平台消息 URL 白名单，主动消息受平台额度与策略限制（详见 `docs/qqbot-platform-validation.md` 和 `docs/operations.md`）。
+
+机器人账号管理 API（仅管理员）：
+
+```json
+POST /api/v1/qqbot-accounts
+{"name":"ops-bot","app_id":"1000000001","client_secret":"qq-app-secret-example"}
+```
+
+- `GET /api/v1/qqbot-accounts`、`GET/PATCH/DELETE /api/v1/qqbot-accounts/{id}`；列表/详情/创建/更新响应中的 `client_secret` 恒为 `***`，日志、错误、投递快照不包含明文或摘要。
+- `name` 去掉首尾空白后 1-100 个 Unicode 字符且全局唯一；`app_id` 1-64 位数字且全局唯一，创建后不可修改（`PATCH` 出现 `app_id` 字段返回 `400`）；`client_secret` 加密保存，`PATCH` 省略或传 `***` 保留旧值，创建时 `***` 无效。
+- 被任一 `qq_bot` 渠道引用时删除账号返回 `409 qq_bot_account_in_use`；先删除或改绑相关渠道。
+
+`qq_bot` 渠道配置：
+
+```json
+{
+  "name": "ops-qq-group",
+  "type": "qq_bot",
+  "config": {
+    "account_id": "<QQ_BOT_ACCOUNT_ID>",
+    "target_type": "group",
+    "target_id": "<GROUP_OPENID>",
+    "sandbox": false,
+    "timeout_seconds": 10
+  }
+}
+```
+
+- `account_id` 必填且必须引用已存在的机器人账号（不存在返回 `400`）；`target_type` 为 `group` 或 `c2c`；`target_id` 去除首尾空白后 1-256 个 Unicode 字符且禁止控制字符；`sandbox` 默认 `false`，并参与账号连接/目标隔离（同一账号的正式与沙箱环境按 `account_id:sandbox` 分别连接）；`timeout_seconds` 为 1-120 的整数，默认 10。
+- 渠道配置和投递快照只包含上述非敏感字段，不包含 `client_secret`/AppID/token；`target_id` 与 AppID 及环境绑定，切换账号或沙箱后需要重新获取目标 ID。Web 管理台「渠道管理 → 机器人账号」维护账号，渠道弹窗选择账号；不提供扫码绑定/目标 ID 辅助（connector 许可未授权，P1 未启用）。
+- 投递文本为「`title` + 换行 + `content`」，最多 5000 个 UTF-16 码元，超限该渠道失败且不截断；不附加严重级别、metadata、通知 ID 或页脚。
+- notify-hub 使用固定内部地址 `NOTIFY_BOT_BRIDGE_URL`（默认 `http://bot-bridge:8080`）连接专用 Docker 网络中的 bot-bridge，不经过 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`，也不允许在渠道配置自定义桥地址；bot-bridge 不发布宿主机端口。
+- 账号同步只覆盖至少被一个 `qq_bot` 渠道引用（含禁用渠道）的账号，创建/更新/删除渠道或账号后异步触发，并每 30 秒对账；bot-bridge 不可达时账号同步失败不阻塞 `/readyz`，发送前发现账号未加载会重新同步并最多重试一次。渠道禁用直接 `skipped/channel_disabled` 不调用桥；账号缺失/无法解密记录 `skipped/channel_unavailable`；实际调用桥后的失败记录 `failed` 及尝试历史，可手动重试。
+- 机器人密钥支持 `NOTIFY_SECRET_KEY` 加密存储；升级到含迁移 `016_qq_bot_accounts.sql` 的版本前必须停 notify-hub 并备份数据目录和 `NOTIFY_SECRET_KEY`。bot-bridge Compose、网络隔离约束、发布与回滚步骤见 [`docs/operations.md`](docs/operations.md)。
 
 ### 发信配置（共享 SMTP）
 
@@ -391,6 +433,7 @@ notify-hub/
 | `NOTIFY_RETENTION_DAYS` | `30` | 通知与投递记录保留天数，每天清理一次；`0` 关闭清理 |
 | `NOTIFY_AUTH_FAILURE_LIMIT` | `10` | 同一客户端 IP 每分钟允许的鉴权失败次数，超过后返回 `429`；`0` 关闭 |
 | `NOTIFY_WEBHOOK_ALLOWED_HOSTS` | 空 | Webhook / IM 推送桥 / Bark 出站白名单，支持精确主机、`*.example.com`、IP、CIDR；留空时允许公网目标并拒绝私网、CGNAT、回环、链路本地及其他保留地址 |
+| `NOTIFY_BOT_BRIDGE_URL` | `http://bot-bridge:8080` | QQ 机器人内部 bot-bridge 固定地址（http/https、无 userinfo/query/fragment），仅由 QQ 渠道专用客户端使用；不要把 bot-bridge 加入 Webhook 白名单 |
 
 > **升级提示**：默认保留 30 天通知和投递记录。首次升级到启用保留策略的版本时，30 天前的记录会被清理；如需保留全部历史数据，请在升级前设置 `NOTIFY_RETENTION_DAYS=0`。
 
@@ -436,7 +479,7 @@ make docker-build   # 本地构建镜像（开发覆盖文件）
 make deploy         # 生产：docker compose pull && up -d
 ```
 
-CI 配置位于 `.github/workflows/ci.yml`：push 和 PR 并行运行 `lint`（`gofmt`、`go vet`、发布脚本测试、发布 PR 元数据校验）、`unit`（`go test -race`）、`security`（带缓存 `govulncheck`）和 `docker-build`（Buildx GHA 缓存），并由聚合 job `test` 汇总必需结果；同时运行 Docker Compose 端到端测试（`e2e`）与 Playwright 真实浏览器端到端测试（`browser-e2e`，缓存 npm 与 Playwright 浏览器）。PR 的新推送会取消旧运行，默认分支 `main` 的 push CI 不会被后续合并取消，以保证发布提交的 CI 门禁可完成。默认分支 push/PR 只运行测试；本项目未启用 `:main` 开发镜像，不发布镜像。
+CI 配置位于 `.github/workflows/ci.yml`：push 和 PR 并行运行 `lint`（`gofmt`、`go vet`、发布脚本测试、发布 PR 元数据校验）、`unit`（`go test -race`）、`security`（带缓存 `govulncheck`）、`bot-bridge`（Node.js 22.24.0 `npm ci && npm test`）和 `docker-build`（同时构建 notify-hub 与 bot-bridge Buildx 镜像并使用 GHA 缓存），并由聚合 job `test` 汇总必需结果；同时运行 Docker Compose 端到端测试（`e2e`，包含 notify-hub + bot-bridge 双容器与 mock QQ HTTP/WebSocket）与 Playwright 真实浏览器端到端测试（`browser-e2e`，缓存 npm 与 Playwright 浏览器）。PR 的新推送会取消旧运行，默认分支 `main` 的 push CI 不会被后续合并取消，以保证发布提交的 CI 门禁可完成。默认分支 push/PR 只运行测试；本项目未启用 `:main` 开发镜像，不发布镜像。
 
 `main` 为受保护默认分支：所有改动通过 PR 合入，需通过必需检查 `test`、`e2e`、`browser-e2e` 并由维护者或授权 bot 审查、Approve 后使用 Rebase and merge 合并。`fei-ai-hub-coding-bot` 提交的受控 PR（同仓库、非 draft、非发布 PR、未修改敏感路径、无 `needs-human-approval`），在 PR 自身 `ci.yml` 全部通过（`test`、`e2e`、`browser-e2e`）且 `main` 最新提交 `ci.yml` 同时通过时，由本仓库薄入口 `.github/workflows/bot-automerge.yml` 调用组织 reusable workflow `fei-ai-hub/.github/.github/workflows/bot-automerge.yml@main` 自动加上 `automerge` 标签并由 `fei-ai-hub-review-bot` 使用 Rebase and merge 自动合并（免人工 Approve）；`main` 最新 CI 未通过/缺失时自动加 `needs-human-approval` 标签并评论转人工 Approve。自动合并还要求 PR 内所有 commit 的 author/committer 与 PR 作者一致（coding-bot PR 须归属 coding-bot[bot]，release-bot 发布 PR 须归属 release-bot[bot]），缺失或不一致时转人工。修改 `.github/workflows/**` 等敏感路径的 PR 不自动合并，必须人工审批；按组织规约该敏感路径允许由有 `Workflows` 权限的维护者提交/推送、coding-bot 创建 PR，但属于 commit/PR 身份一致性例外。发布 PR 需由 `fei-ai-hub-release-bot` 创建且同时带 `release` 标签、分支 `release/vX.Y.Z`、标题 `chore(release): vX.Y.Z`（版本一致）才可由薄入口配置 `allowed_release_pr_authors: fei-ai-hub-release-bot[bot]` 自动合并；格式不完整/版本不一致的发布 PR、其他作者的发布 PR 不自动合并。修改 `.github/workflows/**`/`.github/actions/**` 或发布/CI 脚本的 PR 不自动合并；人类 PR 和其他未列入白名单的 PR 也不自动合并；bot 不 Approve，不能绕过 CI/线性历史/force push/删除限制。自动合并需要组织 Actions Variable `REVIEW_BOT_APP_ID` 与 Secret `REVIEW_BOT_PRIVATE_KEY`（`fei-ai-hub-review-bot` 凭据）并授权给当前仓库；薄入口通过 `allowed_pr_authors: fei-ai-hub-coding-bot[bot]` 允许 coding-bot PR，并通过 `allowed_release_pr_authors: fei-ai-hub-release-bot[bot]` 允许 release-bot 合法发布 PR，合并身份仍为 `fei-ai-hub-review-bot`。收到用户/维护者明确发布指令后，使用 `.github/workflows/bump-version.yml` 手动输入稳定版本号 `vX.Y.Z` 自动更新全部版本声明并创建特殊发布 PR（`release` 标签、`release/vX.Y.Z` 分支、标题 `chore(release): vX.Y.Z`）；workflow 本身不会自动 Approve、合并或创建 tag，合法发布 PR 由自动合并流程在门禁通过后由 `fei-ai-hub-review-bot` 合并。组织 Actions 需配置最小权限发布 Bot `fei-ai-hub-release-bot` 的 Variable `RELEASE_BOT_APP_ID`、Secret `RELEASE_BOT_PRIVATE_KEY` 并授权给当前仓库（私钥不得写入仓库或日志）。特殊发布 PR 合并且修改 `compose.dev.yaml` 后，`main` push 触发 `.github/workflows/auto-tag.yml`：它通过 GitHub API 校验该提交对应的已合并发布 PR 元数据、版本声明，并等待该提交 `ci.yml` push 运行中 `test`/`e2e`/`browser-e2e` 全部成功（最长 30 分钟），随后创建 annotated tag `vX.Y.Z` 并显式触发 `.github/workflows/release.yml`（tag ref）；普通 PR/推送不满足发布 PR 校验时失败且不创建 tag。`release` workflow 校验 tag 存在且为稳定版 annotated tag、tag 提交属于 `main`、仓库版本号声明与 tag 一致以及 CI 必需 job 成功，通过后幂等确保非 draft、非 prerelease 的 GitHub Release 存在，并直接以 tag ref 调用组织 reusable workflow 发布 `ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z` 与 `latest` 多架构镜像并校验 Public 可见性；仅校验 tag 存在不足以发布，手动创建 Release 不会触发镜像发布。自动流程失败时，在发布 PR 已合并且默认分支 CI 通过后由维护者按组织规约对同一 tag 运行 `gh workflow run release.yml --ref vX.Y.Z` 重跑。
 
@@ -499,10 +542,12 @@ curl -H "X-API-Key: $API_KEY" http://127.0.0.1:8080/metrics
 | 构建镜像 | golang:1.27.5-alpine3.25 |
 | 运行镜像 | alpine:3.25.0 |
 | 应用镜像 | ghcr.io/fei-ai-hub/notify-hub:v0.16.0 |
+| bot-bridge 运行时 | node:22.24.0-alpine3.24；`@tencent-connect/qqbot-nodejs` 1.1.0 |
+| bot-bridge 镜像 | ghcr.io/fei-ai-hub/bot-bridge:vX.Y.Z（与 notify-hub 发布 tag 一致） |
 
 发布新版本前需按组织发布规约判断版本号（纯文档、测试、CI 或无行为变化的内部重构不发版），并在收到明确发布指令后通过 `.github/workflows/bump-version.yml` / `scripts/bump_version.py` 统一更新 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose*.yaml`、`docs/operations.md` 等文件中的版本声明，不允许使用 `latest`；Dockerfile 基础镜像版本按需单独升级。部署节点只修改固定镜像 tag，然后 `docker compose pull && docker compose up -d`，禁止 `git clone`、`docker build` 或 `docker compose up --build`。
 
-升级默认保留现有数据库和数据目录内容；只有用户明确指示不保留数据时，才可重建或清空数据。升级到包含迁移 `012_application_disable_key_usage.sql`、`013_idempotency_scope.sql`、`014_delivery_attempts.sql`、`015_send_routes.sql` 的版本会新增应用启停/密钥使用字段、任务路由与路由渠道绑定表、发送密钥与通知 `route_id`、投递 `skip_reason`，并替换幂等唯一索引和新增投递尝试表（既有投递回填为第 1 次尝试）。迁移 `015` 后旧发送密钥 `route_id` 为空，发送/查询可用渠道返回 `403 route_not_configured`，需先在管理台创建任务路由并通过「调整路由」或 `PATCH /api/v1/send-keys/{id}` 补绑；不会把旧空 `allowed_channels` 自动迁移为全渠道广播。升级前请停服备份；旧版本程序不感知路由、应用停用、作用域幂等和尝试记录，完整回滚到旧版本需同时恢复升级前数据备份。
+升级默认保留现有数据库和数据目录内容；只有用户明确指示不保留数据时，才可重建或清空数据。升级到包含迁移 `012_application_disable_key_usage.sql`、`013_idempotency_scope.sql`、`014_delivery_attempts.sql`、`015_send_routes.sql` 的版本会新增应用启停/密钥使用字段、任务路由与路由渠道绑定表、发送密钥与通知 `route_id`、投递 `skip_reason`，并替换幂等唯一索引和新增投递尝试表（既有投递回填为第 1 次尝试）。迁移 `015` 后旧发送密钥 `route_id` 为空，发送/查询可用渠道返回 `403 route_not_configured`，需先在管理台创建任务路由并通过「调整路由」或 `PATCH /api/v1/send-keys/{id}` 补绑；不会把旧空 `allowed_channels` 自动迁移为全渠道广播。升级到包含迁移 `016_qq_bot_accounts.sql` 的版本只新增 `qq_bot_accounts` 表（共享机器人账号，`client_secret` 加密保存），不改既有表；升级前必须停 notify-hub 备份数据目录并单独保管 `NOTIFY_SECRET_KEY`，再按 `docs/operations.md` 先部署/校验 bot-bridge 并启动固定版本 notify-hub。旧版本程序不感知任务路由、跳过状态、应用停用、作用域幂等、尝试记录和 QQ 机器人账号，完整回滚需同时恢复升级前数据备份和旧固定镜像。
 
 ### 数据备份
 

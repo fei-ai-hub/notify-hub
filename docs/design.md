@@ -10,17 +10,19 @@ notify-hub 是一个单进程通知网关：业务系统调用一个 HTTP API，
 
 ```text
 cmd/notify-hub       启动、配置加载、信号处理、优雅停机
-internal/config      环境变量解析与启动校验
+internal/config      环境变量解析与启动校验（含 NOTIFY_BOT_BRIDGE_URL）
 internal/auth        Web 登录凭据（bcrypt）、首次改密与密码策略
 internal/session     浏览器会话与 CSRF token（内存）
 internal/httpapi     Gin 路由、鉴权、限流、请求体限制、指标中间件
-internal/channel     Webhook / SMTP / IM 推送桥 / Bark / 日志渠道、共享发信配置校验与 SSRF 策略
+internal/channel     Webhook / SMTP / IM 推送桥 / Bark / QQ 机器人 / 日志渠道、共享发信配置校验与 SSRF 策略
+internal/qqbot       QQ 机器人内部桥客户端、发送器、账号同步/对账与账号服务
 internal/service     应用治理、任务路由与密钥归属、通知编排、发信配置解析、按路由/应用作用域幂等、跳过判定、并发投递、手动重试、保留清理
-internal/store       SQLite 连接、迁移（含旧内联邮件渠道迁移、应用与 API 密钥、任务路由、012-015 迁移）、查询、恢复与加密存储
-internal/secure      AES-256-GCM 加密（渠道配置密钥）
+internal/store       SQLite 连接、迁移（含旧内联邮件渠道迁移、应用与 API 密钥、任务路由、012-016 迁移）、查询、恢复与加密存储
+internal/secure      AES-256-GCM 加密（渠道配置与 QQ 机器人密钥）
 internal/model       领域模型与状态枚举
 internal/metrics     Prometheus 指标定义
 web/                 内嵌 Web 管理台（HTML/CSS/JS，编译进二进制）
+bot-bridge/          Node.js 22.24.0 + @tencent-connect/qqbot-nodejs 1.1.0 内部发送服务（内存凭证，无端口发布）
 ```
 
 依赖方向：`httpapi -> service -> channel/store -> model`。`cmd` 只做组装。
@@ -31,7 +33,7 @@ web/                 内嵌 Web 管理台（HTML/CSS/JS，编译进二进制）
 2. 校验标题、内容、必填的 `severity`（`info`/`warning`/`critical`）、metadata 和幂等键；发送密钥请求体不得出现 `channels`（任何形式均返回 `400 invalid_request`），管理员/Web 会话手动发送要求显式非空 `channels`（至少一个渠道 ID 或名称，避免隐式广播）。
 3. 如果带 `Idempotency-Key`，按路由作用域（发送密钥为 `route:<route_id>`；迁移前旧通知兼容 `application:<application_id>`；管理员/Web 会话为空作用域）查已有记录；内容指纹一致则直接返回（即使路由当前已禁用），不一致返回 `409`。新请求要求路由启用，否则返回 `403 route_disabled`。
 4. 发送密钥按路由绑定逐渠道判定：渠道记录缺失/不可读/配置不可用 → `skipped`/`channel_unavailable`；渠道禁用 → `skipped`/`channel_disabled`；`severity < min_severity` → `skipped`/`severity_below_minimum`；其余为实际投递。`skipped` 不发起外呼、不创建尝试记录，保存脱敏配置快照且 `finished_at` 等于通知创建时间。管理员/Web 会话按显式渠道解析并校验启用状态（禁用或不存在返回 `400`）。
-5. 解析邮件渠道的共享发信配置：邮件渠道只保存 `sender_id` 和收件人 `to`，投递前加载发信配置并合并为完整 SMTP 运行时配置，再生成脱敏投递快照。其他渠道（含 IM 推送桥、Bark）直接使用已保存的加密配置；IM 推送桥发送前再次校验共享出站白名单，并按纯文本 4000 字符上限构造请求，配置了 `alias`/`target`/`bot` 时随请求体发送目标路由（`alias` 推荐，`target`/`bot` 覆盖别名的对应部分）。Bark 渠道向配置服务的 `/push` 发送仅含 `device_key`、`title`、`body`、`group`、`level` 的 JSON，禁止重定向，2xx 且无显式非 200 `code` 视为成功，错误片段脱敏 `device_key`。
+5. 解析邮件渠道的共享发信配置：邮件渠道只保存 `sender_id` 和收件人 `to`，投递前加载发信配置并合并为完整 SMTP 运行时配置，再生成脱敏投递快照。其他渠道（含 IM 推送桥、Bark、QQ 机器人）直接使用已保存的配置；IM 推送桥发送前再次校验共享出站白名单，并按纯文本 4000 字符上限构造请求，配置了 `alias`/`target`/`bot` 时随请求体发送目标路由（`alias` 推荐，`target`/`bot` 覆盖别名的对应部分）。Bark 渠道向配置服务的 `/push` 发送仅含 `device_key`、`title`、`body`、`group`、`level` 的 JSON，禁止重定向，2xx 且无显式非 200 `code` 视为成功，错误片段脱敏 `device_key`。QQ 机器人渠道在投递前验证共享账号存在且可解密（失败按 `channel_unavailable` 跳过），再通过固定 `NOTIFY_BOT_BRIDGE_URL` 调用内部 bot-bridge 发送 `title + "\n" + content`（最多 5000 UTF-16 码元，超限失败不截断）；bot-bridge 只将凭证保存在内存，经 QQ 官方 Node SDK 单向发送群聊/单聊消息。
 6. 在一个事务中写入通知与全部投递记录；使用发送密钥创建的通知写入所属应用 `application_id` 与 `route_id`，管理员密钥或 Web 会话创建的通知不归属应用/路由。应用停用时其发送密钥在鉴权阶段即返回 `401`，不进入发送流程。全部跳过时通知直接完成并标记 `skipped`。
 7. 仅对实际投递渠道并发调用，受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 限制，整体受 `NOTIFY_DISPATCH_TIMEOUT` 限制。
 8. 每个实际投递结果写回 `success` / `failed`，并在同一事务中向 `delivery_attempts` 追加一次尝试记录；仅按实际投递汇总通知状态：
@@ -100,6 +102,7 @@ pending -> success
 - SSRF：Webhook、IM 推送桥与 Bark 默认只允许公网目标。配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 后，只允许列表中的主机、域名、IP 或 CIDR，并允许这些目标访问内网。未配置白名单时，DNS 解析和拨号阶段都会拒绝私网、CGNAT、回环、链路本地、文档/基准测试/保留和组播地址，拨号直接使用校验后的 IP，降低 DNS rebinding 风险。IM 推送桥与 Bark 禁止重定向；发送错误只记录最多 512 字节响应片段并脱敏其中可能出现的密钥。
 - 渠道删除：与手动重试互斥串行；先检查路由绑定引用，任一任务路由仍绑定该渠道时返回 `409 channel_in_use`（优先于通知处理中检查）。解除绑定后，任一关联通知处于 `processing` 或存在 `pending` 投递时拒绝删除（`409 notification_processing`）。通过检查后在同一事务中删除所有包含该渠道投递记录的通知，并级联删除这些通知的全部投递/尝试记录；不涉及该渠道的通知保留，相关幂等键随通知记录释放。
 - 渠道密钥：API 响应中隐藏发信配置密码、Webhook 头值、IM 推送桥 `secret` 和 Bark `device_key`；数据库中的发信配置与渠道配置使用 AES-256-GCM 加密存储，密钥来自 `NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE`。旧版本遗留的明文渠道配置在启动时自动加密迁移，旧内联 SMTP 邮件渠道自动迁移为共享发信配置（相同 SMTP 配置去重），仍被渠道引用的发信配置禁止删除；启动时还会校验现有密文与当前密钥匹配。通知导出（CSV/JSON）不包含 `channel_config` 快照，尝试记录也不包含密钥或配置密文。
+- QQ 官方机器人：共享账号存于 `qq_bot_accounts`（`client_secret` 使用同一 AES-256-GCM 加密，`app_id` 1-64 位数字且不可变）；`qq_bot` 渠道只保存账号引用、目标类型/openid、沙箱标记与 1-120 秒超时，快照/日志/错误不包含 secret、AppID、token 或消息正文。notify-hub 通过固定 `NOTIFY_BOT_BRIDGE_URL`（默认 `http://bot-bridge:8080`）使用专用内部客户端访问 bot-bridge，禁止重定向、限制响应体、不经过 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`；bot-bridge 不发布宿主机端口，与 notify-hub 组成仅含两成员的 `notify-hub_default` 网络，凭证仅驻内存。账号同步仅针对被 `qq_bot` 渠道引用（含禁用渠道）的账号，变更异步触发并每 30 秒对账，发送遇 `account_unavailable` 最多重新同步并重试一次，同步失败不阻塞 `/readyz`；bot-bridge 每账号默认并发 4、超时/忙分别返回 `bridge_busy`/`bridge_timeout`，平台错误脱敏后最多保留 512 字节，桥内不自动重试平台请求。P1 扫码绑定/目标辅助因官方 connector 许可未确认未启用。
 - 迁移清理：SQLite 启用 `secure_delete`；首次加密迁移或清理标记缺失时执行 `VACUUM` 与 `PRAGMA wal_checkpoint(TRUNCATE)`，清除主库、空闲页和 WAL 中的旧明文残留，并在 `storage_meta` 记录一次性清理标记。
 
 ## 7. 指标与健康检查
@@ -112,7 +115,7 @@ pending -> success
 ## 8. 持久化与部署
 
 - SQLite 使用 WAL 模式，单实例部署。
-- 迁移 `012_application_disable_key_usage.sql` 新增应用启停与发送密钥使用统计列，`013_idempotency_scope.sql` 将幂等唯一索引替换为按应用作用域复合唯一索引，`014_delivery_attempts.sql` 新增投递尝试表并回填既有投递为第 1 次尝试，`015_send_routes.sql` 新增 `send_routes`、`send_route_channels`、`send_keys.route_id`、`notifications.route_id`、`deliveries.skip_reason`，并将幂等唯一索引替换为按路由/应用/空作用域表达式隔离（兼容旧应用作用域）。升级默认保留数据；旧发送密钥 `route_id` 为空，需创建路由并通过 `PATCH /send-keys/{id}` 补绑，不能把旧空 `allowed_channels` 自动转换为广播。旧版本程序不感知任务路由、跳过状态、应用停用、作用域幂等和尝试记录，完整回滚需同时恢复升级前数据备份。
+- 迁移 `012_application_disable_key_usage.sql` 新增应用启停与发送密钥使用统计列，`013_idempotency_scope.sql` 将幂等唯一索引替换为按应用作用域复合唯一索引，`014_delivery_attempts.sql` 新增投递尝试表并回填既有投递为第 1 次尝试，`015_send_routes.sql` 新增 `send_routes`、`send_route_channels`、`send_keys.route_id`、`notifications.route_id`、`deliveries.skip_reason`，并将幂等唯一索引替换为按路由/应用/空作用域表达式隔离（兼容旧应用作用域）；`016_qq_bot_accounts.sql` 只新增 `qq_bot_accounts` 表保存共享 QQ 机器人账号与加密 `client_secret`。升级默认保留数据；旧发送密钥 `route_id` 为空，需创建路由并通过 `PATCH /send-keys/{id}` 补绑，不能把旧空 `allowed_channels` 自动转换为广播。升级到迁移 016 前必须停 notify-hub 并备份数据目录与 `NOTIFY_SECRET_KEY`；旧版本程序不感知任务路由、跳过状态、应用停用、作用域幂等、尝试记录和 QQ 机器人账号，完整回滚需同时恢复升级前数据备份。
 - 生产只运行 GHCR 上发布的固定版本镜像；数据 bind mount 到宿主机目录，禁止命名卷。
 - 容器以 UID/GID `10001` 非 root 运行，根文件系统只读，`/data` 可写，`/tmp` 使用 tmpfs。
 - 容器加固：`cap_drop: ALL`、`no-new-privileges`、PID/内存/CPU 限制和日志轮转。

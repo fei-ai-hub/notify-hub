@@ -20,7 +20,7 @@ X-API-Key: <管理员密钥或发送密钥>
 Authorization: Bearer <管理员密钥或发送密钥>
 ```
 
-管理员密钥可访问全部管理接口（`GET /send/context` 仅发送密钥可用，管理员调用返回 `403 forbidden`）。发送密钥只能调用 `POST /notifications` 和 `GET /send/context`；访问应用管理、任务路由、渠道管理、发信配置、发送密钥管理、管理员密钥管理、通知列表/详情/导出/删除/重试或指标返回 `403`。发送密钥必须绑定所属应用下的任务路由，渠道与最低级别由路由决定（不再使用 `allowed_channels`）；删除、过期或所属应用停用后立即失效（返回 `401`）。使用发送密钥创建的通知记录保存所属应用的 `application_id` 与任务路由的 `route_id`，删除或过期单个密钥、或停用应用后历史通知仍归属该应用与路由。删除管理员密钥同样立即生效。
+管理员密钥可访问全部管理接口（`GET /send/context` 仅发送密钥可用，管理员调用返回 `403 forbidden`）。发送密钥只能调用 `POST /notifications` 和 `GET /send/context`；访问应用管理、任务路由、渠道管理、发信配置、QQ 机器人账号管理、发送密钥管理、管理员密钥管理、通知列表/详情/导出/删除/重试或指标返回 `403`。发送密钥必须绑定所属应用下的任务路由，渠道与最低级别由路由决定（不再使用 `allowed_channels`）；删除、过期或所属应用停用后立即失效（返回 `401`）。使用发送密钥创建的通知记录保存所属应用的 `application_id` 与任务路由的 `route_id`，删除或过期单个密钥、或停用应用后历史通知仍归属该应用与路由。删除管理员密钥同样立即生效。
 
 ### 2. Web 管理台会话（用户名密码）
 
@@ -76,11 +76,11 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 
 | 状态码 | 场景 |
 | --- | --- |
-| `400` | 参数、查询条件或渠道/路由配置校验失败；创建发送密钥缺少/不存在 `application_id`、`route_id` 不属于应用或所属应用已停用；发送密钥请求包含 `channels`；导出 `format` 非法 |
+| `400` | 参数、查询条件或渠道/路由配置校验失败；创建发送密钥缺少/不存在 `application_id`、`route_id` 不属于应用或所属应用已停用；发送密钥请求包含 `channels`；QQ 机器人账号字段非法或在 `PATCH` 中出现 `app_id`；`qq_bot` 渠道引用不存在账号或配置字段非法；导出 `format` 非法 |
 | `401` | API Key/登录凭据缺失或错误、密钥已过期或已删除、发送密钥所属应用已停用、会话无效 |
 | `403` | 发送密钥访问了仅管理员可用的接口、管理员密钥/会话调用 `GET /send/context`（`forbidden`）、发送通知时路由未绑定（`route_not_configured`）/不存在或不属所属应用（`route_unavailable`）/已禁用（`route_disabled`）、会话需要先改密或 CSRF token 无效 |
-| `404` | 资源不存在；应用不存在返回 `application_not_found`；路由不存在返回 `route_not_found`；发送密钥不存在返回 `send_key_not_found`；通知不存在返回 `not_found` |
-| `409` | 应用/路由/渠道/发信配置/发送密钥/管理员密钥名称或唯一约束冲突、发信配置仍被渠道引用（`sender_in_use`）、渠道仍被任务路由绑定（`channel_in_use`）、`Idempotency-Key` 被用于不同的请求内容，或手动重试/删除遇到 `notification_processing` / `no_failed_deliveries` |
+| `404` | 资源不存在；应用不存在返回 `application_not_found`；路由不存在返回 `route_not_found`；发送密钥不存在返回 `send_key_not_found`；QQ 机器人账号不存在返回 `qq_bot_account_not_found`；通知不存在返回 `not_found` |
+| `409` | 应用/路由/渠道/发信配置/发送密钥/管理员密钥/QQ 机器人账号名称或唯一约束冲突、发信配置仍被渠道引用（`sender_in_use`）、QQ 机器人账号仍被 `qq_bot` 渠道引用（`qq_bot_account_in_use`）、渠道仍被任务路由绑定（`channel_in_use`）、`Idempotency-Key` 被用于不同的请求内容，或手动重试/删除遇到 `notification_processing` / `no_failed_deliveries`；保留的扫码绑定错误码为 `qq_bot_account_app_id_mismatch`（P1 未启用） |
 | `413` | 请求体过大 |
 | `429` | 超过请求速率限制，或同一 IP 的鉴权失败次数过多 |
 | `500` | 服务内部错误 |
@@ -483,6 +483,62 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 
 成功返回 `204 No Content`；不存在返回 `404 send_key_not_found`。删除会立即吊销该密钥。
 
+## QQ 机器人账号
+
+QQ 官方机器人凭证作为共享账号单独管理，仅管理员密钥/管理员会话可访问；发送密钥访问返回 `403`。账号对象字段：
+
+```json
+{
+  "id": "01...",
+  "name": "ops-bot",
+  "app_id": "1000000001",
+  "client_secret": "***",
+  "created_at": "2026-12-31T00:00:00Z",
+  "updated_at": "2026-12-31T00:00:00Z"
+}
+```
+
+- `client_secret` 为只写敏感字段：请求创建时必填，响应/列表/详情恒为 `***`，日志、错误和投递快照不包含明文或摘要；数据库使用 `NOTIFY_SECRET_KEY` 以 AES-256-GCM 加密。
+- `name` 去除首尾空白后 1-100 个 Unicode 字符且全局唯一；`app_id` 去除首尾空白后 1-64 位数字且全局唯一，创建后不可修改；`client_secret` 去除首尾空白后 1-256 个 Unicode 字符且禁止控制字符，创建时 `***` 无效。
+- `PATCH` 可部分更新 `name`/`client_secret`；省略 `client_secret` 或传 `***` 保留旧值，传入新值则替换；请求出现 `app_id` 字段（即使值与原来相同或 `null`）返回 `400`。
+- 删除仍被任一 `qq_bot` 渠道引用的账号返回 `409 qq_bot_account_in_use`；先删除或改绑相关渠道。
+
+### `GET /qqbot-accounts`
+
+返回全部 QQ 机器人账号，按名称排序：
+
+```json
+{"items": [/* 账号对象，client_secret 均为 *** */]}
+```
+
+### `POST /qqbot-accounts`
+
+创建账号，请求体：
+
+```json
+{"name": "ops-bot", "app_id": "1000000001", "client_secret": "qq-app-secret-example"}
+```
+
+成功返回 `201 Created`、`Location: /api/v1/qqbot-accounts/{id}` 和脱敏账号对象；未知字段返回 `400`；名称或 `app_id` 冲突返回 `409 conflict`。
+
+### `GET /qqbot-accounts/{id}`
+
+返回脱敏账号对象；不存在返回 `404 qq_bot_account_not_found`。
+
+### `PATCH /qqbot-accounts/{id}`
+
+部分更新 `name`/`client_secret`，示例：
+
+```json
+{"name": "ops-bot-renamed", "client_secret": "***"}
+```
+
+成功返回更新后的脱敏账号对象；未知字段、非法字段或任何 `app_id` 字段返回 `400`；不存在返回 `404 qq_bot_account_not_found`。
+
+### `DELETE /qqbot-accounts/{id}`
+
+成功返回 `204 No Content`；不存在返回 `404`；仍被 `qq_bot` 渠道引用返回 `409 qq_bot_account_in_use`。
+
 ## 渠道
 
 渠道对象：
@@ -499,9 +555,9 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 }
 ```
 
-`type` 支持 `webhook`、`email`、`im_push_bridge`、`bark`、`log`。配置字段见 [README](../README.md#渠道配置)。邮件渠道的 `config` 只包含 `sender_id` 和 `to`；SMTP 账号与密码存放在独立发信配置中。
+`type` 支持 `webhook`、`email`、`im_push_bridge`、`bark`、`qq_bot`、`log`。配置字段见 [README](../README.md#渠道配置)。邮件渠道的 `config` 只包含 `sender_id` 和 `to`；SMTP 账号与密码存放在独立发信配置中；`qq_bot` 渠道的 `config` 只包含 `account_id`、`target_type`、`target_id`、`sandbox`、`timeout_seconds`，不包含机器人凭证。
 
-响应中的 `config` 会隐藏敏感值：Webhook `headers` 的所有值显示为 `***`；发信配置的 `password` 显示为 `***`；IM 推送桥的 `secret` 显示为 `***`；Bark 的 `device_key` 显示为 `***`。其他字段原样返回。数据库中的渠道配置与发信配置使用 `NOTIFY_SECRET_KEY` 提供的密钥进行 AES-256-GCM 加密存储。
+响应中的 `config` 会隐藏敏感值：Webhook `headers` 的所有值显示为 `***`；发信配置的 `password` 显示为 `***`；IM 推送桥的 `secret` 显示为 `***`；Bark 的 `device_key` 显示为 `***`；QQ 机器人账号的 `client_secret` 单独脱敏为 `***`，`qq_bot` 渠道配置和投递快照不含 `client_secret`、AppID 或 token。其他字段原样返回。数据库中的渠道配置、发信配置与 QQ 机器人账号密钥使用 `NOTIFY_SECRET_KEY` 提供的密钥进行 AES-256-GCM 加密存储。
 
 ### `GET /channels`
 
@@ -530,7 +586,9 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 - 配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 后，Webhook URL 的主机必须在白名单内，否则创建/更新返回 `400`
 - IM 推送桥 `config` 为 `{"url":"<完整 /send 端点>","secret":"<至少 16 字符>","timeout_seconds":10,"alias":"<可选>","target":"<可选>","bot":"<可选>"}`：`url` 必须为不含用户信息的 `http`/`https` 地址，`timeout_seconds` 可选且范围 1-120；`alias`（上游 `im-push-bridge` 别名，推荐）、`target`（`targetId` 或 `botId/targetId`，覆盖 alias）与 `bot`（`botId`，覆盖 alias）均可选，去除首尾空白后为空视为未设置并从请求体省略，非空最多 256 个 Unicode 字符且不允许控制字符；其主机与 Webhook 共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 白名单策略，默认拒绝回环/私网目标
 - Bark `config` 为 `{"url":"https://bark.example.com","device_key":"example-device-key","group":"notify-hub","level":"active","timeout_seconds":10}`：`url` 必填，仅允许 `http`/`https`、禁止 userinfo/query/fragment，路径仅允许空、`/` 或 `/push`；`device_key` 必填、去除首尾空白后 1-256 个 Unicode 字符且禁止控制字符，是只写字段（响应为 `***`）；`group` 可选、去除首尾空白后为空默认 `notify-hub`、最多 256 个 Unicode 字符且禁止控制字符；`level` 可选、去除首尾空白后为空默认 `active`，仅允许 `active`/`passive`/`timeSensitive`/`critical`（`critical` 需要 iOS 重要警告权限）；`timeout_seconds` 可选且范围 1-120，默认 10；其主机与 Webhook 共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 白名单策略，默认拒绝回环/私网目标
+- `qq_bot` `config` 为 `{"account_id":"<QQ_BOT_ACCOUNT_ID>","target_type":"group","target_id":"<GROUP_OPENID>","sandbox":false,"timeout_seconds":10}`：`account_id` 必须引用已存在的 QQ 机器人账号（不存在返回 `400`）；`target_type` 仅支持 `group`/`c2c`；`target_id` 去除首尾空白后 1-256 个 Unicode 字符且禁止控制字符；`sandbox` 默认 `false` 且为布尔值；`timeout_seconds` 为 1-120 的整数，默认 `10`；渠道配置和投递快照不包含机器人 `client_secret`/AppID/token。向 QQ 发送时文本为 `<title>\n<content>`，最多 5000 个 UTF-16 码元，超限该渠道失败且不截断；不附加严重级别、metadata、通知 ID 或页脚。平台主动消息策略、URL 白名单与群聊授权要求见 `docs/qqbot-platform-validation.md` 和 `docs/operations.md`
 - 邮件渠道 `config` 为 `{"sender_id":"...","to":["..."]}`：`sender_id` 必须引用已存在的发信配置，`to` 至少包含一个合法收件地址；多个收件人属于同一渠道
+- `qq_bot` `config` 为 `{"account_id":"...","target_type":"group","target_id":"<group_openid>","sandbox":false,"timeout_seconds":10}`：`account_id` 必须引用已存在的 QQ 机器人账号（不存在返回 `400`）；`target_type` 仅支持 `group`/`c2c`；`target_id` 去除首尾空白后 1-256 个 Unicode 字符且禁止控制字符；`sandbox` 默认 `false` 且为布尔值；`timeout_seconds` 为 1-120 的整数，默认 `10`；配置和投递快照均不包含机器人 `client_secret`/AppID/token。向 QQ 发送时文本为 `<title>\n<content>`，最多 5000 个 UTF-16 码元，超限该渠道失败且不截断；不附加严重级别、metadata、通知 ID 或页脚。平台主动消息策略、URL 白名单与群聊授权要求见 `docs/qqbot-platform-validation.md` 和 `docs/operations.md`。
 - 邮件渠道禁止内联 SMTP 字段；旧版本内联配置会在升级启动时自动迁移为共享发信配置
 
 成功返回 `201 Created` 和渠道对象，`Location` 头指向新资源。名称重复返回 `409`。
@@ -556,6 +614,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 - IM 推送桥 `secret` 为只写字段：省略或原样回传 `***` 保留旧密钥，传入新值则替换；其他字段按整体替换处理，省略 `alias`/`target`/`bot` 会移除对应目标键
 - Bark `device_key` 为只写字段：省略或原样回传 `***` 保留旧密钥，传入新值则替换；无旧值且回传 `***` 返回 `400`；其他字段按整体替换处理，省略 `group`/`level` 时按默认值生效（已有旧配置缺失字段时发送也使用默认值）
 - 邮件渠道修改 `config` 时按整体替换 `sender_id` / `to`，并校验发信配置存在
+- `qq_bot` 渠道修改 `config` 时整体替换 `account_id`/`target_type`/`target_id`/`sandbox`/`timeout_seconds`，并校验账号存在；不修改渠道类型
 - 试图修改 `type` 返回 `400`
 - 成功返回更新后的渠道对象
 
@@ -621,7 +680,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 - `channel_disabled`：渠道当前被禁用
 - `severity_below_minimum`：通知 `severity < min_severity`
 
-`skipped` 投递不发起外部调用、不创建 `delivery_attempts`（`attempts` 为空/省略），`error` 为空字符串，`finished_at` 等于通知创建时间，仍保存与其他投递一致的脱敏 `channel_config` 快照（发送密钥响应仍不返回该快照）。`attempts` 记录实际投递的尝试历史，按 `attempt` 升序排列（从 1 开始）：`attempt` 为序号，`status` 为 `success` 或 `failed`，`error` 为失败原因（成功时省略），`started_at` / `finished_at` 为本次尝试的开始/结束时间；升级前已有的投递记录会回填为第 1 次尝试。`channel_config` 是投递时的脱敏配置快照，渠道后续修改或删除后仍可追溯当时的 URL、收件人等目标信息；邮件渠道快照包含解析后的 SMTP 主机、发件人、收件人和脱敏密码 `***`，IM 推送桥快照中的 `secret`、Bark 快照中的 `device_key` 同样脱敏为 `***`；Bark 快照保留 `group`/`level` 配置。使用发送密钥调用 `POST /notifications` 时，`deliveries` 中不包含 `channel_config`；管理员密钥始终可见。
+`skipped` 投递不发起外部调用、不创建 `delivery_attempts`（`attempts` 为空/省略），`error` 为空字符串，`finished_at` 等于通知创建时间，仍保存与其他投递一致的脱敏 `channel_config` 快照（发送密钥响应仍不返回该快照）。`attempts` 记录实际投递的尝试历史，按 `attempt` 升序排列（从 1 开始）：`attempt` 为序号，`status` 为 `success` 或 `failed`，`error` 为失败原因（成功时省略），`started_at` / `finished_at` 为本次尝试的开始/结束时间；升级前已有的投递记录会回填为第 1 次尝试。`channel_config` 是投递时的脱敏配置快照，渠道后续修改或删除后仍可追溯当时的 URL、收件人等目标信息；邮件渠道快照包含解析后的 SMTP 主机、发件人、收件人和脱敏密码 `***`，IM 推送桥快照中的 `secret`、Bark 快照中的 `device_key` 同样脱敏为 `***`；Bark 快照保留 `group`/`level` 配置；`qq_bot` 快照仅包含 `account_id`、`target_type`、`target_id`、`sandbox`、`timeout_seconds`，不包含机器人 `client_secret`、AppID 或 token。使用发送密钥调用 `POST /notifications` 时，`deliveries` 中不包含 `channel_config`；管理员密钥始终可见。
 
 服务启动时会收尾上次进程遗留的 `processing` 通知，并修复任何仍包含 `pending` 投递的通知：`pending` 投递标记为 `failed` 并写入中断原因并同步补记/更新失败尝试，通知状态仅根据实际投递与 `skipped` 情况重新汇总为 `success` / `partial` / `failed` / `skipped`。这些记录不会自动重新投递。
 
@@ -847,7 +906,7 @@ CSV 与 JSON 导出均不包含投递的 `channel_config` 配置快照，避免�
 
 ### `POST /notifications/{id}/retry`
 
-仅管理员密钥或管理员会话可用；发送密钥访问返回 `403`。同步重试通知当前所有 `status=failed` 的投递，使用**当前**渠道配置（含邮件渠道当前引用的发信配置）执行，忽略 `channel_config` 快照。渠道已删除、已禁用或发信配置不可用时，不发起真实投递，记录一次失败尝试及明确错误。
+仅管理员密钥或管理员会话可用；发送密钥访问返回 `403`。同步重试通知当前所有 `status=failed` 的投递，使用**当前**渠道配置（含邮件渠道当前引用的发信配置和 QQ 机器人渠道当前引用的机器人账号/目标配置）执行，忽略 `channel_config` 快照。渠道已删除、已禁用、发信配置不可用或 QQ 机器人账号不可解密/缺失时，不发起真实投递，记录一次失败尝试及明确错误；QQ 机器人桥调用错误会经过脱敏（最多 512 字节），不包含 `client_secret`、access token 或消息正文。
 
 规则与响应：
 

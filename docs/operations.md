@@ -3,9 +3,9 @@
 ## 1. 部署前提
 
 - Docker Engine + Docker Compose v2
-- 能访问 `ghcr.io/fei-ai-hub/notify-hub`
+- 能访问 `ghcr.io/fei-ai-hub/notify-hub`；启用 QQ 机器人时还需能访问 `ghcr.io/fei-ai-hub/bot-bridge`
 - 生产数据目录，例如 `/srv/notify-hub/data`
-- 32 字节的 `NOTIFY_SECRET_KEY`（用于加密数据库中的渠道配置，建议用 `openssl rand -hex 32` 生成并单独备份）
+- 32 字节的 `NOTIFY_SECRET_KEY`（用于加密数据库中的渠道配置和 QQ 机器人 `client_secret`，建议用 `openssl rand -hex 32` 生成并单独备份）
 - Web 管理台登录后即可管理；管理员 API 密钥默认关闭，需要时在控制台「管理员密钥」页面按需创建
 
 生产节点**只拉取已发布镜像**，不允许 `git clone`、`docker build`、`docker compose build`、`docker compose up --build` 或调用项目构建脚本。镜像拉取失败时停止部署并原样报告错误，不得改用本地构建或其他 registry。
@@ -47,7 +47,7 @@ image: ghcr.io/fei-ai-hub/notify-hub:v0.16.0
 
 ### 渠道配置加密密钥
 
-`NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE` 必须是 32 字节密钥（64 位十六进制或 base64），用于 AES-256-GCM 加密 SQLite 中的渠道配置（包括 SMTP 密码、Webhook 鉴权头、IM 推送桥密钥、Bark 设备密钥）。
+`NOTIFY_SECRET_KEY` / `NOTIFY_SECRET_KEY_FILE` 必须是 32 字节密钥（64 位十六进制或 base64），用于 AES-256-GCM 加密 SQLite 中的渠道配置和 QQ 机器人账号密钥（包括 SMTP 密码、Webhook 鉴权头、IM 推送桥密钥、Bark 设备密钥、QQ 机器人 `client_secret`）。升级到含迁移 `016_qq_bot_accounts.sql` 的版本前必须停服务备份数据库，并将密钥单独备份。
 
 ```dotenv
 # 生成：openssl rand -hex 32
@@ -74,6 +74,89 @@ NOTIFY_SECRET_KEY=<64 位十六进制密钥>
 - IM 推送桥 `secret` 与 Bark `device_key` 以 AES-256-GCM 加密落库，API 响应显示为 `***`，PATCH 省略或回传 `***` 保留旧密钥。Bark 渠道支持服务地址、设备密钥、超时、通知分组 `group`（默认 `notify-hub`）和中断级别 `level`（默认 `active`，支持 `active`/`passive`/`timeSensitive`/`critical`），向 `/push` 发送标题、正文、`group` 和 `level`；两者都不跟随重定向，避免鉴权信息泄露。
 - 若 IM 推送桥运行在本机或内网，例如 `http://bridge.internal.example/api/dsh-im-push/send`，除把对应主机/IP 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 外，还需确认容器能访问该地址；推荐在渠道配置中填写可选 `alias`（上游 DSH Plugins 中配置的别名，可从 `GET /api/dsh-im-push/chats` 返回的 `aliases` 查看），通常无需填写高级覆盖项 `target` / `bot`，必要时仅对可信内网开启 `allowRemote`。
 - 若 Bark 服务运行在公网并配置了受限白名单（例如白名单仅包含部分内网主机），需要把 Bark 主机加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`；服务位于内网时还需确认容器网络可达；不要把真实设备密钥写入文档或日志。
+
+### QQ 官方机器人（bot-bridge）
+
+QQ 官方机器人通过独立 `bot-bridge` 容器（Node.js 22.24.0 + `@tencent-connect/qqbot-nodejs` 1.1.0）连接 QQ 官方 WebSocket 并发送单向文本；notify-hub 保存共享机器人账号（`qq_bot_accounts`，`client_secret` 加密）和 `qq_bot` 渠道配置，通过固定内部地址 `NOTIFY_BOT_BRIDGE_URL=http://bot-bridge:8080` 调用。bot-bridge 无持久化数据、无独立 Web UI、不写数据库，凭证只保存在内存。机器人账号/渠道在管理台「渠道管理 → 机器人账号」和「渠道」中维护。
+
+部署前置条件（详见 `docs/qqbot-platform-validation.md`）：真实 QQ 官方机器人 WebSocket 可连接且主动消息可发送；群聊目标需群主在群机器人资料卡打开「机器人主动在群聊内发言」；正文包含 URL 时按 QQ 开放平台要求配置消息 URL 白名单（否则平台可能拒绝）。主动消息受平台额度和策略限制，平台错误会记录为投递失败，不做绕过。
+
+bot-bridge 使用独立 Compose 目录（例如 `/srv/bot-bridge/compose.yaml`，按实际节点手册记录），镜像必须固定为与 notify-hub 相同发布 tag 的 `ghcr.io/fei-ai-hub/bot-bridge:vX.Y.Z`（示例中 `vX.Y.Z` 需替换为实际已发布版本，禁止 `latest`/省略 tag），不发布宿主机端口：
+
+```yaml
+name: bot-bridge
+
+services:
+  bot-bridge:
+    image: ghcr.io/fei-ai-hub/bot-bridge:vX.Y.Z
+    container_name: bot-bridge
+    restart: unless-stopped
+    init: true
+    networks:
+      - notify-hub_default
+    # 禁止 ports:；不发布任何宿主机/公网端口
+    environment:
+      NODE_ENV: production
+      PORT: "8080"
+      HOME: /tmp
+      LOG_LEVEL: info
+      TZ: Asia/Shanghai
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    user: "10001:10001"
+    pids_limit: 256
+    mem_limit: "512m"
+    cpus: "1.0"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+networks:
+  notify-hub_default:
+    external: true
+    name: notify-hub_default
+```
+
+部署顺序与约束：
+
+- `notify-hub_default` 由 notify-hub Compose 项目创建/拥有；先确认 `docker network inspect notify-hub_default` 存在，再在 bot-bridge 目录执行 `docker compose pull && docker compose up -d`。bot-bridge 通过 `external: true` + `name: notify-hub_default` 加入，避免项目名前缀差异。
+- `notify-hub` 的 `.env` / `compose.yaml` 只使用固定 `NOTIFY_BOT_BRIDGE_URL=http://bot-bridge:8080`；不要把 `bot-bridge` 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`，也不要在 `qq_bot` 渠道中配置自定义 URL。Caddy/Cloudflare 无需变更，不占用 `172.23.0.1:31790`（既有 Caddy → DSH 入口）或宿主机端口。
+- 专用网络 `notify-hub_default` 中只能存在 `notify-hub` 和 `bot-bridge` 两个容器，不得接入 DSH、tickd 或其他服务。无内部 token 鉴权仅依赖该网络边界；发布端口、增加容器、跨主机或接入其他后端前必须先恢复内部 token 鉴权。重建 notify-hub Compose 网络前先确认网络存在并避免在 bot-bridge 运行时删除；如未来迁移到独立共享 external 网络，需同步更新全部 Compose 和节点手册。
+- 升级迁移 `016_qq_bot_accounts.sql` 只新增账号表，不修改既有表；升级前必须 `docker compose stop notify-hub`，备份数据目录并单独备份 `NOTIFY_SECRET_KEY`。bot-bridge 缺失或账号同步失败不阻塞 notify-hub `/readyz`，恢复后通过异步触发 + 30 秒周期对账自动重新连接。
+- 宿主 `8080` 可能被其他服务（例如 tickd）使用；不能通过 `ss -ltn | grep 8080` 判断 bot-bridge，应按以下命令验证部署：
+
+```bash
+# 确认 bot-bridge 未发布任何宿主机端口（docker port 应为空，PortBindings 为空）
+docker port bot-bridge
+docker inspect bot-bridge --format '{{json .HostConfig.PortBindings}}'
+
+# 确认网络成员仅为 notify-hub 与 bot-bridge
+docker network inspect notify-hub_default --format '{{range .Containers}}{{.Name}} {{end}}'
+
+# 确认 notify-hub 可通过 Docker DNS 访问 bot-bridge
+docker exec notify-hub wget -qO- http://bot-bridge:8080/healthz
+
+# 确认既有内部 DSH 通路未受影响
+ss -ltn | grep -E ':(31790|3179)\b'
+
+# 确认容器安全属性
+docker inspect bot-bridge --format 'readonly={{.HostConfig.ReadonlyRootfs}} capdrop={{.HostConfig.CapDrop}} user={{.Config.User}}'
+```
+
+- 功能验收：在管理台创建/测试 QQ 机器人账号（响应/列表只显示 `***`），创建 `qq_bot` 群聊/单聊渠道并发送测试通知、查看投递历史/尝试记录、模拟失败后手动重试；验证删除被引用账号返回 `409 qq_bot_account_in_use`，解除引用后可删除；重启 bot-bridge 后确认账号自动重连并恢复发送；验证数据库迁移保留既有全部数据。
 
 ### 管理员密钥管理
 
@@ -153,6 +236,11 @@ docker compose logs --tail=100 notify-hub
 - **必须先停服备份**：`docker compose stop notify-hub` 后按第 6 节打包数据目录再升级。升级后需在管理台为相关应用创建任务路由，并在「应用 → 调整路由」或通过 `PATCH /api/v1/send-keys/{id}` 为旧发送密钥补绑路由，补绑前旧密钥发送和查询可用渠道返回 `403 route_not_configured`；不会自动把旧空 `allowed_channels` 转成广播。若旧密钥原配置了空 `allowed_channels`，同样必须由管理员显式创建路由并确认渠道绑定，禁止隐式全渠道发送。
 - 升级默认保留现有数据库和数据目录内容，升级前仍建议按上面流程备份。
 
+升级到包含迁移 `016_qq_bot_accounts.sql` 的版本时：
+- 该迁移只新增 `qq_bot_accounts` 表（`id`、`name UNIQUE`、`app_id UNIQUE`、`client_secret` 密文、`created_at`、`updated_at`），不修改既有表或历史数据；机器人 `client_secret` 使用 `NOTIFY_SECRET_KEY` 加密。
+- **必须停服备份**：`docker compose stop notify-hub`，备份数据目录，并单独确认已备份 `NOTIFY_SECRET_KEY`（密钥丢失将无法恢复机器人账号）；随后按第 2 节 bot-bridge 说明确保 `ghcr.io/fei-ai-hub/bot-bridge:vX.Y.Z` 固定版本已部署/已存在对应网络，再拉取并启动固定版本 notify-hub。
+- 启动后验证 `/readyz`、迁移 `016` 已应用、既有渠道/通知/密钥保留；QQ 渠道账号同步失败不影响启动，待 bot-bridge 可用后自动对账恢复。旧版本程序不识别 `qq_bot_accounts`/`qq_bot` 渠道，完整回滚需恢复升级前备份。
+
 ## 5. 回滚
 
 1. 把 `compose.yaml` 中的镜像 tag 改回上一个固定版本。
@@ -162,7 +250,7 @@ docker compose logs --tail=100 notify-hub
 
 迁移 `011_applications.sql` 的兼容边界：旧版本程序可读取既有发送密钥、继续发送通知和删除密钥，但 `send_keys.application_id` 为 `NOT NULL`，旧版本无法新建发送密钥；旧版本写入的通知也不带 `application_id`。如需完整回滚到旧版本并恢复新建发送密钥能力，必须按第 3 步回滚镜像并同时恢复升级前数据备份。
 
-迁移 `012`-`015` 的兼容边界：旧版本程序不感知任务路由/跳过投递、应用启停、按路由/应用作用域幂等和投递尝试记录；迁移后旧版本可能绕过应用停用或任务路由继续使用发送密钥、按旧语义广播或写入缺少尝试记录的通知/投递（或不按新作用域处理幂等冲突）。如需完整回滚到旧版本并保持上述约束与数据完整，必须按第 3 步恢复升级前数据备份，不能只回滚镜像 tag。
+迁移 `012`-`015` 的兼容边界：旧版本程序不感知任务路由/跳过投递、应用启停、按路由/应用作用域幂等和投递尝试记录；迁移后旧版本可能绕过应用停用或任务路由继续使用发送密钥、按旧语义广播或写入缺少尝试记录的通知/投递（或不按新作用域处理幂等冲突）。迁移 `016_qq_bot_accounts.sql` 只新增机器人账号表，不改既有数据/表；旧版本程序不识别 `qq_bot_accounts` 和 `qq_bot` 渠道，完整回滚仍应停止容器、恢复升级前数据目录和对应旧固定镜像；`NOTIFY_SECRET_KEY` 必须与恢复的备份匹配。回滚 bot-bridge 时同步把独立 Compose 的镜像 tag 改回上一固定版本并执行 `docker compose pull && docker compose up -d`；不要手改 `schema_migrations` 或迁移表。
 
 tag 一旦发布不可移动；不要删除或重打已发布 tag。
 
@@ -260,16 +348,18 @@ curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
    ```bash
    gh workflow run release.yml --ref vX.Y.Z -f release_notes="$(cat release-notes.md)"
    ```
-6. `verify` 通过后，`release` job（使用 `release` GitHub Environment，管理员可配置 required reviewers）幂等确保非 draft、非 prerelease 的 GitHub Release `vX.Y.Z` 存在：不存在时创建并默认使用 `scripts/generate_release_notes.py` 自动生成 notes（从上一个 Release/tag 到当前 tag 的全部 commit，含 7 位短 SHA、完整 compare 链接和镜像地址；或使用传入的 `release_notes`）；已存在时保留原 notes 和元数据。随后 `publish` job 直接以 tag ref 调用组织 reusable workflow `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main` 发布 `ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z` 和 `latest` 多架构镜像，并校验 package 可公共访问。
+6. `verify` 通过后，`release` job（使用 `release` GitHub Environment，管理员可配置 required reviewers）幂等确保非 draft、非 prerelease 的 GitHub Release `vX.Y.Z` 存在：不存在时创建并默认使用 `scripts/generate_release_notes.py` 自动生成 notes（从上一个 Release/tag 到当前 tag 的全部 commit，含 7 位短 SHA、完整 compare 链接和镜像地址；或使用传入的 `release_notes`）；已存在时保留原 notes 和元数据。随后 `publish` job 直接以 tag ref 调用组织 reusable workflow `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main` 发布 `ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z` 和 `latest` 多架构镜像并校验 package 可公共访问；`publish_bot_bridge` job 在 `publish` 成功后串行调用同一 reusable workflow（`context: bot-bridge`、`dockerfile: bot-bridge/Dockerfile`、`image_name: bot-bridge`、`version_build_arg: ""`），发布 `ghcr.io/fei-ai-hub/bot-bridge:vX.Y.Z` 和 `latest` 多架构镜像并校验 package Public。必须串行以避免复用 workflow 固定 concurrency 组互相取消。
 7. 确认 `release` workflow 成功。在未登录 GHCR 的环境验证匿名拉取：
 
    ```bash
    DOCKER_CONFIG=$(mktemp -d) docker pull ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z
    docker buildx imagetools inspect ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z
+   DOCKER_CONFIG=$(mktemp -d) docker pull ghcr.io/fei-ai-hub/bot-bridge:vX.Y.Z
+   docker buildx imagetools inspect ghcr.io/fei-ai-hub/bot-bridge:vX.Y.Z
    ```
 
-   确认 `linux/amd64`、`linux/arm64` 均存在。
-8. 生产部署只引用固定版本 tag（`ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z`），不部署 `latest`；部署节点只执行 `docker compose pull && docker compose up -d`，禁止本地构建。
+   确认两个镜像的 `linux/amd64`、`linux/arm64` 均存在。
+8. 生产部署只引用固定版本 tag（`ghcr.io/fei-ai-hub/notify-hub:vX.Y.Z` 与启用 QQ 时的 `ghcr.io/fei-ai-hub/bot-bridge:vX.Y.Z`），不部署 `latest`；部署节点只执行 `docker compose pull && docker compose up -d`，禁止本地构建。
 9. 升级默认保留现有数据库和数据目录；只有用户明确指示不保留数据时才可重建或清空。部署完成后更新节点部署手册的记录。
 
 > **仓库管理员可选的额外加固**：
@@ -317,6 +407,11 @@ curl -H "X-API-Key: <管理员密钥>" http://127.0.0.1:8080/metrics
 | IM 推送桥返回 `409 chat-ambiguous` | 上游存在多个会话，优先给渠道配置 `alias`（或 `target`，必要时同时配置 `bot`）；可从上游 `GET /api/dsh-im-push/chats` 获取 `aliases`/会话标识 |
 | Bark 返回 HTTP 400 `failed to get device token` / `device key is empty` | 检查渠道 `device_key` 是否填写正确且未被截断/替换；必要时在 Bark App 中重新复制设备密钥并更新渠道（PATCH 留空或 `***` 会保留旧值） |
 | Bark 投递超时或返回非 2xx | 检查 Bark 服务地址、网络可达性和 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 白名单；错误信息最多保留 512 字节且不会输出设备密钥，可在渠道配置中调大 `timeout_seconds`（1-120） |
+| QQ 渠道投递失败且错误含群聊主动消息权限 | 群主需在 QQ 群机器人资料卡开启「机器人主动在群聊内发言」；若正文含 URL，检查 QQ 开放平台消息 URL 白名单；平台频控/主动消息策略限制需在平台侧确认 |
+| QQ 渠道 `skipped/channel_unavailable` | 引用的机器人账号不存在、配置无法解密或账号记录不可读；检查账号引用和 `NOTIFY_SECRET_KEY` 是否与数据库匹配 |
+| QQ 桥接失败/账号连接未建立 | 检查 bot-bridge 容器运行与日志、`docker exec notify-hub wget -qO- http://bot-bridge:8080/healthz`、`notify-hub_default` 网络成员和 `NOTIFY_BOT_BRIDGE_URL`；验证 `docker port bot-bridge` 与 PortBindings 为空；账号同步失败不阻塞 `/readyz`，恢复后等待周期对账或重新保存账号/渠道触发同步 |
+| 删除 QQ 机器人账号返回 409 `qq_bot_account_in_use` | 账号仍被 `qq_bot` 渠道引用；先删除或改绑相关渠道后再删除账号 |
+| QQ 机器人账号/渠道 API 返回 400 | 检查 `app_id` 为 1-64 位数字且不可在 PATCH 中提交、`target_id` 1-256 字符且无控制字符、`timeout_seconds` 1-120、`account_id` 存在；响应中 `client_secret` 应为 `***` |
 | Bark 渠道 `level`/`group` 配置无效 | `level` 只能是 `active`/`passive`/`timeSensitive`/`critical`（区分大小写）；`group` 最多 256 个字符且不能包含控制字符，留空使用默认 `notify-hub`；`critical` 需要 iOS 重要警告权限 |
 | 指标 401 | `/metrics` 只接受管理员密钥或管理员会话，发送密钥无效 |
 | Web 登录提示需要修改密码 | 首次登录或通过环境变量重置了密码，先修改密码再进入管理台 |
