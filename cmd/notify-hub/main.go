@@ -88,6 +88,8 @@ func run() error {
 	}
 	svc := service.New(st, registry, logger, cfg.DispatchTimeout, cfg.MaxConcurrentDeliveries)
 	svc.SetQQBotSyncNotifier(syncer)
+	svc.SetQQBotBridgeClient(bridgeClient)
+	svc.SetQQBotBindSessionManager(qqbot.NewBindSessionManager(bridgeClient, 5*time.Minute))
 	go syncer.Run(ctx)
 
 	recovered, err := svc.RecoverInterrupted(ctx)

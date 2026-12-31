@@ -21,6 +21,7 @@ import (
 	"notify-hub/internal/channel"
 	"notify-hub/internal/metrics"
 	"notify-hub/internal/model"
+	"notify-hub/internal/qqbot"
 	"notify-hub/internal/store"
 )
 
@@ -53,6 +54,10 @@ var (
 	ErrQQBotAccountInUse = errors.New("qq bot account is in use")
 	// ErrQQBotAccountAppIDMismatch marks a bind attempt for a different AppID.
 	ErrQQBotAccountAppIDMismatch = errors.New("qq bot account app_id mismatch")
+	// ErrQQBotBindSessionExpired marks a missing, canceled, expired or consumed bind session.
+	ErrQQBotBindSessionExpired = errors.New("qq bot bind session expired")
+	// ErrQQBotBridgeUnavailable marks a failure to contact the internal bot-bridge service.
+	ErrQQBotBridgeUnavailable = errors.New("qq bot bridge unavailable")
 	// ErrSendKeyNotFound marks an unknown managed send API key.
 	ErrSendKeyNotFound = errors.New("send key not found")
 	// ErrAdminKeyNotFound marks an unknown managed administrator API key.
@@ -90,12 +95,24 @@ type Service struct {
 	retryMu           sync.Mutex
 	now               func() time.Time
 	qqbotSyncNotifier QQBotSyncNotifier
+	qqbotBindSessions *qqbot.BindSessionManager
+	qqbotBridge       *qqbot.Client
 }
 
 // SetQQBotSyncNotifier wires the asynchronous bridge reconciler used after
 // account and channel mutations. It should be called during startup.
 func (s *Service) SetQQBotSyncNotifier(notifier QQBotSyncNotifier) {
 	s.qqbotSyncNotifier = notifier
+}
+
+// SetQQBotBindSessionManager wires the in-memory QR binding session manager.
+func (s *Service) SetQQBotBindSessionManager(manager *qqbot.BindSessionManager) {
+	s.qqbotBindSessions = manager
+}
+
+// SetQQBotBridgeClient wires the internal bot-bridge client for runtime helpers.
+func (s *Service) SetQQBotBridgeClient(client *qqbot.Client) {
+	s.qqbotBridge = client
 }
 
 func (s *Service) notifyQQBotChanged() {

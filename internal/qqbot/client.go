@@ -23,6 +23,8 @@ const (
 	ErrorCodeBridgeTimeout = "bridge_timeout"
 	// ErrorCodePlatformError marks a QQ platform rejection or error.
 	ErrorCodePlatformError = "platform_error"
+	// ErrorCodeBindSessionExpired marks an expired or already consumed bind session.
+	ErrorCodeBindSessionExpired = "bind_session_expired"
 )
 
 // BridgeError is a structured error returned by bot-bridge.
@@ -56,6 +58,42 @@ type SendRequest struct {
 	TargetID       string `json:"target_id"`
 	Text           string `json:"text"`
 	TimeoutSeconds int    `json:"timeout_seconds"`
+}
+
+// BindSessionCreate is the bot-bridge response for creating a QR binding session.
+type BindSessionCreate struct {
+	ID        string    `json:"id"`
+	QRURL     string    `json:"qr_url"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// BindSessionBridgeState is the bot-bridge response for querying a binding session.
+type BindSessionBridgeState struct {
+	Status       string    `json:"status"`
+	QRURL        string    `json:"qr_url"`
+	ExpiresAt    time.Time `json:"expires_at"`
+	AppID        string    `json:"app_id"`
+	ClientSecret string    `json:"client_secret"`
+	Error        string    `json:"error"`
+}
+
+// ObservedTarget is a recently captured group or c2c target openid.
+type ObservedTarget struct {
+	ID         string    `json:"id"`
+	LastSeenAt time.Time `json:"last_seen_at"`
+}
+
+// ObservedTargets groups recent candidate targets for a channel editor.
+type ObservedTargets struct {
+	Groups []ObservedTarget `json:"groups"`
+	C2C    []ObservedTarget `json:"c2c"`
+}
+
+// AccountStatus is the credential-free runtime connection status.
+type AccountStatus struct {
+	AccountKey string `json:"account_key"`
+	State      string `json:"state"`
+	LastError  string `json:"last_error,omitempty"`
 }
 
 // Client is the dedicated internal HTTP client for bot-bridge. It does not use
@@ -131,6 +169,75 @@ func (c *Client) DeleteAccount(ctx context.Context, key string) error {
 func (c *Client) Send(ctx context.Context, request SendRequest) error {
 	_, err := c.doJSON(ctx, http.MethodPost, "/internal/qqbot/send", request, request.Text)
 	return err
+}
+
+// CreateBindSession asks bot-bridge to start a QR binding session.
+func (c *Client) CreateBindSession(ctx context.Context) (*BindSessionCreate, error) {
+	body, err := c.doJSON(ctx, http.MethodPost, "/internal/qqbot/bind-sessions", nil)
+	if err != nil {
+		return nil, err
+	}
+	var result BindSessionCreate
+	if err := json.Unmarshal(body, &result); err != nil {
+		return nil, fmt.Errorf("decode qq bot bind session response: %w", err)
+	}
+	return &result, nil
+}
+
+// GetBindSession queries one binding session. A succeeded response contains
+// one-time credentials and is never logged.
+func (c *Client) GetBindSession(ctx context.Context, id string) (*BindSessionBridgeState, error) {
+	body, err := c.doJSON(ctx, http.MethodGet, "/internal/qqbot/bind-sessions/"+url.PathEscape(id), nil)
+	if err != nil {
+		return nil, err
+	}
+	var result BindSessionBridgeState
+	if err := json.Unmarshal(body, &result); err != nil {
+		return nil, fmt.Errorf("decode qq bot bind session state: %w", err)
+	}
+	return &result, nil
+}
+
+// DeleteBindSession cancels and forgets a binding session in bot-bridge.
+func (c *Client) DeleteBindSession(ctx context.Context, id string) error {
+	_, err := c.doJSON(ctx, http.MethodDelete, "/internal/qqbot/bind-sessions/"+url.PathEscape(id), nil)
+	return err
+}
+
+// GetObservedTargets fetches recently observed group/c2c targets for an account key.
+func (c *Client) GetObservedTargets(ctx context.Context, accountKey string) (*ObservedTargets, error) {
+	body, err := c.doJSON(ctx, http.MethodGet, "/internal/qqbot/accounts/"+url.PathEscape(accountKey)+"/observed-targets", nil)
+	if err != nil {
+		return nil, err
+	}
+	var result ObservedTargets
+	if err := json.Unmarshal(body, &result); err != nil {
+		return nil, fmt.Errorf("decode qq bot observed targets: %w", err)
+	}
+	if result.Groups == nil {
+		result.Groups = []ObservedTarget{}
+	}
+	if result.C2C == nil {
+		result.C2C = []ObservedTarget{}
+	}
+	return &result, nil
+}
+
+// GetAccountStatus fetches the credential-free runtime status for an account key.
+func (c *Client) GetAccountStatus(ctx context.Context, accountKey string) (*AccountStatus, error) {
+	body, err := c.doJSON(ctx, http.MethodGet, "/internal/qqbot/accounts/"+url.PathEscape(accountKey)+"/status", nil)
+	if err != nil {
+		return nil, err
+	}
+	var result AccountStatus
+	if err := json.Unmarshal(body, &result); err != nil {
+		return nil, fmt.Errorf("decode qq bot account status: %w", err)
+	}
+	if result.AccountKey == "" {
+		result.AccountKey = accountKey
+	}
+	result.LastError = sanitizeText(result.LastError)
+	return &result, nil
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, payload any, redactValues ...string) ([]byte, error) {

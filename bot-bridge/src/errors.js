@@ -4,6 +4,7 @@ export const ErrorCodes = Object.freeze({
   BridgeBusy: "bridge_busy",
   BridgeTimeout: "bridge_timeout",
   PlatformError: "platform_error",
+  BindSessionExpired: "bind_session_expired",
 });
 
 export class BridgeError extends Error {

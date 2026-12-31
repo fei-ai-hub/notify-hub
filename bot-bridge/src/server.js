@@ -3,11 +3,13 @@ import { pathToFileURL } from "node:url";
 
 import { AccountRegistry } from "./accounts.js";
 import { createRequestHandler } from "./app.js";
+import { BindSessionManager } from "./bindings.js";
 import { loadConfig } from "./config.js";
 
 export async function startServer({
   env = process.env,
   createAdapter,
+  startQrConnect,
   logger = console,
 } = {}) {
   const config = loadConfig(env);
@@ -31,7 +33,8 @@ export async function startServer({
       tokenBaseUrl: config.tokenBaseUrl,
     },
   });
-  const server = http.createServer(createRequestHandler({ registry, logger }));
+  const bindings = new BindSessionManager({ startQrConnect, logger });
+  const server = http.createServer(createRequestHandler({ registry, bindings, logger }));
   await new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(config.port, "0.0.0.0", resolve);
@@ -42,9 +45,9 @@ export async function startServer({
     if (closing) return;
     closing = true;
     await new Promise((resolve) => server.close(resolve));
-    await registry.close();
+    await Promise.all([registry.close(), bindings.close()]);
   }
-  return { server, registry, config, shutdown };
+  return { server, registry, bindings, config, shutdown };
 }
 
 async function main() {

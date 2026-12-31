@@ -96,7 +96,7 @@ function decodeSegment(segment) {
   }
 }
 
-async function handleRequest(req, res, registry, logger, maxBytes) {
+async function handleRequest(req, res, registry, bindings, logger, maxBytes) {
   const url = new URL(req.url || "/", "http://bot-bridge.internal");
   const pathname = url.pathname;
 
@@ -131,7 +131,11 @@ async function handleRequest(req, res, registry, logger, maxBytes) {
       });
       return;
     }
-    if (segments.length === 5 && segments[2] === "accounts" && segments[4] === "status") {
+    if (
+      segments.length === 5 &&
+      segments[2] === "accounts" &&
+      (segments[4] === "status" || segments[4] === "observed-targets")
+    ) {
       if (req.method !== "GET") {
         sendJson(res, 405, {
           error: { code: "method_not_allowed", message: "method not allowed" },
@@ -139,7 +143,11 @@ async function handleRequest(req, res, registry, logger, maxBytes) {
         return;
       }
       const key = decodeSegment(segments[3]);
-      sendJson(res, 200, registry.getStatus(key));
+      if (segments[4] === "status") {
+        sendJson(res, 200, registry.getStatus(key));
+      } else {
+        sendJson(res, 200, registry.getObservedTargets(key));
+      }
       return;
     }
     if (segments.length === 3 && segments[2] === "send") {
@@ -154,6 +162,38 @@ async function handleRequest(req, res, registry, logger, maxBytes) {
       sendJson(res, 200, { status: "sent" });
       return;
     }
+    if (segments[2] === "bind-sessions") {
+      if (!bindings) {
+        throw new BridgeError(ErrorCodes.BridgeBusy, "bind sessions are unavailable", 503);
+      }
+      if (segments.length === 3) {
+        if (req.method !== "POST") {
+          sendJson(res, 405, {
+            error: { code: "method_not_allowed", message: "method not allowed" },
+          });
+          return;
+        }
+        const created = await bindings.create();
+        sendJson(res, 201, created);
+        return;
+      }
+      if (segments.length === 4) {
+        const id = decodeSegment(segments[3]);
+        if (req.method === "GET") {
+          sendJson(res, 200, bindings.get(id));
+          return;
+        }
+        if (req.method === "DELETE") {
+          await bindings.delete(id);
+          sendEmpty(res, 204);
+          return;
+        }
+      }
+      sendJson(res, 405, {
+        error: { code: "method_not_allowed", message: "method not allowed" },
+      });
+      return;
+    }
   }
 
   sendJson(res, 404, { error: { code: "not_found", message: "route not found" } });
@@ -161,12 +201,13 @@ async function handleRequest(req, res, registry, logger, maxBytes) {
 
 export function createRequestHandler({
   registry,
+  bindings = null,
   logger = { info() {}, warn() {}, error() {} },
   maxBodyBytes = MAX_BODY_BYTES,
 } = {}) {
   if (!registry) throw new TypeError("registry is required");
   return (req, res) => {
-    handleRequest(req, res, registry, logger, maxBodyBytes).catch((error) => {
+    handleRequest(req, res, registry, bindings, logger, maxBodyBytes).catch((error) => {
       sendError(res, error, logger);
     });
   };

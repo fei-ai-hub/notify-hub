@@ -20,18 +20,23 @@ const (
 	maxQQBotAccountSecretRunes = 256
 )
 
-// QQBotAccountInput describes a new shared QQ bot account.
+// QQBotAccountInput describes a new shared QQ bot account. BindSessionID and
+// Principal are temporary control fields used only for QR binding.
 type QQBotAccountInput struct {
-	Name         string
-	AppID        string
-	ClientSecret string
+	Name          string
+	AppID         string
+	ClientSecret  string
+	BindSessionID string
+	Principal     string
 }
 
 // QQBotAccountPatch describes a partial QQ bot account update. AppID is
 // intentionally absent because it is immutable after creation.
 type QQBotAccountPatch struct {
-	Name         *string
-	ClientSecret *string
+	Name          *string
+	ClientSecret  *string
+	BindSessionID *string
+	Principal     string
 }
 
 // ListQQBotAccounts returns all shared QQ bot accounts.
@@ -57,16 +62,46 @@ func (s *Service) CreateQQBotAccount(ctx context.Context, in QQBotAccountInput) 
 	if err != nil {
 		return nil, err
 	}
-	appID, err := validateQQBotAppID(in.AppID)
-	if err != nil {
-		return nil, err
-	}
-	secret, err := validateQQBotClientSecret(in.ClientSecret)
-	if err != nil {
-		return nil, err
-	}
-	if secret == channel.RedactedValue {
-		return nil, fmt.Errorf("%w: client_secret must be a real secret, not the redacted marker", ErrInvalidInput)
+	bindSessionID := strings.TrimSpace(in.BindSessionID)
+	var appID, secret string
+	if bindSessionID != "" {
+		if strings.TrimSpace(in.ClientSecret) != "" {
+			return nil, fmt.Errorf("%w: client_secret and bind_session_id cannot be combined", ErrInvalidInput)
+		}
+		explicitAppID := ""
+		if strings.TrimSpace(in.AppID) != "" {
+			explicitAppID, err = validateQQBotAppID(in.AppID)
+			if err != nil {
+				return nil, err
+			}
+		}
+		credentials, err := s.consumeQQBotBindSession(in.Principal, bindSessionID)
+		if err != nil {
+			return nil, err
+		}
+		appID, err = validateQQBotAppID(credentials.AppID)
+		if err != nil {
+			return nil, fmt.Errorf("%w: scanned QR binding credentials are invalid", ErrInvalidInput)
+		}
+		secret, err = validateQQBotClientSecret(credentials.ClientSecret)
+		if err != nil || secret == channel.RedactedValue {
+			return nil, fmt.Errorf("%w: scanned QR binding credentials are invalid", ErrInvalidInput)
+		}
+		if explicitAppID != "" && explicitAppID != appID {
+			return nil, fmt.Errorf("%w: app_id does not match scanned QR binding credentials", ErrInvalidInput)
+		}
+	} else {
+		appID, err = validateQQBotAppID(in.AppID)
+		if err != nil {
+			return nil, err
+		}
+		secret, err = validateQQBotClientSecret(in.ClientSecret)
+		if err != nil {
+			return nil, err
+		}
+		if secret == channel.RedactedValue {
+			return nil, fmt.Errorf("%w: client_secret must be a real secret, not the redacted marker", ErrInvalidInput)
+		}
 	}
 	now := s.now().UTC()
 	account := &model.QQBotAccount{
@@ -103,7 +138,34 @@ func (s *Service) UpdateQQBotAccount(ctx context.Context, id string, patch QQBot
 		}
 		existing.Name = name
 	}
-	if patch.ClientSecret != nil {
+	bindSessionID := ""
+	if patch.BindSessionID != nil {
+		bindSessionID = strings.TrimSpace(*patch.BindSessionID)
+		if bindSessionID == "" {
+			return nil, fmt.Errorf("%w: bind_session_id must not be empty", ErrInvalidInput)
+		}
+		if patch.ClientSecret != nil {
+			return nil, fmt.Errorf("%w: client_secret and bind_session_id cannot be combined", ErrInvalidInput)
+		}
+	}
+	if bindSessionID != "" {
+		credentials, err := s.consumeQQBotBindSession(patch.Principal, bindSessionID)
+		if err != nil {
+			return nil, err
+		}
+		appID, err := validateQQBotAppID(credentials.AppID)
+		if err != nil {
+			return nil, fmt.Errorf("%w: scanned QR binding credentials are invalid", ErrInvalidInput)
+		}
+		secret, err := validateQQBotClientSecret(credentials.ClientSecret)
+		if err != nil || secret == channel.RedactedValue {
+			return nil, fmt.Errorf("%w: scanned QR binding credentials are invalid", ErrInvalidInput)
+		}
+		if appID != existing.AppID {
+			return nil, fmt.Errorf("%w: scanned app_id %s does not match account app_id", ErrQQBotAccountAppIDMismatch, appID)
+		}
+		existing.ClientSecret = secret
+	} else if patch.ClientSecret != nil {
 		secret, err := validateQQBotClientSecret(*patch.ClientSecret)
 		if err != nil {
 			return nil, err

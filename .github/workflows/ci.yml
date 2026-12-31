@@ -168,6 +168,20 @@ jobs:
           rm -rf /tmp/notify-hub-browser-e2e
           mkdir -p /tmp/notify-hub-browser-e2e
           go build -o /tmp/notify-hub-browser-e2e/notify-hub ./cmd/notify-hub
+          bridge_pid=""
+          pid=""
+          cleanup() {
+            if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+            if [ -n "$bridge_pid" ]; then kill "$bridge_pid" 2>/dev/null || true; wait "$bridge_pid" 2>/dev/null || true; fi
+          }
+          trap cleanup EXIT
+          python3 scripts/mock_qq_bot_bridge.py --port 18082 >/tmp/notify-hub-browser-e2e/mock-bridge.log 2>&1 &
+          bridge_pid=$!
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18082/__mock/state >/dev/null 2>&1; then break; fi
+            sleep 0.2
+          done
+          curl -fsS http://127.0.0.1:18082/__mock/state >/dev/null
           NOTIFY_HTTP_ADDR=127.0.0.1:18081 \
           NOTIFY_DB_PATH=/tmp/notify-hub-browser-e2e/notify-hub.db \
           NOTIFY_SECRET_KEY=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff \
@@ -177,9 +191,9 @@ jobs:
           NOTIFY_LOG_LEVEL=info \
           NOTIFY_RATE_LIMIT_RPS=1000 \
           NOTIFY_RATE_LIMIT_BURST=1000 \
+          NOTIFY_BOT_BRIDGE_URL=http://127.0.0.1:18082 \
           /tmp/notify-hub-browser-e2e/notify-hub >/tmp/notify-hub-browser-e2e/server.log 2>&1 &
           pid=$!
-          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:18081/readyz >/dev/null 2>&1; then break; fi
             sleep 1
@@ -188,6 +202,7 @@ jobs:
           if ! NOTIFY_UI_URL=http://127.0.0.1:18081 \
             NOTIFY_ADMIN_USERNAME=admin \
             NOTIFY_ADMIN_PASSWORD=browser-e2e-initial-password \
+            NOTIFY_UI_MOCK_BRIDGE_URL=http://127.0.0.1:18082 \
             NOTIFY_UI_SCREENSHOT_DIR="$PWD/browser-e2e-artifacts" \
             node scripts/ui_test.mjs; then
             mkdir -p browser-e2e-artifacts

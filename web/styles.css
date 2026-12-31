@@ -1525,3 +1525,79 @@ body.modal-open {
     grid-template-columns: 1fr;
   }
 }
+
+/* QQ bot binding, target helper and runtime status */
+
+.qqbot-bind-panel {
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-soft);
+}
+
+.qqbot-bind-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.qqbot-bind-head .hint {
+  margin: 4px 0 0;
+}
+
+.qqbot-bind-pending {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  text-align: center;
+}
+
+.qqbot-bind-qr {
+  width: 216px;
+  height: 216px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fff;
+  image-rendering: pixelated;
+}
+
+.qqbot-bind-panel .notice,
+.qqbot-bind-panel .form-error {
+  margin-top: 12px;
+}
+
+.qqbot-target-helper {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-soft);
+}
+
+.qqbot-target-helper-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.qqbot-target-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.qqbot-target-candidate {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  text-align: left;
+}
+
+.qqbot-status-box {
+  margin-top: 4px;
+}

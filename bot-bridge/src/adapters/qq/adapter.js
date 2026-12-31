@@ -6,6 +6,8 @@ import {
   sanitizeMessage,
 } from "../../errors.js";
 import { encodeQQTargetId, mapQQSendError, mapQQStartError } from "./errors.js";
+import { ObservedTargets } from "../../observed-targets.js";
+import { normalizeQQStatus } from "./status.js";
 
 const GROUP_AND_C2C_INTENT = 1 << 25;
 const DEFAULT_SEND_TIMEOUT_MS = 10_000;
@@ -65,6 +67,7 @@ export function createQQAdapter({
   let startPromise = null;
   let state = "idle";
   let lastError = "";
+  let observedTargets = null;
   const waiters = new Set();
 
   function notifyWaiters() {
@@ -91,6 +94,7 @@ export function createQQAdapter({
     abortController = new AbortController();
     state = "connecting";
     lastError = "";
+    observedTargets = new ObservedTargets();
     const currentBot = new QQBot({
       appId,
       appSecret,
@@ -125,6 +129,16 @@ export function createQQAdapter({
         setState("connecting", reason, [appSecret]);
       } else {
         setState("disconnected", reason, [appSecret]);
+      }
+    });
+    currentBot.on("message", (_ctx, message) => {
+      if (bot !== currentBot || state === "stopped") return;
+      const target = message?.replyTarget;
+      if (!target || typeof target.targetId !== "string") return;
+      if (target.scope === "group") {
+        observedTargets?.record("group", target.targetId);
+      } else if (target.scope === "c2c") {
+        observedTargets?.record("c2c", target.targetId);
       }
     });
 
@@ -245,14 +259,14 @@ export function createQQAdapter({
   }
 
   function getStatus() {
-    const status = {
-      state: state === "idle" ? "connecting" : state,
-    };
-    if (lastError) {
-      const message = sanitizeMessage(lastError, [appSecret]);
-      if (message) status.last_error = message;
-    }
-    return status;
+    return normalizeQQStatus(
+      { state: state === "idle" ? "connecting" : state, last_error: lastError },
+      { secrets: [appSecret] },
+    );
+  }
+
+  function getObservedTargets() {
+    return observedTargets ? observedTargets.list() : { groups: [], c2c: [] };
   }
 
   async function stop() {
@@ -282,6 +296,8 @@ export function createQQAdapter({
     if (bot === currentBot) bot = null;
     if (startPromise === currentStart) startPromise = null;
     if (abortController === controller) abortController = null;
+    observedTargets?.close();
+    observedTargets = null;
   }
 
   // `sandbox` is validated and carried by the account key at the registry
@@ -289,5 +305,5 @@ export function createQQAdapter({
   // environments unless config explicitly overrides them.
   void sandbox;
 
-  return { start, waitReady, send, getStatus, stop };
+  return { start, waitReady, send, getStatus, getObservedTargets, stop };
 }
