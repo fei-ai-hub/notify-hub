@@ -43,11 +43,22 @@ func NewRegistry(logger *slog.Logger) *Registry {
 	return registry
 }
 
+// RegistryOptions customizes sender registration without changing built-ins.
+type RegistryOptions struct {
+	ExtraSenders map[model.ChannelType]Sender
+}
+
 // NewRegistryWithPolicy builds a registry whose webhook and IM push bridge
 // senders only accept hosts matching the optional allowlist. Without an
 // allowlist, public hosts are allowed and private or reserved addresses are
 // rejected.
 func NewRegistryWithPolicy(logger *slog.Logger, webhookAllowedHosts []string) (*Registry, error) {
+	return NewRegistryWithOptions(logger, webhookAllowedHosts, RegistryOptions{})
+}
+
+// NewRegistryWithOptions builds a registry with built-in senders plus optional
+// injected senders such as the qq_bot bridge sender.
+func NewRegistryWithOptions(logger *slog.Logger, webhookAllowedHosts []string, opts RegistryOptions) (*Registry, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -55,14 +66,20 @@ func NewRegistryWithPolicy(logger *slog.Logger, webhookAllowedHosts []string) (*
 	if err != nil {
 		return nil, err
 	}
+	senders := map[model.ChannelType]Sender{
+		model.ChannelTypeWebhook:      &WebhookSender{policy: policy},
+		model.ChannelTypeEmail:        &EmailSender{},
+		model.ChannelTypeLog:          &LogSender{Logger: logger},
+		model.ChannelTypeIMPushBridge: &IMPushBridgeSender{policy: policy},
+		model.ChannelTypeBark:         &BarkSender{policy: policy},
+	}
+	for channelType, sender := range opts.ExtraSenders {
+		if sender != nil {
+			senders[channelType] = sender
+		}
+	}
 	return &Registry{
-		senders: map[model.ChannelType]Sender{
-			model.ChannelTypeWebhook:      &WebhookSender{policy: policy},
-			model.ChannelTypeEmail:        &EmailSender{},
-			model.ChannelTypeLog:          &LogSender{Logger: logger},
-			model.ChannelTypeIMPushBridge: &IMPushBridgeSender{policy: policy},
-			model.ChannelTypeBark:         &BarkSender{policy: policy},
-		},
+		senders:       senders,
 		webhookPolicy: policy,
 	}, nil
 }

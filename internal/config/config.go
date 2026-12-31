@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -41,6 +42,7 @@ type Config struct {
 	RetentionDays           int
 	AuthFailureLimit        int
 	WebhookAllowedHosts     []string
+	BotBridgeURL            string
 
 	// SecretKey is the 32-byte AES-256-GCM key used to encrypt channel
 	// configuration secrets (SMTP passwords, webhook auth headers) at rest.
@@ -204,7 +206,44 @@ func Load() (Config, error) {
 
 	cfg.WebhookAllowedHosts = parseList(getenv("NOTIFY_WEBHOOK_ALLOWED_HOSTS", ""))
 
+	botBridgeURL, err := validateBotBridgeURL(getenv("NOTIFY_BOT_BRIDGE_URL", "http://bot-bridge:8080"))
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.BotBridgeURL = botBridgeURL
+
 	return cfg, nil
+}
+
+func validateBotBridgeURL(raw string) (string, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return "", fmt.Errorf("NOTIFY_BOT_BRIDGE_URL must not be empty")
+	}
+	parsed, err := url.Parse(value)
+	if err != nil {
+		return "", fmt.Errorf("invalid NOTIFY_BOT_BRIDGE_URL: %w", err)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("NOTIFY_BOT_BRIDGE_URL scheme must be http or https")
+	}
+	if parsed.Host == "" || parsed.Hostname() == "" {
+		return "", fmt.Errorf("NOTIFY_BOT_BRIDGE_URL must include a host")
+	}
+	if parsed.User != nil {
+		return "", fmt.Errorf("NOTIFY_BOT_BRIDGE_URL must not contain userinfo")
+	}
+	if parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
+		return "", fmt.Errorf("NOTIFY_BOT_BRIDGE_URL must not contain query or fragment")
+	}
+	if parsed.Path != "" && parsed.Path != "/" {
+		return "", fmt.Errorf("NOTIFY_BOT_BRIDGE_URL must not contain a path")
+	}
+	parsed.Scheme = scheme
+	parsed.Path = ""
+	parsed.RawPath = ""
+	return strings.TrimRight(parsed.String(), "/"), nil
 }
 
 // parseList splits a comma-separated environment variable and removes empty
