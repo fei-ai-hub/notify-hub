@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -34,9 +35,10 @@ type BindSessionCreated struct {
 // BindSessionPollResult is the browser-safe binding status. It never carries a
 // client secret.
 type BindSessionPollResult struct {
-	Status string
-	AppID  string
-	Error  string
+	Status     string
+	AppID      string
+	Error      string
+	QRRevision string
 }
 
 // BindSessionCredentials are the one-time credentials held in notify-hub
@@ -50,12 +52,15 @@ type localBindSession struct {
 	id           string
 	principal    string
 	qrURL        string
+	qrRevision   uint64
 	status       string
 	appID        string
 	clientSecret string
 	errMsg       string
 	createdAt    time.Time
 	expiresAt    time.Time
+	polling      bool
+	pollDone     chan struct{}
 }
 
 func (s *localBindSession) scrub() {
@@ -71,6 +76,7 @@ type BindSessionManager struct {
 	ttl    time.Duration
 	now    func() time.Time
 
+	createMu sync.Mutex
 	mu       sync.Mutex
 	sessions map[string]*localBindSession
 }
@@ -97,6 +103,11 @@ func (m *BindSessionManager) Create(ctx context.Context, principal string) (Bind
 	}
 	if m.client == nil {
 		return BindSessionCreated{}, fmt.Errorf("qq bot bridge client is not configured")
+	}
+	m.createMu.Lock()
+	defer m.createMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return BindSessionCreated{}, err
 	}
 
 	now := m.now()
@@ -154,12 +165,13 @@ func (m *BindSessionManager) Create(ctx context.Context, principal string) (Bind
 		return BindSessionCreated{}, errors.New("qq bot bridge returned a duplicate bind session")
 	}
 	m.sessions[created.ID] = &localBindSession{
-		id:        created.ID,
-		principal: principal,
-		qrURL:     created.QRURL,
-		status:    "pending",
-		createdAt: now,
-		expiresAt: expiresAt,
+		id:         created.ID,
+		principal:  principal,
+		qrURL:      created.QRURL,
+		qrRevision: 1,
+		status:     "pending",
+		createdAt:  now,
+		expiresAt:  expiresAt,
 	}
 	m.mu.Unlock()
 	created.ExpiresAt = expiresAt
@@ -167,62 +179,107 @@ func (m *BindSessionManager) Create(ctx context.Context, principal string) (Bind
 }
 
 // Poll refreshes a pending session from bot-bridge and caches one-time
-// credentials in memory when the scan succeeds.
+// credentials in memory when the scan succeeds. The manager lock is released
+// during bridge I/O so one slow account cannot block other principals.
 func (m *BindSessionManager) Poll(ctx context.Context, principal, id string) (BindSessionPollResult, error) {
+	principal = strings.TrimSpace(principal)
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	session, err := m.sessionLocked(principal, id)
 	if err != nil {
+		m.mu.Unlock()
 		return BindSessionPollResult{}, err
 	}
-	switch session.status {
-	case "pending":
-		if m.client == nil {
-			return BindSessionPollResult{}, fmt.Errorf("qq bot bridge client is not configured")
+	if session.status != "pending" {
+		result := pollResult(session)
+		m.mu.Unlock()
+		return result, nil
+	}
+	if session.polling {
+		done := session.pollDone
+		m.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return BindSessionPollResult{}, ctx.Err()
 		}
-		callCtx, cancel := context.WithTimeout(ctx, bridgeCallTimeout)
-		state, err := m.client.GetBindSession(callCtx, id)
-		cancel()
-		if err != nil {
-			if isBridgeErrorCode(err, ErrorCodeBindSessionExpired) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		current := m.sessions[id]
+		if current != session || current.principal != principal {
+			return BindSessionPollResult{}, ErrBindSessionExpired
+		}
+		if !m.now().Before(session.expiresAt) {
+			m.removeLocked(id)
+			return BindSessionPollResult{}, ErrBindSessionExpired
+		}
+		return pollResult(session), nil
+	}
+	if m.client == nil {
+		m.mu.Unlock()
+		return BindSessionPollResult{}, fmt.Errorf("qq bot bridge client is not configured")
+	}
+	session.polling = true
+	session.pollDone = make(chan struct{})
+	m.mu.Unlock()
+
+	callCtx, cancel := context.WithTimeout(ctx, bridgeCallTimeout)
+	state, err := m.client.GetBindSession(callCtx, id)
+	cancel()
+	if err != nil {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if isBridgeErrorCode(err, ErrorCodeBindSessionExpired) {
+			if m.sessions[id] == session {
 				m.removeLocked(id)
-				return BindSessionPollResult{}, ErrBindSessionExpired
 			}
-			return BindSessionPollResult{}, err
+			finishPollLocked(session)
+			return BindSessionPollResult{}, ErrBindSessionExpired
 		}
-		switch state.Status {
-		case "pending":
-			if qrURL := strings.TrimSpace(state.QRURL); qrURL != "" {
-				session.qrURL = qrURL
-			}
-			if !state.ExpiresAt.IsZero() && state.ExpiresAt.Before(session.expiresAt) {
-				session.expiresAt = state.ExpiresAt
-			}
-		case "succeeded":
-			appID := strings.TrimSpace(state.AppID)
-			if appID == "" || state.ClientSecret == "" {
-				session.status = "failed"
-				session.errMsg = "qq bot bridge returned invalid binding credentials"
-			} else {
-				session.status = "succeeded"
-				session.appID = appID
-				session.clientSecret = state.ClientSecret
-			}
-		case "failed":
+		finishPollLocked(session)
+		return BindSessionPollResult{}, err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sessions[id] != session || session.principal != principal || !m.now().Before(session.expiresAt) {
+		if m.sessions[id] == session {
+			m.removeLocked(id)
+		}
+		finishPollLocked(session)
+		return BindSessionPollResult{}, ErrBindSessionExpired
+	}
+	var stateErr error
+	switch state.Status {
+	case "pending":
+		if qrURL := strings.TrimSpace(state.QRURL); qrURL != "" && qrURL != session.qrURL {
+			session.qrURL = qrURL
+			session.qrRevision++
+		}
+		if !state.ExpiresAt.IsZero() && state.ExpiresAt.Before(session.expiresAt) {
+			session.expiresAt = state.ExpiresAt
+		}
+	case "succeeded":
+		appID := strings.TrimSpace(state.AppID)
+		if appID == "" || state.ClientSecret == "" {
 			session.status = "failed"
-			session.errMsg = sanitizeText(state.Error)
-			if session.errMsg == "" {
-				session.errMsg = "qq bot QR binding failed"
-			}
-		default:
-			return BindSessionPollResult{}, fmt.Errorf("qq bot bridge returned unknown bind status %q", state.Status)
+			session.errMsg = "qq bot bridge returned invalid binding credentials"
+		} else {
+			session.status = "succeeded"
+			session.appID = appID
+			session.clientSecret = state.ClientSecret
 		}
 	case "failed":
-		// Return the cached failure until expiry.
+		session.status = "failed"
+		session.errMsg = sanitizeText(state.Error)
+		if session.errMsg == "" {
+			session.errMsg = "qq bot QR binding failed"
+		}
 	default:
-		// succeeded is cached locally; no further bridge call is needed.
+		stateErr = fmt.Errorf("qq bot bridge returned unknown bind status %q", state.Status)
 	}
-	return pollResult(session), nil
+	result := pollResult(session)
+	finishPollLocked(session)
+	return result, stateErr
 }
 
 // QRCode returns the SVG QR code for an active session.
@@ -309,6 +366,17 @@ func (m *BindSessionManager) removeLocked(id string) {
 	}
 }
 
+func finishPollLocked(session *localBindSession) {
+	if !session.polling {
+		return
+	}
+	session.polling = false
+	if session.pollDone != nil {
+		close(session.pollDone)
+		session.pollDone = nil
+	}
+}
+
 func pollResult(session *localBindSession) BindSessionPollResult {
 	switch session.status {
 	case "succeeded":
@@ -316,7 +384,10 @@ func pollResult(session *localBindSession) BindSessionPollResult {
 	case "failed":
 		return BindSessionPollResult{Status: "failed", Error: session.errMsg}
 	default:
-		return BindSessionPollResult{Status: "pending"}
+		return BindSessionPollResult{
+			Status:     "pending",
+			QRRevision: strconv.FormatUint(session.qrRevision, 10),
+		}
 	}
 }
 

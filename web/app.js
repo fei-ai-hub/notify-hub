@@ -3028,6 +3028,11 @@
         editor.bindStatus !== 'pending'
       ) return;
       if (result.status === 'pending') {
+        if (result.qr_svg_url && result.qr_svg_url !== editor.bindQrUrl) {
+          editor.bindQrUrl = result.qr_svg_url;
+          const qrImage = byId('qqbot-bind-qr');
+          if (qrImage) qrImage.src = result.qr_svg_url;
+        }
         scheduleQQBotBindPoll(editor, seq);
         return;
       }

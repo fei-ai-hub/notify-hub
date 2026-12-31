@@ -30,6 +30,7 @@ type httpBindBridge struct {
 	mu         sync.Mutex
 	nextID     int
 	status     string
+	qrURL      string
 	appID      string
 	secret     string
 	gets       int
@@ -51,16 +52,18 @@ func (b *httpBindBridge) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		b.nextID++
 		id := fmt.Sprintf("http-sess-%d", b.nextID)
+		qrURL := "https://q.qq.com/connect?task=" + id
+		b.qrURL = qrURL
 		expires := time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339Nano)
 		b.mu.Unlock()
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id": id, "qr_url": "https://q.qq.com/connect?task=" + id, "expires_at": expires,
+			"id": id, "qr_url": qrURL, "expires_at": expires,
 		})
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, prefix+"/"):
 		b.mu.Lock()
 		b.gets++
-		status, appID, secret := b.status, b.appID, b.secret
+		status, qrURL, appID, secret := b.status, b.qrURL, b.appID, b.secret
 		b.mu.Unlock()
 		if status == "expired" {
 			w.WriteHeader(http.StatusNotFound)
@@ -69,7 +72,10 @@ func (b *httpBindBridge) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		payload := map[string]any{"status": status}
 		if status == "pending" {
-			payload["qr_url"] = "https://q.qq.com/connect?task=pending"
+			if qrURL == "" {
+				qrURL = "https://q.qq.com/connect?task=pending"
+			}
+			payload["qr_url"] = qrURL
 			payload["expires_at"] = time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339Nano)
 		}
 		if status == "succeeded" {
@@ -132,9 +138,10 @@ type bindSessionCreateView struct {
 }
 
 type bindSessionPollView struct {
-	Status string `json:"status"`
-	AppID  string `json:"app_id"`
-	Error  string `json:"error"`
+	Status   string `json:"status"`
+	AppID    string `json:"app_id"`
+	Error    string `json:"error"`
+	QRSVGURL string `json:"qr_svg_url"`
 }
 
 func TestQQBotBindSessionAdminAPIFlow(t *testing.T) {
@@ -162,8 +169,22 @@ func TestQQBotBindSessionAdminAPIFlow(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("poll pending bind session = %d %s", resp.StatusCode, data)
 	}
-	if poll := decode[bindSessionPollView](t, data); poll.Status != "pending" || poll.AppID != "" {
+	pendingPoll := decode[bindSessionPollView](t, data)
+	if pendingPoll.Status != "pending" || pendingPoll.AppID != "" ||
+		pendingPoll.QRSVGURL != "/api/v1/qqbot/bind-sessions/"+created.ID+"/qr?v=1" {
 		t.Fatalf("pending poll = %s", data)
+	}
+	bridge.mu.Lock()
+	bridge.qrURL = "https://q.qq.com/connect?task=rotated"
+	bridge.mu.Unlock()
+	resp, data = api.do(http.MethodGet, "/api/v1/qqbot/bind-sessions/"+created.ID, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("poll rotated bind session = %d %s", resp.StatusCode, data)
+	}
+	rotatedPoll := decode[bindSessionPollView](t, data)
+	if rotatedPoll.Status != "pending" ||
+		rotatedPoll.QRSVGURL != "/api/v1/qqbot/bind-sessions/"+created.ID+"/qr?v=2" {
+		t.Fatalf("rotated poll = %s", data)
 	}
 
 	resp, data = api.do(http.MethodGet, created.QRSVGURL, nil)
