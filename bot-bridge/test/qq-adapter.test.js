@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createQQAdapter } from "../src/adapters/qq/adapter.js";
+import { mapQQSendError } from "../src/adapters/qq/errors.js";
 import { AccountRegistry } from "../src/accounts.js";
 import { startMockQQPlatform } from "./helpers/mock-qq-platform.js";
 
@@ -140,7 +141,7 @@ test("QQ adapter maps platform errors and redacts secret, token, text and target
   }
 });
 
-test("QQ adapter maps slow sends to timeout using the caller budget", async () => {
+test("QQ adapter maps slow sends to timeout and actually aborts the SDK request", async () => {
   const mock = await startMockQQPlatform();
   const adapter = createAdapter(mock);
   try {
@@ -149,6 +150,7 @@ test("QQ adapter maps slow sends to timeout using the caller budget", async () =
     await adapter.waitReady({ deadline: Date.now() + 3000 });
     mock.sendHandler = async (_req, res) => {
       await new Promise((resolve) => setTimeout(resolve, 300));
+      if (res.destroyed) return;
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ id: "late" }));
     };
@@ -159,15 +161,58 @@ test("QQ adapter maps slow sends to timeout using the caller budget", async () =
           targetType: "c2c",
           targetId: "user-openid",
           text: "slow body",
-          timeoutMs: 50,
+          timeoutMs: 80,
         }),
       (err) => err?.name === "TimeoutError" || err?.kind === "timeout",
     );
     assert.ok(Date.now() - startedAt < 250);
+    await waitFor(() => mock.state.abortedRequests >= 1, 500, "SDK request abort");
   } finally {
     await adapter.stop();
     await mock.close();
   }
+});
+
+test("QQ adapter encodes target id path segments and prevents path injection", async () => {
+  const mock = await startMockQQPlatform();
+  const adapter = createAdapter(mock);
+  try {
+    const startPromise = adapter.start();
+    startPromise.catch(() => {});
+    await adapter.waitReady({ deadline: Date.now() + 3000 });
+    const malicious = "group/../?x#y%";
+    await adapter.send({
+      targetType: "group",
+      targetId: malicious,
+      text: "safe body",
+      timeoutMs: 2000,
+    });
+    assert.equal(mock.state.sendRequests.length, 1);
+    const record = mock.state.sendRequests[0];
+    assert.equal(record.kind, "groups");
+    assert.equal(record.targetId, malicious);
+    assert.ok(record.path.includes("%2F"), `slash not encoded: ${record.path}`);
+    assert.ok(record.path.includes("%2E%2E"), `dot segment not encoded: ${record.path}`);
+    assert.ok(record.path.includes("%3F"), `query not encoded: ${record.path}`);
+    assert.ok(record.path.includes("%23"), `fragment fragment not encoded: ${record.path}`);
+    assert.ok(!record.path.includes("?x"), `query leaked into path: ${record.path}`);
+  } finally {
+    await adapter.stop();
+    await mock.close();
+  }
+});
+
+test("QQ adapter maps SDK HTTP client timeout ApiErrors to timeout errors", () => {
+  const error = mapQQSendError(
+    {
+      name: "ApiError",
+      httpStatus: 0,
+      message: "Request timeout [/v2/groups/gid/messages]: exceeded 35000ms",
+    },
+    { secret: APP_SECRET, text: "body", targetId: "gid" },
+  );
+  assert.equal(error.name, "TimeoutError");
+  assert.equal(error.kind, "timeout");
 });
 
 test("QQ adapter records sanitized disconnected status on startup failure", async () => {

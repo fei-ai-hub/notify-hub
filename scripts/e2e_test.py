@@ -3200,6 +3200,78 @@ class Suite:
             f"{status} {body}",
         )
 
+        # Simulate bot-bridge restart: in-memory accounts are lost, then an
+        # account mutation triggers reconciliation and both connections recover
+        # without relying on a send to repair state.
+        restart_result = subprocess.run(
+            ["docker", "restart", "bot-bridge-e2e"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.check(
+            "重启 bot-bridge 容器",
+            restart_result.returncode == 0,
+            f"rc={restart_result.returncode} err={restart_result.stderr!r}",
+        )
+        bridge_ready = self.wait_for(
+            "bot-bridge health after restart",
+            lambda: subprocess.run(
+                [
+                    "docker",
+                    "exec",
+                    "notify-hub-e2e",
+                    "wget",
+                    "-qO-",
+                    "http://bot-bridge:8080/healthz",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            ).returncode
+            == 0,
+            timeout=15,
+        )
+        self.check("重启后 bot-bridge 健康检查恢复", bridge_ready, "healthz timeout")
+        status, _, body = self.client.request(
+            "PATCH",
+            f"/api/v1/qqbot-accounts/{qq_account_id}",
+            {"name": f"{qq_account_name}-restarted"},
+        )
+        self.check(
+            "重启后更新账号触发同步对账",
+            status == 200 and body.get("client_secret") == "***",
+            f"{status} {body}",
+        )
+        reconnected = self.wait_for(
+            "QQ accounts reconnect after bridge restart",
+            lambda: qq_state.snapshot()["active_ws"] >= 2,
+            timeout=15,
+        )
+        self.check(
+            "bot-bridge 重启后账号对账自动重建全部连接",
+            reconnected,
+            str(qq_state.snapshot()["active_ws"]),
+        )
+        sends_before_reconnect = len(qq_state.snapshot()["send_requests"])
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/notifications",
+            {
+                "title": f"QQ 重连-{self.suffix}",
+                "content": qq_content,
+                "severity": "info",
+                "channels": [qq_channel_id],
+            },
+        )
+        self.check(
+            "bot-bridge 重启并重新对账后可继续投递",
+            status == 201
+            and body.get("status") == "success"
+            and len(qq_state.snapshot()["send_requests"]) == sends_before_reconnect + 1,
+            f"{status} {body}",
+        )
+
         before_release_ws = qq_state.snapshot()["active_ws"]
         status, _, _ = self.client.request(
             "DELETE", f"/api/v1/channels/{qq_channel_id}"

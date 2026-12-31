@@ -36,7 +36,7 @@ type Syncer struct {
 	interval time.Duration
 	trigger  chan struct{}
 
-	opMu          sync.Mutex
+	stateMu       sync.Mutex
 	applied       map[string]string
 	pendingDelete map[string]struct{}
 }
@@ -97,15 +97,11 @@ func (s *Syncer) reconcileAndLog(ctx context.Context) {
 	}
 }
 
-// Reconcile synchronizes all accounts referenced by qq_bot channels (including
-// disabled channels) and deletes connections whose last reference was removed.
+// Reconcile idempotently re-synchronizes all accounts referenced by qq_bot
+// channels (including disabled channels) and deletes connections whose last
+// reference was removed. Desired accounts are always re-PUT so a restarted
+// bot-bridge can recover even when notify-hub's credentials did not change.
 func (s *Syncer) Reconcile(ctx context.Context) error {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
-	return s.reconcileLocked(ctx)
-}
-
-func (s *Syncer) reconcileLocked(ctx context.Context) error {
 	channels, err := s.store.ListChannels(ctx)
 	if err != nil {
 		return fmt.Errorf("list channels for qq bot sync: %w", err)
@@ -129,6 +125,10 @@ func (s *Syncer) reconcileLocked(ctx context.Context) error {
 
 	var errs []error
 	for _, key := range sortedDesiredKeys(desired) {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
 		target := desired[key]
 		account, err := s.store.GetQQBotAccount(ctx, target.accountID)
 		if err != nil {
@@ -140,12 +140,7 @@ func (s *Syncer) reconcileLocked(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("load qq bot account %q: %s", target.accountID, message))
 			continue
 		}
-		fingerprint := accountFingerprint(account.AppID, account.ClientSecret)
-		if s.applied[key] == fingerprint {
-			delete(s.pendingDelete, key)
-			continue
-		}
-		if err := s.putAccountLocked(ctx, key, target.sandbox, account); err != nil {
+		if err := s.putAccount(ctx, key, target.sandbox, account); err != nil {
 			message := sanitizeText(err.Error(), account.ClientSecret)
 			s.logger.Warn("sync qq bot account failed",
 				"account_id", target.accountID,
@@ -154,19 +149,30 @@ func (s *Syncer) reconcileLocked(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("sync qq bot account %q: %s", target.accountID, message))
 			continue
 		}
-		s.applied[key] = fingerprint
+		s.stateMu.Lock()
+		s.applied[key] = accountFingerprint(account.AppID, account.ClientSecret)
 		delete(s.pendingDelete, key)
+		s.stateMu.Unlock()
 	}
 
+	s.stateMu.Lock()
+	for key := range s.pendingDelete {
+		if _, stillDesired := desired[key]; stillDesired {
+			delete(s.pendingDelete, key)
+		}
+	}
 	for key := range s.applied {
 		if _, stillDesired := desired[key]; !stillDesired {
 			s.pendingDelete[key] = struct{}{}
 		}
 	}
-	for _, key := range sortedStringSet(s.pendingDelete) {
-		if _, stillDesired := desired[key]; stillDesired {
-			delete(s.pendingDelete, key)
-			continue
+	deleteKeys := sortedStringSet(s.pendingDelete)
+	s.stateMu.Unlock()
+
+	for _, key := range deleteKeys {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
 		}
 		callCtx, cancel := context.WithTimeout(ctx, bridgeCallTimeout)
 		err := s.client.DeleteAccount(callCtx, key)
@@ -177,31 +183,34 @@ func (s *Syncer) reconcileLocked(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("delete qq bot account %q: %s", key, message))
 			continue
 		}
+		s.stateMu.Lock()
 		delete(s.applied, key)
 		delete(s.pendingDelete, key)
+		s.stateMu.Unlock()
 	}
 	return errors.Join(errs...)
 }
 
 // SyncAccount synchronizes one account+sandbox pair. It is used by the sender
 // for a single resync-and-retry when bot-bridge reports account_unavailable.
+// It never waits on a global reconciliation lock and honors ctx cancellation.
 func (s *Syncer) SyncAccount(ctx context.Context, accountID string, sandbox bool) error {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
 	account, err := s.store.GetQQBotAccount(ctx, accountID)
 	if err != nil {
 		return fmt.Errorf("load qq bot account %q: %s", accountID, sanitizeText(err.Error()))
 	}
 	key := AccountKey(accountID, sandbox)
-	if err := s.putAccountLocked(ctx, key, sandbox, account); err != nil {
+	if err := s.putAccount(ctx, key, sandbox, account); err != nil {
 		return fmt.Errorf("sync qq bot account %q: %s", accountID, sanitizeText(err.Error(), account.ClientSecret))
 	}
+	s.stateMu.Lock()
 	s.applied[key] = accountFingerprint(account.AppID, account.ClientSecret)
 	delete(s.pendingDelete, key)
+	s.stateMu.Unlock()
 	return nil
 }
 
-func (s *Syncer) putAccountLocked(ctx context.Context, key string, sandbox bool, account *model.QQBotAccount) error {
+func (s *Syncer) putAccount(ctx context.Context, key string, sandbox bool, account *model.QQBotAccount) error {
 	callCtx, cancel := context.WithTimeout(ctx, bridgeCallTimeout)
 	defer cancel()
 	return s.client.PutAccount(callCtx, key, AccountCredentials{

@@ -11,7 +11,10 @@ const (
 	maxResponseBytes = 64 * 1024
 )
 
-var credentialPattern = regexp.MustCompile(`(?i)(access[_-]?token|client[_-]?secret|app[_-]?secret|authorization)(["'\s:=]+)[^\s",}]+`)
+var (
+	credentialPattern    = regexp.MustCompile(`(?i)(access[_-]?token|refresh[_-]?token|token|client[_-]?secret|app[_-]?secret)(\s+is\s+|["'\s:=]+)[^\s",}]+`)
+	authorizationPattern = regexp.MustCompile(`(?i)(authorization["'\s:=]+)(?:[a-z]+\s+)?[^\s",}]+`)
+)
 
 // sanitizeText removes known secret values, masks credential-looking tokens,
 // and enforces the 512-byte error summary bound.
@@ -24,6 +27,7 @@ func sanitizeText(value string, secrets ...string) string {
 		message = strings.ReplaceAll(message, secret, "***")
 	}
 	message = credentialPattern.ReplaceAllString(message, "$1$2***")
+	message = authorizationPattern.ReplaceAllString(message, "$1***")
 	if len(message) <= maxErrorBytes {
 		return message
 	}

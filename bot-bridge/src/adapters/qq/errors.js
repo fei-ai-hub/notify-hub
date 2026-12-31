@@ -13,10 +13,17 @@ function isTimeoutLike(error) {
   );
 }
 
+export function encodeQQTargetId(targetId) {
+  return encodeURIComponent(String(targetId)).replace(/\./g, "%2E");
+}
+
 function messageSecrets(secret, text = "", targetId = "") {
   const secrets = [];
   if (secret) secrets.push(secret);
-  if (targetId) secrets.push(targetId);
+  if (targetId) {
+    secrets.push(targetId);
+    secrets.push(encodeQQTargetId(targetId));
+  }
   if (text) {
     secrets.push(text);
     for (const line of String(text).split(/\r?\n/)) {
@@ -38,7 +45,11 @@ export function mapQQStartError(error, { secret } = {}) {
 
 export function mapQQSendError(error, { secret, text, targetId } = {}) {
   const secrets = messageSecrets(secret, text, targetId);
-  if (isTimeoutLike(error)) {
+  const isApiTimeout =
+    error?.name === "ApiError" &&
+    error?.httpStatus === 0 &&
+    /timeout/i.test(String(error?.message || ""));
+  if (isTimeoutLike(error) || isApiTimeout) {
     return new TimeoutError("qq bot send timed out");
   }
   if (error instanceof PlatformError) {

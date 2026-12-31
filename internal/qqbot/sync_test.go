@@ -281,6 +281,88 @@ func TestSyncerReconcileRetriesFailedPutAndDelete(t *testing.T) {
 	recorder.mu.Unlock()
 }
 
+func TestSyncerReconcileReputsAccountsAfterBridgeRestart(t *testing.T) {
+	st := newSyncStore(t)
+	ctx := t.Context()
+	seedSyncAccount(t, st, "acct-a", "a", "1000000001", "secret-a")
+	seedSyncChannel(t, st, "ch-prod", "prod", "acct-a", false, true)
+	recorder := newBridgeRecorder()
+	server := httptest.NewServer(recorder.handler(t))
+	defer server.Close()
+	client, _ := NewClient(server.URL)
+	syncer := NewSyncer(st, client, slog.New(slog.NewTextHandler(io.Discard, nil)), time.Hour)
+
+	if err := syncer.Reconcile(ctx); err != nil {
+		t.Fatalf("initial Reconcile() error = %v", err)
+	}
+	// Simulate bot-bridge restart losing all in-memory accounts.
+	recorder.mu.Lock()
+	recorder.putAttempts = make(map[string]int)
+	recorder.putSuccess = make(map[string]int)
+	recorder.deleteAttempts = make(map[string]int)
+	recorder.deleteSuccess = make(map[string]int)
+	recorder.lastBodies = make(map[string]map[string]any)
+	recorder.mu.Unlock()
+
+	if err := syncer.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile(after bridge restart) error = %v", err)
+	}
+	recorder.mu.Lock()
+	restartedPuts := recorder.putSuccess["acct-a:false"]
+	recorder.mu.Unlock()
+	if restartedPuts != 1 {
+		t.Fatalf("reconcile after bridge restart PUT count = %d, want 1", restartedPuts)
+	}
+}
+
+func TestSyncerSyncAccountHonorsCancellationDuringSlowReconcile(t *testing.T) {
+	st := newSyncStore(t)
+	seedSyncAccount(t, st, "acct-a", "a", "1000000001", "secret-a")
+	seedSyncChannel(t, st, "ch-prod", "prod", "acct-a", false, true)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(started) })
+		<-release
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	client, _ := NewClient(server.URL)
+	syncer := NewSyncer(st, client, slog.New(slog.NewTextHandler(io.Discard, nil)), time.Hour)
+
+	reconcileDone := make(chan error, 1)
+	go func() { reconcileDone <- syncer.Reconcile(context.Background()) }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("Reconcile did not start PUT")
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	syncDone := make(chan error, 1)
+	go func() { syncDone <- syncer.SyncAccount(canceledCtx, "acct-a", true) }()
+	select {
+	case err := <-syncDone:
+		if err == nil {
+			close(release)
+			t.Fatal("SyncAccount with canceled context returned nil")
+		}
+	case <-time.After(300 * time.Millisecond):
+		close(release)
+		t.Fatal("SyncAccount blocked behind Reconcile instead of honoring context cancellation")
+	}
+	close(release)
+	select {
+	case <-reconcileDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Reconcile did not finish after release")
+	}
+}
+
 func TestSyncerSyncAccountAndTriggerDoesNotBlock(t *testing.T) {
 	st := newSyncStore(t)
 	ctx := t.Context()

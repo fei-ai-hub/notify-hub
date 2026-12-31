@@ -26,6 +26,7 @@ export async function startMockQQPlatform() {
     gatewayRequests: [],
     identifyPayloads: [],
     sendRequests: [],
+    abortedRequests: 0,
     wsConnections: 0,
     openSockets: new Set(),
     hitPaths: [],
@@ -95,6 +96,9 @@ export async function startMockQQPlatform() {
           body,
         };
         state.sendRequests.push(record);
+        res.on("close", () => {
+          if (!res.writableEnded) state.abortedRequests += 1;
+        });
         if (mock.sendHandler) {
           await mock.sendHandler(req, res, record);
           return;
