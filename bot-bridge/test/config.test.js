@@ -8,8 +8,8 @@ test("loadConfig applies defaults", () => {
   assert.equal(config.port, 8080);
   assert.equal(config.maxConcurrentSendsPerAccount, 4);
   assert.equal(config.logLevel, "info");
-  assert.equal(config.apiBaseUrl, "https://api.bot.qq.com");
-  assert.equal(config.tokenBaseUrl, "https://api.bot.qq.com");
+  assert.equal(config.apiBaseUrl, "https://api.sgroup.qq.com");
+  assert.equal(config.tokenBaseUrl, "https://bots.qq.com");
 });
 
 test("loadConfig reads valid overrides", () => {
