@@ -76,11 +76,12 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 
 | 状态码 | 场景 |
 | --- | --- |
-| `400` | 参数、查询条件或渠道/路由配置校验失败；创建发送密钥缺少/不存在 `application_id`、`route_id` 不属于应用或所属应用已停用；发送密钥请求包含 `channels`；QQ 机器人账号字段非法或在 `PATCH` 中出现 `app_id`；`qq_bot` 渠道引用不存在账号或配置字段非法；导出 `format` 非法 |
+| `400` | 参数、查询条件或渠道/路由配置校验失败；创建发送密钥缺少/不存在 `application_id`、`route_id` 不属于应用或所属应用已停用；发送密钥请求包含 `channels`；QQ 机器人账号字段非法或在 `PATCH` 中出现 `app_id`；使用 `bind_session_id` 创建/更新账号时会话过期/已消费（`bind_session_expired`）或未完成（`invalid_request`）；`qq_bot` 渠道引用不存在账号或配置字段非法；导出 `format` 非法 |
 | `401` | API Key/登录凭据缺失或错误、密钥已过期或已删除、发送密钥所属应用已停用、会话无效 |
 | `403` | 发送密钥访问了仅管理员可用的接口、管理员密钥/会话调用 `GET /send/context`（`forbidden`）、发送通知时路由未绑定（`route_not_configured`）/不存在或不属所属应用（`route_unavailable`）/已禁用（`route_disabled`）、会话需要先改密或 CSRF token 无效 |
 | `404` | 资源不存在；应用不存在返回 `application_not_found`；路由不存在返回 `route_not_found`；发送密钥不存在返回 `send_key_not_found`；QQ 机器人账号不存在返回 `qq_bot_account_not_found`；通知不存在返回 `not_found` |
-| `409` | 应用/路由/渠道/发信配置/发送密钥/管理员密钥/QQ 机器人账号名称或唯一约束冲突、发信配置仍被渠道引用（`sender_in_use`）、QQ 机器人账号仍被 `qq_bot` 渠道引用（`qq_bot_account_in_use`）、渠道仍被任务路由绑定（`channel_in_use`）、`Idempotency-Key` 被用于不同的请求内容，或手动重试/删除遇到 `notification_processing` / `no_failed_deliveries`；保留的扫码绑定错误码为 `qq_bot_account_app_id_mismatch`（P1 未启用） |
+| `409` | 应用/路由/渠道/发信配置/发送密钥/管理员密钥/QQ 机器人账号名称或唯一约束冲突、发信配置仍被渠道引用（`sender_in_use`）、QQ 机器人账号仍被 `qq_bot` 渠道引用（`qq_bot_account_in_use`）、扫码更新已有账号时 AppID 不一致（`qq_bot_account_app_id_mismatch`）、渠道仍被任务路由绑定（`channel_in_use`）、`Idempotency-Key` 被用于不同的请求内容，或手动重试/删除遇到 `notification_processing` / `no_failed_deliveries` |
+| `503` | QQ 机器人内部桥不可用（`qq_bot_bridge_unavailable`，如网络失败、账号未加载或桥内部服务不可达） |
 | `413` | 请求体过大 |
 | `429` | 超过请求速率限制，或同一 IP 的鉴权失败次数过多 |
 | `500` | 服务内部错误 |
@@ -498,10 +499,47 @@ QQ 官方机器人凭证作为共享账号单独管理，仅管理员密钥/管�
 }
 ```
 
-- `client_secret` 为只写敏感字段：请求创建时必填，响应/列表/详情恒为 `***`，日志、错误和投递快照不包含明文或摘要；数据库使用 `NOTIFY_SECRET_KEY` 以 AES-256-GCM 加密。
-- `name` 去除首尾空白后 1-100 个 Unicode 字符且全局唯一；`app_id` 去除首尾空白后 1-64 位数字且全局唯一，创建后不可修改；`client_secret` 去除首尾空白后 1-256 个 Unicode 字符且禁止控制字符，创建时 `***` 无效。
-- `PATCH` 可部分更新 `name`/`client_secret`；省略 `client_secret` 或传 `***` 保留旧值，传入新值则替换；请求出现 `app_id` 字段（即使值与原来相同或 `null`）返回 `400`。
+- `client_secret` 为只写敏感字段：手动创建时必填；扫码创建/更新时由 `bind_session_id` 提供，不在请求/响应中出现。响应/列表/详情恒为 `***`，日志、错误和投递快照不包含明文或摘要；数据库使用 `NOTIFY_SECRET_KEY` 以 AES-256-GCM 加密。
+- `name` 去除首尾空白后 1-100 个 Unicode 字符且全局唯一；`app_id` 去除首尾空白后 1-64 位数字且全局唯一，创建后不可修改；`client_secret` 去除首尾空白后 1-256 个 Unicode 字符且禁止控制字符，手动创建时 `***` 无效。
+- 创建/更新支持顶层可选临时字段 `bind_session_id`：会话必须属于当前管理员凭据且已扫码成功，服务端一次性消费后立即销毁（保存失败也会销毁，不能复用）；与显式 `client_secret` 同时提供返回 `400 invalid_request`；创建时显式 `app_id` 与扫码结果不一致返回 `400`；更新已有账号时扫码 AppID 与原账号不一致返回 `409 qq_bot_account_app_id_mismatch`；会话过期/已消费返回 `400 bind_session_expired`，未完成/失败返回 `400 invalid_request`。`bind_session_id` 不落库、不出现在响应中。
+- `PATCH` 可部分更新 `name`/`client_secret`/`bind_session_id`；省略 `client_secret` 或传 `***` 保留旧值，传入新值则替换；请求出现 `app_id` 字段（即使值与原来相同或 `null`）返回 `400`。
 - 删除仍被任一 `qq_bot` 渠道引用的账号返回 `409 qq_bot_account_in_use`；先删除或改绑相关渠道。
+
+### `POST /qqbot/bind-sessions`
+
+仅管理员可用；创建管理员凭据专属的内存扫码绑定会话（TTL 5 分钟，每 principal 最多 3 个待处理会话，超出时取消最旧会话；全桥最多 64 个活跃会话，超出返回 `503 bridge_busy`）。返回 `201`：
+
+```json
+{"id": "<session-id>", "qr_svg_url": "/api/v1/qqbot/bind-sessions/<session-id>/qr", "expires_at": "2026-12-31T12:05:00Z"}
+```
+
+浏览器不直接访问 bot-bridge；响应不包含 `client_secret`。notify-hub 重启或崩溃会使所有未消费会话失效。
+
+### `GET /qqbot/bind-sessions/{id}`
+
+轮询会话状态，仅会话所属管理员凭据可访问；返回 `{"status":"pending"}`、`{"status":"succeeded","app_id":"..."}` 或 `{"status":"failed","error":"..."}`，**永不返回** `client_secret`。不存在/已过期/已取消/已消费/属于其他管理员凭据返回 `404 bind_session_expired`。扫码成功后 bot-bridge 仅一次性返回凭证，notify-hub 只在内存缓存并在保存账号时消费。
+
+### `GET /qqbot/bind-sessions/{id}/qr`
+
+返回管理员鉴权的同源二维码图片（`image/svg+xml`，`Cache-Control: no-store`）；会话不存在/过期/其他凭据返回 `404 bind_session_expired`。
+
+### `DELETE /qqbot/bind-sessions/{id}`
+
+取消并清理所属管理员凭据的绑定会话，调用 bot-bridge 停止 connector；成功返回 `204`，不存在/过期/其他凭据返回 `404 bind_session_expired`。
+
+### `GET /channels/{id}/qqbot-targets`
+
+仅管理员可用且仅适用于 `qq_bot` 渠道（其他渠道类型返回 `400 invalid_request`）；按该渠道 `account_id` + `sandbox` 查询 bot-bridge 最近捕获的目标 openid 候选：
+
+```json
+{"groups":[{"id":"<group_openid>","last_seen_at":"2026-12-31T12:00:00Z"}],"c2c":[{"id":"<user_openid>","last_seen_at":"2026-12-31T12:01:00Z"}]}
+```
+
+无数据时返回空数组（不是错误）。bot-bridge 只在内存保存最近 10 分钟、每类最多 10 个目标，不保存消息正文；群事件中的 `member_openid` 不会作为单聊目标。用户需先在群内 `@机器人` 或私聊机器人发送消息后再刷新。bot-bridge 不可达或账号未加载返回 `503 qq_bot_bridge_unavailable`。
+
+### `GET /channels/{id}/qqbot-status`
+
+仅管理员可用且仅适用于 `qq_bot` 渠道；按渠道 `account_id` + `sandbox` 返回脱敏连接状态 `{"account_key":"...","state":"connected|connecting|disconnected","last_error":"..."}`（`last_error` 省略表示无错误，已脱敏并限制长度），不包含任何凭证。渠道不存在返回 `404`，非 `qq_bot` 返回 `400 invalid_request`，桥不可达返回 `503 qq_bot_bridge_unavailable`。
 
 ### `GET /qqbot-accounts`
 
@@ -513,13 +551,13 @@ QQ 官方机器人凭证作为共享账号单独管理，仅管理员密钥/管�
 
 ### `POST /qqbot-accounts`
 
-创建账号，请求体：
+手动创建账号，请求体：
 
 ```json
 {"name": "ops-bot", "app_id": "1000000001", "client_secret": "qq-app-secret-example"}
 ```
 
-成功返回 `201 Created`、`Location: /api/v1/qqbot-accounts/{id}` 和脱敏账号对象；未知字段返回 `400`；名称或 `app_id` 冲突返回 `409 conflict`。
+扫码创建时改为顶层传 `{"name":"ops-bot","bind_session_id":"<session-id>"}`（不要同时传 `client_secret`；显式 `app_id` 若与扫码结果不一致返回 `400`）。成功返回 `201 Created`、`Location: /api/v1/qqbot-accounts/{id}` 和脱敏账号对象；未知字段返回 `400`；名称或 `app_id` 冲突返回 `409 conflict`；扫码会话过期/已消费返回 `400 bind_session_expired`，未完成返回 `400 invalid_request`。
 
 ### `GET /qqbot-accounts/{id}`
 
@@ -527,13 +565,13 @@ QQ 官方机器人凭证作为共享账号单独管理，仅管理员密钥/管�
 
 ### `PATCH /qqbot-accounts/{id}`
 
-部分更新 `name`/`client_secret`，示例：
+部分更新 `name`/`client_secret`，或通过 `bind_session_id` 替换为扫码凭证（不能与 `client_secret` 同时提供，扫码 AppID 必须与原账号一致否则返回 `409 qq_bot_account_app_id_mismatch`），示例：
 
 ```json
 {"name": "ops-bot-renamed", "client_secret": "***"}
 ```
 
-成功返回更新后的脱敏账号对象；未知字段、非法字段或任何 `app_id` 字段返回 `400`；不存在返回 `404 qq_bot_account_not_found`。
+成功返回更新后的脱敏账号对象；未知字段、非法字段或任何 `app_id` 字段返回 `400`；不存在返回 `404 qq_bot_account_not_found`；使用 `bind_session_id` 时会话过期/已消费返回 `400 bind_session_expired`。
 
 ### `DELETE /qqbot-accounts/{id}`
 
