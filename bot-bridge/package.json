@@ -12,5 +12,8 @@
   },
   "dependencies": {
     "@tencent-connect/qqbot-nodejs": "1.1.0"
+  },
+  "devDependencies": {
+    "ws": "8.23.4"
   }
 }

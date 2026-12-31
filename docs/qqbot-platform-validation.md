@@ -8,7 +8,7 @@
 - Node.js：`22.24.0`（Docker 镜像固定为 `node:22.24.0-alpine3.24`）
 - SDK：`@tencent-connect/qqbot-nodejs@1.1.0`（MIT，`node >= 20`）
 - 连接方式：WebSocket Gateway，仅订阅 `GROUP_AND_C2C`（`1 << 25`）
-- API / token 基础地址：SDK 默认 `https://api.bot.qq.com`（`baseUrl` / `tokenBaseUrl` 未覆盖）
+- API / token 基础地址：SDK 1.1.0 实际默认值为 `https://api.sgroup.qq.com`（API/网关）和 `https://bots.qq.com`（token）；验证使用这些默认值（`baseUrl` / `tokenBaseUrl` 未覆盖）
 
 ## 验证结果
 

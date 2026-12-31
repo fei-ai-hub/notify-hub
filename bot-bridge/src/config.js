@@ -1,7 +1,7 @@
 const DEFAULT_PORT = 8080;
 const DEFAULT_MAX_CONCURRENT = 4;
-const DEFAULT_QQ_API_BASE_URL = "https://api.bot.qq.com";
-const DEFAULT_QQ_TOKEN_BASE_URL = "https://api.bot.qq.com";
+const DEFAULT_QQ_API_BASE_URL = "https://api.sgroup.qq.com";
+const DEFAULT_QQ_TOKEN_BASE_URL = "https://bots.qq.com";
 
 function parseIntEnv(env, name, fallback, min, max) {
   const raw = env[name];
