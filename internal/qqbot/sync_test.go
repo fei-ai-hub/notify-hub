@@ -415,6 +415,72 @@ func TestSyncerSyncAccountHonorsCancellationDuringSlowReconcile(t *testing.T) {
 	}
 }
 
+func TestSyncerReconcileActivatesBoundAccountTemporarily(t *testing.T) {
+	st := newSyncStore(t)
+	ctx := t.Context()
+	seedSyncAccount(t, st, "acct-bound", "bound", "1000000009", "secret-bound")
+	recorder := newBridgeRecorder()
+	server := httptest.NewServer(recorder.handler(t))
+	defer server.Close()
+	client, _ := NewClient(server.URL)
+	syncer := NewSyncer(st, client, slog.New(slog.NewTextHandler(io.Discard, nil)), time.Hour)
+	now := time.Date(2026, 12, 31, 15, 0, 0, 0, time.UTC)
+	syncer.now = func() time.Time { return now }
+
+	// A newly QR-bound account has no channel reference yet, but must connect
+	// so the mobile QQ connect page can observe the bot online.
+	syncer.ActivateBoundAccount("acct-bound")
+	if err := syncer.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile(activation) error = %v", err)
+	}
+	putKeys := keysOf(recorder, recorder.putAttempts)
+	if strings.Join(putKeys, ",") != "acct-bound:false" {
+		t.Fatalf("PUT keys = %v, want acct-bound:false", putKeys)
+	}
+	recorder.mu.Lock()
+	body := recorder.lastBodies["acct-bound:false"]
+	if body["app_id"] != "1000000009" || body["client_secret"] != "secret-bound" || body["sandbox"] != false {
+		t.Fatalf("PUT body = %+v", body)
+	}
+	recorder.mu.Unlock()
+
+	// Still within the activation window: keep the connection and never delete.
+	now = now.Add(boundAccountActivationTTL - time.Second)
+	if err := syncer.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile(within activation) error = %v", err)
+	}
+	if deleteKeys := keysOf(recorder, recorder.deleteAttempts); len(deleteKeys) != 0 {
+		t.Fatalf("unexpected DELETE within activation window: %v", deleteKeys)
+	}
+
+	// After expiry, an unreferenced account is removed from bot-bridge.
+	now = now.Add(2 * time.Second)
+	if err := syncer.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile(after activation expiry) error = %v", err)
+	}
+	deleteKeys := keysOf(recorder, recorder.deleteSuccess)
+	if strings.Join(deleteKeys, ",") != "acct-bound:false" {
+		t.Fatalf("DELETE keys = %v, want acct-bound:false", deleteKeys)
+	}
+
+	recorder.mu.Lock()
+	putsAfterDelete := recorder.putAttempts["acct-bound:false"]
+	deletesAfterDelete := recorder.deleteAttempts["acct-bound:false"]
+	recorder.mu.Unlock()
+	now = now.Add(time.Minute)
+	if err := syncer.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile(after cleanup) error = %v", err)
+	}
+	recorder.mu.Lock()
+	if recorder.putAttempts["acct-bound:false"] != putsAfterDelete ||
+		recorder.deleteAttempts["acct-bound:false"] != deletesAfterDelete {
+		t.Fatalf("expired activation retried: put %d->%d delete %d->%d",
+			putsAfterDelete, recorder.putAttempts["acct-bound:false"],
+			deletesAfterDelete, recorder.deleteAttempts["acct-bound:false"])
+	}
+	recorder.mu.Unlock()
+}
+
 func TestSyncerSyncAccountAndTriggerDoesNotBlock(t *testing.T) {
 	st := newSyncStore(t)
 	ctx := t.Context()

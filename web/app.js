@@ -2041,11 +2041,11 @@
       statusHtml = `
         <div id="qqbot-bind-status" class="qqbot-bind-pending">
           <img id="qqbot-bind-qr" class="qqbot-bind-qr" src="${esc(editor.bindQrUrl)}" alt="QQ 机器人绑定二维码">
-          <p class="hint">请使用手机 QQ 扫描二维码并选择机器人确认授权；二维码会自动刷新。</p>
+          <p class="hint">请使用手机 QQ 扫描二维码并选择机器人确认授权；二维码会自动刷新。扫码成功后请在电脑上点击保存，机器人将短暂上线以完成手机端连接。</p>
         </div>
       `;
     } else if (editor.bindStatus === 'succeeded') {
-      statusHtml = `<div id="qqbot-bind-status" class="notice">扫码绑定成功，已识别 AppID <code>${esc(editor.bindAppId)}</code>；点击保存即可完成账号绑定。</div>`;
+      statusHtml = `<div id="qqbot-bind-status" class="notice">扫码绑定成功，已识别 AppID <code>${esc(editor.bindAppId)}</code>；点击保存即可完成账号绑定，机器人会短暂上线以完成手机端连接。</div>`;
     } else if (editor.bindStatus === 'starting') {
       statusHtml = '<div id="qqbot-bind-status" class="notice">正在生成绑定二维码…</div>';
     } else if (editor.bindStatus === 'expired' || editor.bindStatus === 'failed') {

@@ -136,7 +136,7 @@ networks:
 - `notify-hub` 的 `.env` / `compose.yaml` 只使用固定 `NOTIFY_BOT_BRIDGE_URL=http://bot-bridge:8080`；不要把 `bot-bridge` 加入 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`，也不要在 `qq_bot` 渠道中配置自定义 URL。Caddy/Cloudflare 无需变更，不占用 `172.23.0.1:31790`（既有 Caddy → DSH 入口）或宿主机端口。
 - 专用网络 `notify-hub_default` 中只能存在 `notify-hub` 和 `bot-bridge` 两个容器，不得接入 DSH、tickd 或其他服务。无内部 token 鉴权仅依赖该网络边界；发布端口、增加容器、跨主机或接入其他后端前必须先恢复内部 token 鉴权。重建 notify-hub Compose 网络前先确认网络存在并避免在 bot-bridge 运行时删除；如未来迁移到独立共享 external 网络，需同步更新全部 Compose 和节点手册。
 - 升级迁移 `016_qq_bot_accounts.sql` 只新增账号表，不修改既有表；升级前必须 `docker compose stop notify-hub`，备份数据目录并单独备份 `NOTIFY_SECRET_KEY`。bot-bridge 缺失或账号同步失败不阻塞 notify-hub `/readyz`，恢复后通过异步触发 + 30 秒周期对账自动重新连接。
-- 扫码绑定与目标辅助（P1）：管理台「机器人账号」弹窗点击「扫码绑定机器人」，notify-hub 调 bot-bridge 通过 connector 创建会话（需能出站访问 `q.qq.com`；connector 自身轮询/二维码 URL 不经过 notify-hub 代理）。绑定会话仅在 notify-hub 内存保存，绑定到发起请求的管理员凭据（Web 会话或管理员密钥），默认 TTL 5 分钟、每个管理员凭据最多 3 个待处理会话（超限取消最旧）、bot-bridge 全桥最多 64 个活跃会话；notify-hub 或 bot-bridge 重启/崩溃会使未消费会话失效，需重新扫码。二维码由 notify-hub 同源生成 SVG（`GET /api/v1/qqbot/bind-sessions/{id}/qr`，管理员鉴权、`no-store`），浏览器/日志/错误/响应均不接触 `client_secret`；扫码成功后保存账号时一次性消费临时会话，保存失败也会销毁，不能复用。关闭弹窗/取消会调用 DELETE 清理会话并停止 connector。
+- 扫码绑定与目标辅助（P1）：管理台「机器人账号」弹窗点击「扫码绑定机器人」，notify-hub 调 bot-bridge 通过 connector 创建会话（需能出站访问 `q.qq.com`；connector 自身轮询/二维码 URL 不经过 notify-hub 代理）。绑定会话仅在 notify-hub 内存保存，绑定到发起请求的管理员凭据（Web 会话或管理员密钥），默认 TTL 5 分钟、每个管理员凭据最多 3 个待处理会话（超限取消最旧）、bot-bridge 全桥最多 64 个活跃会话；notify-hub 或 bot-bridge 重启/崩溃会使未消费会话失效，需重新扫码。二维码由 notify-hub 同源生成 SVG（`GET /api/v1/qqbot/bind-sessions/{id}/qr`，管理员鉴权、`no-store`），浏览器/日志/错误/响应均不接触 `client_secret`；扫码成功后保存账号时一次性消费临时会话，保存失败也会销毁，不能复用。关闭弹窗/取消会调用 DELETE 清理会话并停止 connector。手机 QQ 连接页在用户选择机器人并点击「连接」后会等待机器人上线（`online_state=1`）；因此通过 `bind_session_id` 创建/更新并保存账号后，notify-hub 会临时激活该账号的默认（`sandbox=false`）bot-bridge 连接 5 分钟（即使尚无 `qq_bot` 渠道引用），到期仍无引用则自动断开，已被渠道引用则保持连接；手动创建或普通编辑不触发临时激活。
 - 目标 openid 辅助：bot-bridge 从 QQ 消息事件仅提取 `group_openid`/`c2c` `user_openid`（不保存正文、不做回复，不把群成员 `member_openid` 当单聊目标），每账号每类最多最近 10 个、TTL 10 分钟且仅驻内存；渠道编辑弹窗点击「获取最近目标 ID」调用 `GET /api/v1/channels/{id}/qqbot-targets` 选择候选并填入目标，点击「刷新连接状态」调用 `GET /api/v1/channels/{id}/qqbot-status` 展示脱敏状态/最近错误。先在群内 `@机器人` 或私聊机器人发一条消息再刷新；无候选时接口返回空数组，不视为错误。`scripts/mock_qq_bot_bridge.py` 仅用于浏览器 E2E/CI 假桥，不得部署到生产。
 - 宿主 `8080` 可能被其他服务（例如 tickd）使用；不能通过 `ss -ltn | grep 8080` 判断 bot-bridge，应按以下命令验证部署：
 
@@ -158,7 +158,7 @@ ss -ltn | grep -E ':(31790|3179)\b'
 docker inspect bot-bridge --format 'readonly={{.HostConfig.ReadonlyRootfs}} capdrop={{.HostConfig.CapDrop}} user={{.Config.User}}'
 ```
 
-- 功能验收：在管理台创建/测试 QQ 机器人账号（响应/列表只显示 `***`），验证扫码绑定二维码显示、成功保存后账号出现且页面/响应不泄漏 secret、过期/冲突提示和关闭弹窗取消清理；创建 `qq_bot` 群聊/单聊渠道并通过「获取最近目标 ID」选择候选、查看连接状态后发送测试通知、查看投递历史/尝试记录、模拟失败后手动重试；验证删除被引用账号返回 `409 qq_bot_account_in_use`，解除引用后可删除；重启 bot-bridge 后确认账号自动重连并恢复发送；验证数据库迁移保留既有全部数据。
+- 功能验收：在管理台创建/测试 QQ 机器人账号（响应/列表只显示 `***`），验证扫码绑定二维码显示、成功保存后账号出现且页面/响应不泄漏 secret、手机 QQ 连接页保存后自动完成连接（不再停留在「连接中」）、过期/冲突提示和关闭弹窗取消清理；创建 `qq_bot` 群聊/单聊渠道并通过「获取最近目标 ID」选择候选、查看连接状态后发送测试通知、查看投递历史/尝试记录、模拟失败后手动重试；验证删除被引用账号返回 `409 qq_bot_account_in_use`，解除引用后可删除；重启 bot-bridge 后确认账号自动重连并恢复发送；验证数据库迁移保留既有全部数据。
 
 ### 管理员密钥管理
 

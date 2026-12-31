@@ -85,6 +85,12 @@ type QQBotSyncNotifier interface {
 	Trigger()
 }
 
+// QQBotBoundAccountActivator marks a freshly QR-bound account for a short
+// bridge activation so the mobile QQ connect flow can observe the bot online.
+type QQBotBoundAccountActivator interface {
+	ActivateBoundAccount(accountID string)
+}
+
 // Service implements notification and channel use cases.
 type Service struct {
 	store             store.Store
@@ -118,6 +124,12 @@ func (s *Service) SetQQBotBridgeClient(client *qqbot.Client) {
 func (s *Service) notifyQQBotChanged() {
 	if s.qqbotSyncNotifier != nil {
 		s.qqbotSyncNotifier.Trigger()
+	}
+}
+
+func (s *Service) activateQQBotBoundAccount(accountID string) {
+	if activator, ok := s.qqbotSyncNotifier.(QQBotBoundAccountActivator); ok {
+		activator.ActivateBoundAccount(accountID)
 	}
 }
 

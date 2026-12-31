@@ -114,6 +114,44 @@ func startSucceededBindSession(t *testing.T, svc *service.Service, bridge *servi
 	return created.ID
 }
 
+func TestQQBotBindAccountMutationsActivateBoundAccount(t *testing.T) {
+	svc, _, bridge := newQQBotBindService(t)
+	notifier := &recordingQQBotSyncNotifier{}
+	svc.SetQQBotSyncNotifier(notifier)
+	ctx := t.Context()
+
+	bindID := startSucceededBindSession(t, svc, bridge, "1000000001", "scanned-secret-1")
+	created, err := svc.CreateQQBotAccount(ctx, service.QQBotAccountInput{
+		Name: "scanned-account", BindSessionID: bindID, Principal: "session:test",
+	})
+	if err != nil {
+		t.Fatalf("CreateQQBotAccount(bind) error = %v", err)
+	}
+	if len(notifier.activated) != 1 || notifier.activated[0] != created.ID {
+		t.Fatalf("activated after bind create = %v, want [%s]", notifier.activated, created.ID)
+	}
+
+	// Manual account creation does not activate a temporary connection.
+	if _, err := svc.CreateQQBotAccount(ctx, service.QQBotAccountInput{
+		Name: "manual-account", AppID: "1000000002", ClientSecret: "manual-secret",
+	}); err != nil {
+		t.Fatalf("CreateQQBotAccount(manual) error = %v", err)
+	}
+	if len(notifier.activated) != 1 {
+		t.Fatalf("activated after manual create = %v, want only bind account", notifier.activated)
+	}
+
+	updateBindID := startSucceededBindSession(t, svc, bridge, "1000000001", "scanned-secret-2")
+	if _, err := svc.UpdateQQBotAccount(ctx, created.ID, service.QQBotAccountPatch{
+		BindSessionID: &updateBindID, Principal: "session:test",
+	}); err != nil {
+		t.Fatalf("UpdateQQBotAccount(bind) error = %v", err)
+	}
+	if len(notifier.activated) != 2 || notifier.activated[1] != created.ID {
+		t.Fatalf("activated after bind update = %v, want [%s %s]", notifier.activated, created.ID, created.ID)
+	}
+}
+
 func TestQQBotAccountCreateAndUpdateFromBindSession(t *testing.T) {
 	svc, st, bridge := newQQBotBindService(t)
 	ctx := t.Context()

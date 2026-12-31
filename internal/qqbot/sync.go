@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,13 +18,19 @@ import (
 )
 
 const (
-	defaultSyncInterval = 30 * time.Second
-	bridgeCallTimeout   = 10 * time.Second
+	defaultSyncInterval       = 30 * time.Second
+	bridgeCallTimeout         = 10 * time.Second
+	boundAccountActivationTTL = 5 * time.Minute
 )
 
 type desiredAccount struct {
 	accountID string
 	sandbox   bool
+}
+
+type boundAccountActivation struct {
+	accountID string
+	expiresAt time.Time
 }
 
 // Syncer reconciles referenced QQ bot accounts into bot-bridge and removes
@@ -35,11 +42,13 @@ type Syncer struct {
 	logger   *slog.Logger
 	interval time.Duration
 	trigger  chan struct{}
+	now      func() time.Time
 
 	stateMu           sync.Mutex
 	applied           map[string]string
 	pendingDelete     map[string]struct{}
 	pendingDeletesSet bool
+	activations       map[string]boundAccountActivation
 }
 
 // NewSyncer creates a reconciler. A non-positive interval selects 30 seconds.
@@ -56,9 +65,40 @@ func NewSyncer(st store.Store, client *Client, logger *slog.Logger, interval tim
 		logger:        logger,
 		interval:      interval,
 		trigger:       make(chan struct{}, 1),
+		now:           time.Now,
 		applied:       make(map[string]string),
 		pendingDelete: make(map[string]struct{}),
+		activations:   make(map[string]boundAccountActivation),
 	}
+}
+
+// ActivateBoundAccount keeps a newly QR-bound account connected for a short
+// grace period even before any qq_bot channel references it. The mobile QQ
+// connect page waits for the bot to appear online; the regular sync loop
+// disconnects the account after the grace period if it is still unreferenced.
+func (s *Syncer) ActivateBoundAccount(accountID string) {
+	accountID = strings.TrimSpace(accountID)
+	if s == nil || accountID == "" {
+		return
+	}
+	key := AccountKey(accountID, false)
+	now := s.currentTime()
+	s.stateMu.Lock()
+	if s.activations == nil {
+		s.activations = make(map[string]boundAccountActivation)
+	}
+	s.activations[key] = boundAccountActivation{
+		accountID: accountID,
+		expiresAt: now.Add(boundAccountActivationTTL),
+	}
+	s.stateMu.Unlock()
+}
+
+func (s *Syncer) currentTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 // Trigger requests a reconcile without blocking. Multiple pending triggers are
@@ -126,6 +166,18 @@ func (s *Syncer) Reconcile(ctx context.Context) error {
 		key := AccountKey(cfg.AccountID, cfg.Sandbox)
 		desired[key] = desiredAccount{accountID: cfg.AccountID, sandbox: cfg.Sandbox}
 	}
+	now := s.currentTime()
+	s.stateMu.Lock()
+	for key, activation := range s.activations {
+		if !now.Before(activation.expiresAt) {
+			delete(s.activations, key)
+			continue
+		}
+		if _, exists := desired[key]; !exists {
+			desired[key] = desiredAccount{accountID: activation.accountID, sandbox: false}
+		}
+	}
+	s.stateMu.Unlock()
 
 	var errs []error
 	for _, key := range sortedDesiredKeys(desired) {
@@ -136,6 +188,11 @@ func (s *Syncer) Reconcile(ctx context.Context) error {
 		target := desired[key]
 		account, err := s.store.GetQQBotAccount(ctx, target.accountID)
 		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				s.stateMu.Lock()
+				delete(s.activations, key)
+				s.stateMu.Unlock()
+			}
 			message := sanitizeText(err.Error())
 			s.logger.Warn("skip qq bot account during sync",
 				"account_id", target.accountID,

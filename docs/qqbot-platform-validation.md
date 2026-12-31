@@ -35,6 +35,7 @@
 - 2026-12-31 用户/维护者确认已取得许可，允许将该依赖随 `bot-bridge` 镜像分发；因此按计划实施 P1：官方 connector 扫码绑定、最近目标 openid 捕获辅助、连接状态展示，同时保留手动填写 AppID/AppSecret 主路径。
 - P1 自动化验证：Node 单元/集成测试使用假 connector 和 mock QQ 平台覆盖绑定会话、目标捕获与状态；Go 单元/HTTP 测试覆盖内存绑定会话、principal 隔离、二维码 SVG、目标/状态接口；浏览器 E2E 使用 `scripts/mock_qq_bot_bridge.py` 覆盖扫码、过期/冲突提示、取消清理与最近目标填写。
 - 真实 QQ 平台扫码绑定与手机发消息捕获目标 ID 属于部署环境冒烟项；本仓库文档和测试不包含真实 AppID/AppSecret/openid。
+- 手机 QQ 连接页流程：用户扫码选择机器人并点击「连接」后，页面会轮询机器人 `online_state=1`，否则一直显示「连接中....」；notify-hub 对通过 `bind_session_id` 保存的账号临时激活默认（`sandbox=false`）bot-bridge 连接 5 分钟以完成该流程（到期无渠道引用则断开）。部署后需实测：扫码 → 手机点击连接 → 电脑保存账号 → 机器人在数秒内上线且手机进入「已连接服务」。
 
 ## 安全记录
 

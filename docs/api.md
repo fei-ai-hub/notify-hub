@@ -503,6 +503,7 @@ QQ 官方机器人凭证作为共享账号单独管理，仅管理员密钥/管�
 - `name` 去除首尾空白后 1-100 个 Unicode 字符且全局唯一；`app_id` 去除首尾空白后 1-64 位数字且全局唯一，创建后不可修改；`client_secret` 去除首尾空白后 1-256 个 Unicode 字符且禁止控制字符，手动创建时 `***` 无效。
 - 创建/更新支持顶层可选临时字段 `bind_session_id`：会话必须属于当前管理员凭据且已扫码成功，服务端一次性消费后立即销毁（保存失败也会销毁，不能复用）；与显式 `client_secret` 同时提供返回 `400 invalid_request`；创建时显式 `app_id` 与扫码结果不一致返回 `400`；更新已有账号时扫码 AppID 与原账号不一致返回 `409 qq_bot_account_app_id_mismatch`；会话过期/已消费返回 `400 bind_session_expired`，未完成/失败返回 `400 invalid_request`。`bind_session_id` 不落库、不出现在响应中。
 - `PATCH` 可部分更新 `name`/`client_secret`/`bind_session_id`；省略 `client_secret` 或传 `***` 保留旧值，传入新值则替换；请求出现 `app_id` 字段（即使值与原来相同或 `null`）返回 `400`。
+- 通过 `bind_session_id` 创建或更新账号保存成功后，notify-hub 会临时激活该账号的默认（`sandbox=false`）bot-bridge 连接 5 分钟，即使尚无 `qq_bot` 渠道引用；用于让手机 QQ 连接页观察到机器人上线并自动完成连接。5 分钟后若仍未被渠道引用则自动断开；手动创建或未通过扫码更新的账号仍只在被渠道引用后建立连接。
 - 删除仍被任一 `qq_bot` 渠道引用的账号返回 `409 qq_bot_account_in_use`；先删除或改绑相关渠道。
 
 ### `POST /qqbot/bind-sessions`
@@ -517,7 +518,7 @@ QQ 官方机器人凭证作为共享账号单独管理，仅管理员密钥/管�
 
 ### `GET /qqbot/bind-sessions/{id}`
 
-轮询会话状态，仅会话所属管理员凭据可访问；返回 `{"status":"pending","qr_svg_url":"/api/v1/qqbot/bind-sessions/<id>/qr?v=<n>"}`（pending 时带当前二维码版本地址，connector 刷新二维码后版本变化，前端据此更新图片）、`{"status":"succeeded","app_id":"..."}` 或 `{"status":"failed","error":"..."}`，**永不返回** `client_secret`。不存在/已过期/已取消/已消费/属于其他管理员凭据返回 `404 bind_session_expired`。扫码成功后 bot-bridge 仅一次性返回凭证，notify-hub 只在内存缓存并在保存账号时消费。
+轮询会话状态，仅会话所属管理员凭据可访问；返回 `{"status":"pending","qr_svg_url":"/api/v1/qqbot/bind-sessions/<id>/qr?v=<n>"}`（pending 时带当前二维码版本地址，connector 刷新二维码后版本变化，前端据此更新图片）、`{"status":"succeeded","app_id":"..."}` 或 `{"status":"failed","error":"..."}`，**永不返回** `client_secret`。不存在/已过期/已取消/已消费/属于其他管理员凭据返回 `404 bind_session_expired`。扫码成功后 bot-bridge 仅一次性返回凭证，notify-hub 只在内存缓存并在保存账号时消费。保存账号后机器人会临时上线最多 5 分钟以完成手机 QQ 连接页（点击「连接」后等待 `online_state=1` 才会结束「连接中」状态）。
 
 ### `GET /qqbot/bind-sessions/{id}/qr`
 
