@@ -115,6 +115,9 @@ func (s *Service) CreateQQBotAccount(ctx context.Context, in QQBotAccountInput) 
 	if err := s.store.CreateQQBotAccount(ctx, account); err != nil {
 		return nil, fmt.Errorf("create qq bot account: %w", err)
 	}
+	if bindSessionID != "" {
+		s.activateQQBotBoundAccount(account.ID)
+	}
 	s.notifyQQBotChanged()
 	return account, nil
 }
@@ -180,6 +183,9 @@ func (s *Service) UpdateQQBotAccount(ctx context.Context, id string, patch QQBot
 			return nil, ErrQQBotAccountNotFound
 		}
 		return nil, fmt.Errorf("update qq bot account %q: %w", id, err)
+	}
+	if bindSessionID != "" {
+		s.activateQQBotBoundAccount(existing.ID)
 	}
 	s.notifyQQBotChanged()
 	return existing, nil

@@ -10,11 +10,16 @@ import (
 )
 
 type recordingQQBotSyncNotifier struct {
-	count atomic.Int32
+	count     atomic.Int32
+	activated []string
 }
 
 func (n *recordingQQBotSyncNotifier) Trigger() {
 	n.count.Add(1)
+}
+
+func (n *recordingQQBotSyncNotifier) ActivateBoundAccount(accountID string) {
+	n.activated = append(n.activated, accountID)
 }
 
 func TestQQBotServiceMutationsTriggerSync(t *testing.T) {

@@ -317,6 +317,7 @@ POST /api/v1/qqbot-accounts
 - `GET /api/v1/qqbot-accounts`、`GET/PATCH/DELETE /api/v1/qqbot-accounts/{id}`；列表/详情/创建/更新响应中的 `client_secret` 恒为 `***`，日志、错误、投递快照不包含明文或摘要。
 - `name` 去掉首尾空白后 1-100 个 Unicode 字符且全局唯一；`app_id` 1-64 位数字且全局唯一，创建后不可修改（`PATCH` 出现 `app_id` 字段返回 `400`）；`client_secret` 加密保存，`PATCH` 省略或传 `***` 保留旧值，创建时 `***` 无效。
 - 创建/更新支持顶层 `bind_session_id` 消费扫码凭证；会话属于当前管理员凭据且只能消费一次（保存失败也销毁，需重新扫码）；不能与显式 `client_secret` 同时提交；更新已有账号时扫码 AppID 与原账号不一致返回 `409 qq_bot_account_app_id_mismatch`。
+- 通过 `bind_session_id` 创建/更新保存后，机器人会临时上线最多 5 分钟（即使尚未创建 `qq_bot` 渠道），以便手机 QQ 连接页从「连接中」自动完成连接；之后若仍无渠道引用会自动断开，有渠道引用则保持连接。
 - 被任一 `qq_bot` 渠道引用时删除账号返回 `409 qq_bot_account_in_use`；先删除或改绑相关渠道。
 
 `qq_bot` 渠道配置：
