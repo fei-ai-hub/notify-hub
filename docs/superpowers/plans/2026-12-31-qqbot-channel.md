@@ -6,7 +6,7 @@
 
 **Architecture:** notify-hub 继续负责账号/渠道配置、加密存储、路由、投递历史、重试和管理台；`bot-bridge` 只保存内存凭证、维护 QQ 官方 SDK WebSocket 连接并通过内部 HTTP API 执行单向文本发送。两容器通过仅含二者的 `notify-hub_default` 网络通信，bot-bridge 不发布任何宿主机端口；P0 手动填写 AppID/AppSecret，P1 在 connector 许可和平台验证通过后增加同源扫码绑定与最近 openid 捕获。
 
-**Tech Stack:** Go 1.27.5、Gin、modernc SQLite、AES-256-GCM（现有 `internal/secure`）、Node.js `22.22.0-alpine3.23`、`@tencent-connect/qqbot-nodejs@1.1.0`、可选 `@tencent-connect/qqbot-connector@1.2.0`（UNLICENSED）、`rsc.io/qr@v0.2.0`（P1 SVG 二维码）、Docker Compose、Playwright、Python Docker E2E。
+**Tech Stack:** Go 1.27.5、Gin、modernc SQLite、AES-256-GCM（现有 `internal/secure`）、Node.js `22.24.0-alpine3.24`、`@tencent-connect/qqbot-nodejs@1.1.0`、可选 `@tencent-connect/qqbot-connector@1.2.0`（UNLICENSED）、`rsc.io/qr@v0.2.0`（P1 SVG 二维码）、Docker Compose、Playwright、Python Docker E2E。
 
 **Spec:** `docs/superpowers/specs/2026-12-31-qqbot-channel-design.md`
 
@@ -19,7 +19,7 @@
 - 投递快照 `channel_config` 只含非敏感渠道字段，绝不包含 `client_secret`、AppID 或 token；账号缺失/无法解密/账户不可读在路由发送中记为 `skipped`/`channel_unavailable` 且不调用 bot-bridge；实际调用后的失败记为 `failed`。
 - `NOTIFY_BOT_BRIDGE_URL` 默认固定 `http://bot-bridge:8080`；专用内部客户端禁止重定向、限制响应体、不经过 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`，也不把 `bot-bridge` 加入该白名单。
 - bot-bridge 不配置 `ports:`，不发布宿主机端口；仅加入 `notify-hub_default` external 网络；该网络只允许 notify-hub 与 bot-bridge 两个成员；无内部 token 是依赖该网络边界的明确决定，边界扩大前必须恢复鉴权。
-- Node 运行时精确固定 `node:22.22.0-alpine3.23`；SDK 精确 `@tencent-connect/qqbot-nodejs@1.1.0`（MIT）；connector 精确 `@tencent-connect/qqbot-connector@1.2.0`（UNLICENSED，仅在许可确认后用于 P1）；提交 `package-lock.json`，构建用 `npm ci`，不依赖 `latest`。
+- Node 运行时精确固定 `node:22.24.0-alpine3.24`；SDK 精确 `@tencent-connect/qqbot-nodejs@1.1.0`（MIT）；connector 精确 `@tencent-connect/qqbot-connector@1.2.0`（UNLICENSED，仅在许可确认后用于 P1）；提交 `package-lock.json`，构建用 `npm ci`，不依赖 `latest`。
 - bot-bridge 容器固定 `user: "10001:10001"`、`HOME=/tmp`、只读根文件系统、`/tmp` tmpfs、`cap_drop: [ALL]`、`no-new-privileges:true`、`init: true`；健康检查使用 Node `fetch`。
 - 每账号默认最大并发发送 4（`BOT_BRIDGE_MAX_CONCURRENT_SENDS_PER_ACCOUNT` 范围 1-32）；`timeout_seconds` 是等待连接/token 就绪与发送的总预算；超时预算内取不到并发名额返回 `bridge_busy`（503），等待连接/发送耗尽返回 `bridge_timeout`（504）；桥内不自动重试平台请求。
 - 内部错误统一 `{error:{code,message}}`，错误消息最多 512 字节并脱敏；日志/错误不得含 secret、access token、消息正文；openid 只作为业务字段/渠道快照出现。
@@ -62,7 +62,7 @@
 
 - [ ] **Step 1: 用真实 QQ 机器人（优先沙箱）执行隔离验证**
 
-  在仓库外用临时脚本/容器运行 `node:22.22.0-alpine3.23` + `@tencent-connect/qqbot-nodejs@1.1.0`，凭证只通过临时环境变量提供且不写入 shell history/仓库。验证并记录：
+  在仓库外用临时脚本/容器运行 `node:22.24.0-alpine3.24` + `@tencent-connect/qqbot-nodejs@1.1.0`，凭证只通过临时环境变量提供且不写入 shell history/仓库。验证并记录：
 
   1. WebSocket Gateway 能完成 token、HELLO、IDENTIFY、READY 且保持连接；
   2. 对目标群 `group_openid` 与单聊 `user_openid` 各主动发送一条文本（不带 `msg_id`），记录成功或官方错误码/消息；
@@ -303,12 +303,12 @@ git commit -m "feat: synchronize QQ bot accounts with bridge"
 ### Task 6: bot-bridge P0 内部服务、账号运行时与并发/超时
 
 **Files:**
-- Create: `bot-bridge/package.json`, `bot-bridge/package-lock.json`（由 Node 22.22.0 `npm install --package-lock-only` 生成）
+- Create: `bot-bridge/package.json`, `bot-bridge/package-lock.json`（由 Node 22.24.0 `npm install --package-lock-only` 生成）
 - Create: `bot-bridge/src/config.js`, `errors.js`, `accounts.js`, `app.js`, `server.js`
 - Test: `bot-bridge/test/{config,accounts,server}.test.js`（使用 Node 内置 `node:test` 与注入 fake adapter）
 
 **Interfaces:**
-- `package.json` 固定 `"dependencies": {"@tencent-connect/qqbot-nodejs": "1.1.0"}`、`"scripts": {"test": "node --test"}`、`engines.node >=22.22.0`。
+- `package.json` 固定 `"dependencies": {"@tencent-connect/qqbot-nodejs": "1.1.0"}`、`"scripts": {"test": "node --test"}`、`engines.node >=22.24.0`。
 - `config.loadConfig(env)`：`PORT`（默认 8080）、`BOT_BRIDGE_MAX_CONCURRENT_SENDS_PER_ACCOUNT`（默认 4，仅接受 1-32 整数）、日志级别、测试用 API/token base URL 覆盖（生产 compose 不设置）。
 - `AccountRegistry` 方法：`putAccount(key, {app_id, client_secret, sandbox})`、`deleteAccount(key)`、`send({account_key, target_type, target_id, text, timeout_seconds})`、`getStatus(key)`；构造时注入 `createAdapter(credentials, {sandbox, config})`。
 - HTTP 路由：`PUT/DELETE /internal/qqbot/accounts/:key`、`POST /internal/qqbot/send`、`GET /internal/qqbot/accounts/:key/status`、`GET /healthz`；请求体上限 64 KiB；错误统一 `{error:{code,message}}`。
@@ -319,7 +319,7 @@ git commit -m "feat: synchronize QQ bot accounts with bridge"
 
 - [ ] **Step 2: 运行测试确认失败**
 
-  Run（Node 22.22.0 环境/容器）：`cd bot-bridge && npm ci && npm test`
+  Run（Node 22.24.0 环境/容器）：`cd bot-bridge && npm ci && npm test`
   Expected: FAIL（未实现或依赖未安装）。
 
 - [ ] **Step 3: 实现服务与运行时**
@@ -388,10 +388,10 @@ git commit -m "feat: add QQ official SDK adapter"
 - Modify: `.github/workflows/ci.yml`
 
 **Interfaces:**
-- `bot-bridge/Dockerfile` 基于 `node:22.22.0-alpine3.23`，`npm ci --omit=dev`，创建 UID/GID 10001，`USER 10001:10001`，`ENV HOME=/tmp NODE_ENV=production`，`HEALTHCHECK` 使用 `node -e fetch('http://127.0.0.1:8080/healthz')...`，`CMD ["node","src/server.js"]`。
+- `bot-bridge/Dockerfile` 基于 `node:22.24.0-alpine3.24`，`npm ci --omit=dev`，创建 UID/GID 10001，`USER 10001:10001`，`ENV HOME=/tmp NODE_ENV=production`，`HEALTHCHECK` 使用 `node -e fetch('http://127.0.0.1:8080/healthz')...`，`CMD ["node","src/server.js"]`。
 - `compose.yaml` notify-hub 环境新增 `NOTIFY_BOT_BRIDGE_URL: "${NOTIFY_BOT_BRIDGE_URL:-http://bot-bridge:8080}"`。
 - `compose.e2e.yaml` 新增 `bot-bridge` 服务（当前源码 `build: {context: ./bot-bridge}`、read_only、tmpfs、user 10001、无 `ports:`），notify-hub 设置 `NOTIFY_BOT_BRIDGE_URL: http://bot-bridge:8080`；仅 E2E 给 bot-bridge 配置测试 API/token base URL 指向 host mock 与 `extra_hosts: host.docker.internal:host-gateway`。
-- CI 新 job `bot_bridge`：`actions/setup-node@v7.2.0` 固定 `node-version: "22.22.0"`、`working-directory: bot-bridge`、`npm ci`、`npm test`；`docker_build` job 增加构建 `bot-bridge/Dockerfile`；聚合 `test` 的 needs/校验加入 `bot_bridge`。
+- CI 新 job `bot_bridge`：`actions/setup-node@v7.2.0` 固定 `node-version: "22.24.0"`、`working-directory: bot-bridge`、`npm ci`、`npm test`；`docker_build` job 增加构建 `bot-bridge/Dockerfile`；聚合 `test` 的 needs/校验加入 `bot_bridge`。
 
 - [ ] **Step 1: 扩展 Docker E2E 断言（先失败）**
 
