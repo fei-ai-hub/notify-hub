@@ -33,6 +33,21 @@ const barkURL = 'https://bark.example.com';
 const barkDeviceKey = 'example-bark-device-key';
 const barkGroup = `browser-bark-group-${suffix}`;
 const barkGroupEdited = `${barkGroup}-edited`;
+const qqAccountName = `browser-qq-account-${suffix}`;
+const qqAccountNameEdited = `${qqAccountName}-edited`;
+const qqAccountAppID = '1000000101';
+const qqAccountSecret = 'browser-qq-account-secret';
+const qqChannelName = `browser-qq-channel-${suffix}`;
+const qqTargetId = `group-openid-${suffix}`;
+const qqTargetIdEdited = `user-openid-${suffix}`;
+const qqSkipAccountName = `browser-qq-skip-account-${suffix}`;
+const qqSkipAccountAppID = '1000000102';
+const qqSkipAccountSecret = 'browser-qq-skip-secret';
+const qqSkipChannelName = `browser-qq-skip-channel-${suffix}`;
+const qqRouteName = `QQ 路由-${suffix}`;
+const qqSkippedTitle = `QQ 跳过通知-${suffix}`;
+const qqSkippedKeyword = `browser-qq-skipped-${suffix}`;
+const qqSkippedContent = `QQ 禁用渠道跳过测试 ${qqSkippedKeyword}`;
 const appName = `浏览器应用-${suffix}`;
 const routeName = `告警路由-${suffix}`;
 const routeNameEdited = `${routeName}-已编辑`;
@@ -369,6 +384,224 @@ try {
   assert.ok(barkUpdatedSummary.includes('level=passive'));
   assert.ok(barkUpdatedSummary.includes('device_key=***'));
 
+  // 2.3. QQ bot account and qq_bot channel: shared account CRUD/redaction,
+  // channel form/summary, delete protection, cleanup, and a disabled channel
+  // for the route-skip scenario below.
+  await page.locator('button.tab[data-tab="qqbot-accounts"]').click();
+  await page.locator('button[data-action="new-qqbot-account"]').waitFor({ state: 'visible' });
+  await page.locator('button[data-action="new-qqbot-account"]').click();
+  await page.locator('#qqbot-account-modal-title').waitFor({ state: 'visible' });
+  await page.fill('#qqbot-account-name', qqAccountName);
+  await page.fill('#qqbot-account-app-id', qqAccountAppID);
+  await page.fill('#qqbot-account-secret', qqAccountSecret);
+  const qqAccountResponse = await submitAndWait(
+    'form[data-form="qqbot-account"]',
+    'POST',
+    '/api/v1/qqbot-accounts',
+    201,
+  );
+  const qqAccount = await qqAccountResponse.json();
+  assert.ok(qqAccount.id, 'created QQ bot account must have an id');
+  assert.equal(qqAccount.app_id, qqAccountAppID);
+  assert.equal(qqAccount.client_secret, '***', 'account response must mask client_secret');
+  assert.equal(
+    JSON.stringify(qqAccount).includes(qqAccountSecret),
+    false,
+    'account response must not expose client secret',
+  );
+  await page.locator('#qqbot-account-modal-title').waitFor({ state: 'detached' });
+  const qqAccountRow = () => page.locator('.table-card .data-table tbody tr', { hasText: qqAccountAppID });
+  await qqAccountRow().waitFor({ state: 'visible' });
+  const qqAccountRowText = await qqAccountRow().textContent();
+  assert.ok(qqAccountRowText.includes(qqAccountAppID));
+  assert.ok(qqAccountRowText.includes('***'));
+  assert.ok(!qqAccountRowText.includes(qqAccountSecret), 'account list must not display secret');
+
+  await page.reload();
+  await page.locator('.app-shell').waitFor({ state: 'visible' });
+  await page.locator('button.tab[data-tab="qqbot-accounts"]').click();
+  await qqAccountRow().waitFor({ state: 'visible' });
+  const qqAccountAfterReload = await qqAccountRow().textContent();
+  assert.ok(qqAccountAfterReload.includes('***'));
+  assert.ok(!qqAccountAfterReload.includes(qqAccountSecret), 'reloaded account list must remain masked');
+
+  await qqAccountRow().locator('button[data-action="edit-qqbot-account"]').click();
+  await page.locator('#qqbot-account-modal-title').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('#qqbot-account-app-id').isDisabled(), true, 'AppID must be disabled on edit');
+  assert.equal(await page.inputValue('#qqbot-account-app-id'), qqAccountAppID);
+  assert.equal(await page.inputValue('#qqbot-account-secret'), '', 'edit must not echo client secret');
+  assert.match(await page.locator('#qqbot-account-secret').getAttribute('placeholder'), /留空保留原密钥/);
+  await page.fill('#qqbot-account-name', qqAccountNameEdited);
+  const qqAccountPatchResponse = await submitAndWait(
+    'form[data-form="qqbot-account"]',
+    'PATCH',
+    `/api/v1/qqbot-accounts/${qqAccount.id}`,
+    200,
+  );
+  const qqAccountPatched = await qqAccountPatchResponse.json();
+  assert.equal(qqAccountPatched.name, qqAccountNameEdited);
+  assert.equal(qqAccountPatched.client_secret, '***');
+  await page.locator('#qqbot-account-modal-title').waitFor({ state: 'detached' });
+  await qqAccountRow().waitFor({ state: 'visible' });
+  const qqAccountDetail = await page.evaluate(async (id) => {
+    const response = await fetch(`/api/v1/qqbot-accounts/${id}`);
+    return response.ok ? response.json() : null;
+  }, qqAccount.id);
+  assert.ok(qqAccountDetail, 'account detail request must succeed');
+  assert.equal(qqAccountDetail.client_secret, '***');
+  assert.equal(JSON.stringify(qqAccountDetail).includes(qqAccountSecret), false);
+
+  await page.locator('button.tab[data-tab="channels"]').click();
+  await page.locator('button[data-action="new-channel"]').click();
+  await page.locator('#channel-modal-title').waitFor({ state: 'visible' });
+  await page.fill('#channel-name', qqChannelName);
+  await page.selectOption('#channel-type', 'qq_bot');
+  await page.locator('#channel-qqbot-account').waitFor({ state: 'visible' });
+  assert.equal(await page.inputValue('#channel-qqbot-target-type'), 'group');
+  assert.equal(await page.inputValue('#channel-qqbot-timeout'), '10');
+  assert.equal(await page.locator('#channel-qqbot-sandbox').isChecked(), false);
+  await page.selectOption('#channel-qqbot-account', qqAccount.id);
+  await page.fill('#channel-qqbot-target-id', qqTargetId);
+  await page.check('#channel-qqbot-sandbox');
+  await page.fill('#channel-qqbot-timeout', '7');
+  const qqChannelResponse = await submitAndWait(
+    'form[data-form="channel"]',
+    'POST',
+    '/api/v1/channels',
+    201,
+  );
+  const qqChannel = await qqChannelResponse.json();
+  assert.equal(qqChannel.type, 'qq_bot');
+  assert.equal(qqChannel.config.account_id, qqAccount.id);
+  assert.equal(qqChannel.config.target_type, 'group');
+  assert.equal(qqChannel.config.target_id, qqTargetId);
+  assert.equal(qqChannel.config.sandbox, true);
+  assert.equal(qqChannel.config.timeout_seconds, 7);
+  assert.equal('client_secret' in qqChannel.config, false);
+  assert.equal(JSON.stringify(qqChannel).includes(qqAccountSecret), false);
+  await page.locator('#channel-modal-title').waitFor({ state: 'detached' });
+  const qqChannelRow = () => page.locator('.table-card .data-table tbody tr', { hasText: qqChannelName });
+  await qqChannelRow().waitFor({ state: 'visible' });
+  const qqChannelBadge = qqChannelRow().locator('.badge-type');
+  assert.equal((await qqChannelBadge.textContent()).trim(), 'QQ 机器人');
+  const qqBadgeColors = await qqChannelBadge.evaluate((el) => {
+    const style = getComputedStyle(el);
+    return { background: style.backgroundColor, color: style.color };
+  });
+  assert.equal(qqBadgeColors.background, 'rgb(252, 231, 243)', 'QQ bot badge must have a background color');
+  assert.equal(qqBadgeColors.color, 'rgb(190, 24, 93)', 'QQ bot badge must have a text color');
+  const qqChannelSummary = await qqChannelRow().locator('.config-summary').textContent();
+  assert.ok(qqChannelSummary.includes(qqAccountNameEdited));
+  assert.ok(qqChannelSummary.includes(qqTargetId));
+  assert.ok(qqChannelSummary.includes('群聊'));
+  assert.ok(qqChannelSummary.includes('sandbox'));
+  assert.ok(qqChannelSummary.includes('timeout=7s'));
+  assert.ok(!qqChannelSummary.includes(qqAccountSecret));
+
+  await qqChannelRow().locator('button[data-action="edit-channel"]').click();
+  await page.locator('#channel-modal-title').waitFor({ state: 'visible' });
+  assert.equal(await page.inputValue('#channel-qqbot-account'), qqAccount.id);
+  assert.equal(await page.inputValue('#channel-qqbot-target-type'), 'group');
+  assert.equal(await page.inputValue('#channel-qqbot-target-id'), qqTargetId);
+  assert.equal(await page.locator('#channel-qqbot-sandbox').isChecked(), true);
+  assert.equal(await page.inputValue('#channel-qqbot-timeout'), '7');
+  await page.selectOption('#channel-qqbot-target-type', 'c2c');
+  await page.fill('#channel-qqbot-target-id', qqTargetIdEdited);
+  await page.uncheck('#channel-qqbot-sandbox');
+  await page.fill('#channel-qqbot-timeout', '15');
+  const qqChannelPatchResponse = await submitAndWait(
+    'form[data-form="channel"]',
+    'PATCH',
+    `/api/v1/channels/${qqChannel.id}`,
+    200,
+  );
+  const qqChannelPatched = await qqChannelPatchResponse.json();
+  assert.equal(qqChannelPatched.config.account_id, qqAccount.id);
+  assert.equal(qqChannelPatched.config.target_type, 'c2c');
+  assert.equal(qqChannelPatched.config.target_id, qqTargetIdEdited);
+  assert.equal(qqChannelPatched.config.sandbox, false);
+  assert.equal(qqChannelPatched.config.timeout_seconds, 15);
+  await page.locator('#channel-modal-title').waitFor({ state: 'detached' });
+  await qqChannelRow().locator('.config-summary', { hasText: qqTargetIdEdited }).waitFor({ state: 'visible' });
+  const qqUpdatedSummary = await qqChannelRow().locator('.config-summary').textContent();
+  assert.ok(qqUpdatedSummary.includes('单聊'));
+  assert.ok(qqUpdatedSummary.includes(qqTargetIdEdited));
+  assert.ok(qqUpdatedSummary.includes('timeout=15s'));
+  assert.ok(!qqUpdatedSummary.includes('sandbox'));
+
+  await page.locator('button.tab[data-tab="qqbot-accounts"]').click();
+  await qqAccountRow().waitFor({ state: 'visible' });
+  await clickWithConfirm(
+    qqAccountRow().locator('button[data-action="delete-qqbot-account"]'),
+    'DELETE',
+    `/api/v1/qqbot-accounts/${qqAccount.id}`,
+    409,
+    /确定删除机器人账号/,
+  );
+  await page.locator('.toast', { hasText: /qq bot account is in use/i }).waitFor({ state: 'visible' });
+  await qqAccountRow().waitFor({ state: 'visible' });
+
+  await page.locator('button.tab[data-tab="channels"]').click();
+  await qqChannelRow().waitFor({ state: 'visible' });
+  await clickWithConfirm(
+    qqChannelRow().locator('button[data-action="delete-channel"]'),
+    'DELETE',
+    `/api/v1/channels/${qqChannel.id}`,
+    204,
+    /确定删除渠道/,
+  );
+  await qqChannelRow().waitFor({ state: 'detached' });
+  await page.locator('button.tab[data-tab="qqbot-accounts"]').click();
+  await qqAccountRow().waitFor({ state: 'visible' });
+  await clickWithConfirm(
+    qqAccountRow().locator('button[data-action="delete-qqbot-account"]'),
+    'DELETE',
+    `/api/v1/qqbot-accounts/${qqAccount.id}`,
+    204,
+    /确定删除机器人账号/,
+  );
+  await qqAccountRow().waitFor({ state: 'detached' });
+
+  await page.locator('button[data-action="new-qqbot-account"]').click();
+  await page.locator('#qqbot-account-modal-title').waitFor({ state: 'visible' });
+  await page.fill('#qqbot-account-name', qqSkipAccountName);
+  await page.fill('#qqbot-account-app-id', qqSkipAccountAppID);
+  await page.fill('#qqbot-account-secret', qqSkipAccountSecret);
+  const qqSkipAccountResponse = await submitAndWait(
+    'form[data-form="qqbot-account"]',
+    'POST',
+    '/api/v1/qqbot-accounts',
+    201,
+  );
+  const qqSkipAccount = await qqSkipAccountResponse.json();
+  assert.ok(qqSkipAccount.id);
+  assert.equal(qqSkipAccount.client_secret, '***');
+  await page.locator('#qqbot-account-modal-title').waitFor({ state: 'detached' });
+
+  await page.locator('button.tab[data-tab="channels"]').click();
+  await page.locator('button[data-action="new-channel"]').click();
+  await page.locator('#channel-modal-title').waitFor({ state: 'visible' });
+  await page.fill('#channel-name', qqSkipChannelName);
+  await page.selectOption('#channel-type', 'qq_bot');
+  await page.locator('#channel-qqbot-account').waitFor({ state: 'visible' });
+  await page.selectOption('#channel-qqbot-account', qqSkipAccount.id);
+  await page.selectOption('#channel-qqbot-target-type', 'c2c');
+  await page.fill('#channel-qqbot-target-id', `user-skip-${suffix}`);
+  await page.uncheck('#channel-enabled');
+  const qqSkipChannelResponse = await submitAndWait(
+    'form[data-form="channel"]',
+    'POST',
+    '/api/v1/channels',
+    201,
+  );
+  const qqSkipChannel = await qqSkipChannelResponse.json();
+  assert.equal(qqSkipChannel.type, 'qq_bot');
+  assert.equal(qqSkipChannel.enabled, false);
+  await page.locator('#channel-modal-title').waitFor({ state: 'detached' });
+  const qqSkipChannelRow = () => page.locator('.table-card .data-table tbody tr', { hasText: qqSkipChannelName });
+  await qqSkipChannelRow().waitFor({ state: 'visible' });
+  assert.match(await qqSkipChannelRow().textContent(), /已禁用/);
+
   // 3. Applications: create an app, task routes, route-bound send keys,
   // rotation/rebinding, skipped route sends, and app enable/disable.
   await goNav('applications', 'button[data-action="new-application"]');
@@ -456,6 +689,52 @@ try {
   assert.equal(route2.channels[0].min_severity, 'info');
   await page.locator('#route-modal-title').waitFor({ state: 'detached' });
   await routeRow(route2Name).waitFor({ state: 'visible' });
+
+  await appRow().locator('button[data-action="new-application-route"]').click();
+  await page.locator('#route-modal-title').waitFor({ state: 'visible' });
+  await page.fill('#route-name', qqRouteName);
+  await page.selectOption('#route-channel-0', qqSkipChannel.id);
+  await page.selectOption('#route-min-severity-0', 'info');
+  const qqRouteResponse = await submitAndWait('form[data-form="route"]', 'POST', '/api/v1/routes', 201);
+  const qqRoute = await qqRouteResponse.json();
+  assert.equal(qqRoute.name, qqRouteName);
+  assert.equal(qqRoute.channels[0].channel_id, qqSkipChannel.id);
+  assert.equal(qqRoute.channels[0].channel_enabled, false);
+  await page.locator('#route-modal-title').waitFor({ state: 'detached' });
+  await routeRow(qqRouteName).waitFor({ state: 'visible' });
+
+  await appRow().locator('button[data-action="new-application-key"]').click();
+  await page.locator('#send-key-modal-title').waitFor({ state: 'visible' });
+  await page.selectOption('#send-key-route', qqRoute.id);
+  await page.fill('#send-key-name', 'qq-skipped');
+  const qqSendKeyResponse = await submitAndWait(
+    'form[data-form="send-key"]',
+    'POST',
+    '/api/v1/send-keys',
+    201,
+  );
+  const qqSendKey = await qqSendKeyResponse.json();
+  assert.ok(qqSendKey.api_key);
+  await page.locator('#new-send-key-title').waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: '我已保存，关闭' }).click();
+  await page.locator('#new-send-key-title').waitFor({ state: 'detached' });
+
+  const qqSkippedResponse = await apiClient.post('/api/v1/notifications', {
+    headers: { 'X-API-Key': qqSendKey.api_key, 'Content-Type': 'application/json' },
+    data: {
+      title: qqSkippedTitle,
+      content: qqSkippedContent,
+      severity: 'info',
+    },
+  });
+  assert.equal(qqSkippedResponse.status(), 201, `QQ skipped route send failed: ${await qqSkippedResponse.text()}`);
+  const qqSkippedNotification = await qqSkippedResponse.json();
+  assert.equal(qqSkippedNotification.status, 'skipped');
+  assert.equal(qqSkippedNotification.deliveries.length, 1);
+  assert.equal(qqSkippedNotification.deliveries[0].channel_type, 'qq_bot');
+  assert.equal(qqSkippedNotification.deliveries[0].status, 'skipped');
+  assert.equal(qqSkippedNotification.deliveries[0].skip_reason, 'channel_disabled');
+  assert.ok(!qqSkippedNotification.deliveries[0].attempts || qqSkippedNotification.deliveries[0].attempts.length === 0);
 
   // 3.3. Create a route-bound send key, send a skipped route notification,
   // rotate and delete the old key, then rebind the rotated key to route 2.
@@ -642,6 +921,22 @@ try {
   assert.ok(await page.locator('#filter-delivery-status option[value="skipped"]').count() === 1);
   const routeFilterText = await page.locator(`#filter-route option[value="${route1.id}"]`).textContent();
   assert.ok(routeFilterText.includes(appName) && routeFilterText.includes(routeNameEdited));
+
+  await page.fill('#filter-q', qqSkippedKeyword);
+  await page.locator('form[data-form="notifications-filter"] button[type="submit"]').click();
+  const qqSkippedRow = () => page.locator('.table-card tbody tr', { hasText: qqSkippedTitle });
+  await qqSkippedRow().waitFor({ state: 'visible' });
+  await qqSkippedRow().locator('button[data-action="open-notification"]').click();
+  await page.locator('.modal-card h3', { hasText: qqSkippedTitle }).waitFor({ state: 'visible' });
+  const qqSkippedDetailText = await page.locator('.modal-card').textContent();
+  assert.ok(qqSkippedDetailText.includes('QQ 机器人'));
+  assert.match(qqSkippedDetailText, /已跳过/);
+  assert.match(qqSkippedDetailText, /跳过原因：渠道已禁用/);
+  await page.locator('.modal-header button[data-action="close-modal"]').click();
+  await page.locator('#detail-modal-title').waitFor({ state: 'detached' });
+  await page.locator('button[data-action="reset-filters"]').click();
+  await waitForNotificationsLoaded();
+  await page.waitForFunction(() => document.getElementById('filter-q')?.value === '');
 
   await page.fill('#filter-q', skippedKeyword);
   await page.selectOption('#filter-status', 'skipped');

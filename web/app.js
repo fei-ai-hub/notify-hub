@@ -31,6 +31,7 @@
     log: '本地日志',
     im_push_bridge: 'IM 推送桥',
     bark: 'Bark',
+    qq_bot: 'QQ 机器人',
   };
   const LOG_LEVELS = ['debug', 'info', 'warn', 'error'];
   const TLS_MODES = [
@@ -60,6 +61,7 @@
     route: 'send',
     channels: [],
     senders: [],
+    qqbotAccounts: [],
     channelsLoading: false,
     channelsLoaded: false,
     channelsError: '',
@@ -68,6 +70,7 @@
     sendResult: null,
     channelEditor: null,
     senderEditor: null,
+    qqbotAccountEditor: null,
     applications: [],
     applicationsLoading: false,
     applicationsLoaded: false,
@@ -283,6 +286,7 @@
     state.route = 'send';
     state.channels = [];
     state.senders = [];
+    state.qqbotAccounts = [];
     state.channelsLoading = false;
     state.channelsLoaded = false;
     state.channelsError = '';
@@ -291,6 +295,7 @@
     state.sendResult = null;
     state.channelEditor = null;
     state.senderEditor = null;
+    state.qqbotAccountEditor = null;
     state.applications = [];
     state.applicationsLoading = false;
     state.applicationsLoaded = false;
@@ -376,12 +381,13 @@
     state.applicationsLoading = true;
     if (routeAtStart === 'applications') render();
     try {
-      const [appData, keyData, channelData, senderData, routeData] = await Promise.all([
+      const [appData, keyData, channelData, senderData, routeData, qqbotAccountData] = await Promise.all([
         apiRequest('/applications'),
         apiRequest('/send-keys'),
         apiRequest('/channels'),
         apiRequest('/senders'),
         apiRequest('/routes'),
+        apiRequest('/qqbot-accounts'),
       ]);
       state.applications = (appData && appData.items) || [];
       state.applicationsError = '';
@@ -389,6 +395,7 @@
       state.sendKeys = (keyData && keyData.items) || [];
       state.channels = (channelData && channelData.items) || [];
       state.senders = (senderData && senderData.items) || [];
+      state.qqbotAccounts = (qqbotAccountData && qqbotAccountData.items) || [];
       state.routes = (routeData && routeData.items) || [];
       state.channelsError = '';
       state.channelsLoaded = true;
@@ -408,12 +415,14 @@
     state.channelsLoading = true;
     if (routeAtStart === 'channels' || routeAtStart === 'send') render();
     try {
-      const [channelData, senderData] = await Promise.all([
+      const [channelData, senderData, qqbotAccountData] = await Promise.all([
         apiRequest('/channels'),
         apiRequest('/senders'),
+        apiRequest('/qqbot-accounts'),
       ]);
       state.channels = (channelData && channelData.items) || [];
       state.senders = (senderData && senderData.items) || [];
+      state.qqbotAccounts = (qqbotAccountData && qqbotAccountData.items) || [];
       state.channelsError = '';
       state.channelsLoaded = true;
     } catch (err) {
@@ -502,6 +511,7 @@
   function openNotificationDetail(id) {
     if (!id) return;
     state.channelEditor = null;
+    state.qqbotAccountEditor = null;
     state.senderEditor = null;
     state.sendKeyEditor = null;
     state.newSendKey = null;
@@ -527,6 +537,7 @@
 
   function openChannelEditor(channel) {
     state.detail = { id: null, loading: false, data: null, error: '' };
+    state.qqbotAccountEditor = null;
     state.senderEditor = null;
     state.sendKeyEditor = null;
     state.newSendKey = null;
@@ -550,6 +561,7 @@
   function openSenderEditor(sender) {
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.channelEditor = null;
+    state.qqbotAccountEditor = null;
     state.sendKeyEditor = null;
     state.newSendKey = null;
     state.adminKeyEditor = null;
@@ -568,11 +580,34 @@
     }
   }
 
+  function openQQBotAccountEditor(account) {
+    state.detail = { id: null, loading: false, data: null, error: '' };
+    state.channelEditor = null;
+    state.senderEditor = null;
+    state.sendKeyEditor = null;
+    state.newSendKey = null;
+    state.adminKeyEditor = null;
+    state.newAdminKey = null;
+    state.applicationEditor = null;
+    state.routeEditor = null;
+    state.qqbotAccountEditor = {
+      mode: account ? 'edit' : 'create',
+      account: account || null,
+      error: '',
+    };
+    renderModal();
+    {
+      const name = byId('qqbot-account-name');
+      if (name) name.focus();
+    }
+  }
+
   function openSendKeyEditor(applicationId, sourceKey) {
     const targetApplicationId = (applicationId || '').trim();
     if (!targetApplicationId) return;
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.channelEditor = null;
+    state.qqbotAccountEditor = null;
     state.senderEditor = null;
     state.newSendKey = null;
     state.adminKeyEditor = null;
@@ -599,6 +634,7 @@
     if (!targetApplicationId || !key) return;
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.channelEditor = null;
+    state.qqbotAccountEditor = null;
     state.senderEditor = null;
     state.newSendKey = null;
     state.adminKeyEditor = null;
@@ -626,6 +662,7 @@
     const application = (state.applications || []).find((app) => app.id === targetApplicationId);
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.channelEditor = null;
+    state.qqbotAccountEditor = null;
     state.senderEditor = null;
     state.sendKeyEditor = null;
     state.newSendKey = null;
@@ -658,6 +695,7 @@
   function openNewSendKey(created, rotationSource) {
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.channelEditor = null;
+    state.qqbotAccountEditor = null;
     state.senderEditor = null;
     state.sendKeyEditor = null;
     state.adminKeyEditor = null;
@@ -674,6 +712,7 @@
   function openAdminKeyEditor() {
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.channelEditor = null;
+    state.qqbotAccountEditor = null;
     state.senderEditor = null;
     state.sendKeyEditor = null;
     state.newSendKey = null;
@@ -691,6 +730,7 @@
   function openNewAdminKey(created) {
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.channelEditor = null;
+    state.qqbotAccountEditor = null;
     state.senderEditor = null;
     state.sendKeyEditor = null;
     state.newSendKey = null;
@@ -704,6 +744,7 @@
   function openApplicationEditor(application) {
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.channelEditor = null;
+    state.qqbotAccountEditor = null;
     state.senderEditor = null;
     state.sendKeyEditor = null;
     state.newSendKey = null;
@@ -725,6 +766,7 @@
   function closeModal() {
     state.detail = { id: null, loading: false, data: null, error: '' };
     state.channelEditor = null;
+    state.qqbotAccountEditor = null;
     state.senderEditor = null;
     state.sendKeyEditor = null;
     state.newSendKey = null;
@@ -783,6 +825,13 @@
       }
       case 'bark':
         return `${cfg.url || '未设置 Bark 地址'} · group=${cfg.group || 'notify-hub'} · level=${cfg.level || 'active'} · device_key=***`;
+      case 'qq_bot': {
+        const account = (state.qqbotAccounts || []).find((item) => item.id === cfg.account_id);
+        const accountLabel = account ? account.name : '未知机器人账号';
+        const targetLabel = cfg.target_type === 'c2c' ? '单聊' : '群聊';
+        const sandbox = cfg.sandbox ? ' · sandbox' : '';
+        return `${accountLabel} (${cfg.account_id || '未指定'}) · ${targetLabel} → ${cfg.target_id || '未设置目标'}${sandbox} · timeout=${cfg.timeout_seconds || 10}s`;
+      }
       default:
         return '—';
     }
@@ -922,7 +971,7 @@
     const pages = {
       send: { title: '发送通知', subtitle: '通过已配置的渠道快速投递一条通知' },
       notifications: { title: '通知记录', subtitle: '查看投递结果与历史记录' },
-      channels: { title: '渠道管理', subtitle: '配置 Webhook、SMTP 邮件、IM 推送桥和日志渠道' },
+      channels: { title: '渠道管理', subtitle: '配置 Webhook、SMTP 邮件、IM 推送桥、Bark、QQ 机器人和日志渠道' },
       applications: { title: '应用', subtitle: '管理业务调用方及归属的发送密钥' },
       'admin-keys': { title: '管理员密钥', subtitle: '默认关闭；仅在需要程序化管理时创建管理员 API Key' },
     };
@@ -1299,14 +1348,17 @@
   }
 
   function renderChannelsPage() {
-    const isSenders = state.channelTab === 'senders';
+    const tab = ['channels', 'senders', 'qqbot-accounts'].includes(state.channelTab)
+      ? state.channelTab
+      : 'channels';
     return `
       <div class="page-stack">
         <div class="tabs" role="tablist" aria-label="渠道管理分类">
-          <button class="tab ${!isSenders ? 'active' : ''}" type="button" role="tab" aria-selected="${!isSenders}" data-action="switch-channel-tab" data-tab="channels">渠道</button>
-          <button class="tab ${isSenders ? 'active' : ''}" type="button" role="tab" aria-selected="${isSenders}" data-action="switch-channel-tab" data-tab="senders">发信配置</button>
+          <button class="tab ${tab === 'channels' ? 'active' : ''}" type="button" role="tab" aria-selected="${tab === 'channels'}" data-action="switch-channel-tab" data-tab="channels">渠道</button>
+          <button class="tab ${tab === 'senders' ? 'active' : ''}" type="button" role="tab" aria-selected="${tab === 'senders'}" data-action="switch-channel-tab" data-tab="senders">发信配置</button>
+          <button class="tab ${tab === 'qqbot-accounts' ? 'active' : ''}" type="button" role="tab" aria-selected="${tab === 'qqbot-accounts'}" data-action="switch-channel-tab" data-tab="qqbot-accounts">机器人账号</button>
         </div>
-        ${isSenders ? renderSendersPanel() : renderChannelsPanel()}
+        ${tab === 'senders' ? renderSendersPanel() : tab === 'qqbot-accounts' ? renderQQBotAccountsPanel() : renderChannelsPanel()}
       </div>
     `;
   }
@@ -1320,7 +1372,7 @@
     } else if (state.channelsError && !state.channels.length) {
       body = renderError(state.channelsError, 'refresh-channels');
     } else if (!state.channels.length) {
-      body = renderEmpty('还没有渠道', '创建 Webhook、SMTP 邮件、IM 推送桥或日志渠道后即可发送通知。');
+      body = renderEmpty('还没有渠道', '创建 Webhook、SMTP 邮件、IM 推送桥、Bark、QQ 机器人或日志渠道后即可发送通知。');
     } else {
       const rows = state.channels.map((channel) => `
         <tr>
@@ -1437,6 +1489,64 @@
         <div class="toolbar-actions">
           <button class="btn btn-ghost" type="button" data-action="refresh-channels" ${state.channelsLoading ? 'disabled' : ''}>刷新</button>
           <button class="btn btn-primary" type="button" data-action="new-sender">新建发信配置</button>
+        </div>
+      </div>
+      <div class="card table-card">${body}</div>
+    `;
+  }
+
+  function renderQQBotAccountsPanel() {
+    const accounts = state.qqbotAccounts || [];
+    let body = '';
+    if (state.channelsLoading && !accounts.length) {
+      body = renderLoading('正在加载机器人账号…');
+    } else if (state.channelsError && !accounts.length) {
+      body = renderError(state.channelsError, 'refresh-channels');
+    } else if (!accounts.length) {
+      body = renderEmpty('还没有机器人账号', '创建 QQ 官方机器人账号后，可在 qq_bot 渠道中复用它；AppSecret 加密保存且只写不显示。');
+    } else {
+      const rows = accounts.map((account) => `
+        <tr>
+          <td>
+            <div class="cell-title">${esc(account.name)}</div>
+            <div class="cell-sub mono">${esc(truncate(account.id, 18))}</div>
+          </td>
+          <td class="mono">${esc(account.app_id || '')}</td>
+          <td class="mono">***</td>
+          <td class="nowrap">${esc(formatTime(account.updated_at))}</td>
+          <td class="cell-actions">
+            <button class="btn btn-sm btn-ghost" type="button" data-action="edit-qqbot-account" data-id="${esc(account.id)}" ${state.channelsLoading ? 'disabled' : ''}>编辑</button>
+            <button class="btn btn-sm btn-danger-ghost" type="button" data-action="delete-qqbot-account" data-id="${esc(account.id)}" ${state.channelsLoading ? 'disabled' : ''}>删除</button>
+          </td>
+        </tr>
+      `).join('');
+      body = `
+        ${state.channelsError ? `<div class="inline-error table-error"><span>${esc(state.channelsError)}</span></div>` : ''}
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>名称</th>
+                <th>AppID</th>
+                <th>Client Secret</th>
+                <th>更新时间</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+      `;
+    }
+    return `
+      <div class="toolbar">
+        <div>
+          <h2>机器人账号</h2>
+          <p class="muted small">共享 QQ 官方机器人凭证，共 ${accounts.length} 个；AppSecret 加密保存，只写不显示，被 qq_bot 渠道引用的账号不能删除</p>
+        </div>
+        <div class="toolbar-actions">
+          <button class="btn btn-ghost" type="button" data-action="refresh-channels" ${state.channelsLoading ? 'disabled' : ''}>刷新</button>
+          <button class="btn btn-primary" type="button" data-action="new-qqbot-account">新建机器人账号</button>
         </div>
       </div>
       <div class="card table-card">${body}</div>
@@ -1731,6 +1841,8 @@
         html = renderRouteEditorModal();
       } else if (state.channelEditor) {
         html = renderChannelEditorModal();
+      } else if (state.qqbotAccountEditor) {
+        html = renderQQBotAccountEditorModal();
       } else if (state.senderEditor) {
         html = renderSenderEditorModal();
       } else if (state.sendKeyEditor) {
@@ -1881,6 +1993,7 @@
                   ${option('log', '本地日志', type)}
                   ${option('im_push_bridge', 'IM 推送桥', type)}
                   ${option('bark', 'Bark', type)}
+                  ${option('qq_bot', 'QQ 机器人', type)}
                 </select>
                 ${isEdit ? '<p class="hint">渠道类型创建后不可修改。</p>' : ''}
               </div>
@@ -1893,6 +2006,43 @@
             <div class="form-actions">
               <button class="btn btn-ghost" type="button" data-action="close-modal">取消</button>
               <button class="btn btn-primary" type="submit">${isEdit ? '保存修改' : '创建渠道'}</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderQQBotAccountEditorModal() {
+    const editor = state.qqbotAccountEditor;
+    const isEdit = editor.mode === 'edit';
+    const account = editor.account || {};
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="qqbot-account-modal-title">
+          <div class="modal-header">
+            <h2 id="qqbot-account-modal-title">${isEdit ? '编辑机器人账号' : '新建机器人账号'}</h2>
+            <button class="icon-btn" type="button" data-action="close-modal" aria-label="关闭">×</button>
+          </div>
+          <form data-form="qqbot-account" class="modal-body form-stack" novalidate>
+            <div class="field">
+              <label for="qqbot-account-name">名称</label>
+              <input id="qqbot-account-name" type="text" maxlength="100" value="${esc(account.name || '')}" placeholder="例如：运维通知机器人" required>
+            </div>
+            <div class="field">
+              <label for="qqbot-account-app-id">AppID</label>
+              <input id="qqbot-account-app-id" type="text" maxlength="64" inputmode="numeric" value="${esc(account.app_id || '')}" placeholder="QQ 开放平台机器人 AppID" ${isEdit ? 'disabled' : 'required'}>
+              <p class="hint">${isEdit ? 'AppID 创建后不可修改；更换 AppID 请新建机器人账号。' : '填写 QQ 开放平台机器人的 AppID。'}</p>
+            </div>
+            <div class="field">
+              <label for="qqbot-account-secret">Client Secret</label>
+              <input id="qqbot-account-secret" type="password" value="" autocomplete="new-password" placeholder="${isEdit ? '留空保留原密钥' : 'QQ 开放平台机器人 AppSecret'}" ${isEdit ? '' : 'required'}>
+              <p class="hint">${isEdit ? '密钥只写不显示，留空或回传 *** 会保留原密钥；输入新值会替换。' : '密钥加密保存，创建后列表和接口只显示 ***。'}</p>
+            </div>
+            <div class="form-error" id="qqbot-account-error" ${editor.error ? '' : 'hidden'}>${esc(editor.error)}</div>
+            <div class="form-actions">
+              <button class="btn btn-ghost" type="button" data-action="close-modal">取消</button>
+              <button class="btn btn-primary" type="submit">${isEdit ? '保存修改' : '创建机器人账号'}</button>
             </div>
           </form>
         </div>
@@ -2337,6 +2487,48 @@
       `;
     }
 
+    if (type === 'qq_bot') {
+      const accounts = state.qqbotAccounts || [];
+      const selected = cfg.account_id || '';
+      const accountOptions = accounts
+        .map((account) => option(account.id, `${account.name} (${account.app_id})`, selected))
+        .join('');
+      return `
+        <div class="field">
+          <label for="channel-qqbot-account">机器人账号</label>
+          <select id="channel-qqbot-account" required>
+            <option value="">请选择机器人账号</option>
+            ${accountOptions}
+          </select>
+          <p class="hint">机器人凭证由「机器人账号」标签统一管理；${accounts.length ? '修改账号密钥后引用它的 qq_bot 渠道会使用新密钥。' : '还没有机器人账号，请先到「渠道管理 → 机器人账号」创建。'}</p>
+        </div>
+        <div class="form-row">
+          <div class="field">
+            <label for="channel-qqbot-target-type">目标类型</label>
+            <select id="channel-qqbot-target-type">
+              ${option('group', '群聊（group）', cfg.target_type || 'group')}
+              ${option('c2c', '单聊（c2c）', cfg.target_type || 'group')}
+            </select>
+          </div>
+          <div class="field">
+            <label for="channel-qqbot-target-id">目标 ID</label>
+            <input id="channel-qqbot-target-id" type="text" maxlength="256" value="${esc(cfg.target_id || '')}" placeholder="group_openid 或 user_openid" required>
+          </div>
+        </div>
+        <p class="hint">目标 ID 与机器人 AppID 及环境绑定；更换机器人账号或切换沙箱后需要重新获取目标 ID。</p>
+        <div class="form-row">
+          <div class="field checkbox-field">
+            <label class="checkbox-label"><input id="channel-qqbot-sandbox" type="checkbox" ${cfg.sandbox ? 'checked' : ''}> 使用沙箱环境（sandbox）</label>
+          </div>
+          <div class="field">
+            <label for="channel-qqbot-timeout">超时（秒）</label>
+            <input id="channel-qqbot-timeout" type="number" min="1" max="120" value="${esc(cfg.timeout_seconds || 10)}">
+          </div>
+        </div>
+        <p class="hint">投递内容为纯文本「标题 + 换行 + 正文」，最多 5000 个字符；超过限制会投递失败，不会自动截断。</p>
+      `;
+    }
+
     if (type === 'bark') {
       const hasDeviceKey = Boolean(cfg.device_key);
       const level = cfg.level || 'active';
@@ -2520,6 +2712,29 @@
       return config;
     }
 
+    if (type === 'qq_bot') {
+      const accountId = valueOf('channel-qqbot-account').trim();
+      if (!accountId) throw new Error('请选择机器人账号');
+      const targetType = valueOf('channel-qqbot-target-type') || 'group';
+      if (!['group', 'c2c'].includes(targetType)) throw new Error('请选择群聊或单聊目标类型');
+      const targetId = valueOf('channel-qqbot-target-id').trim();
+      if (!targetId) throw new Error('请填写目标 ID');
+      if ([...targetId].length > 256) throw new Error('QQ 机器人目标 ID 最多 256 个字符');
+      if (/[\u0000-\u001f\u007f]/.test(targetId)) throw new Error('QQ 机器人目标 ID 不能包含控制字符');
+      const timeoutRaw = valueOf('channel-qqbot-timeout').trim();
+      const timeout = timeoutRaw ? Number(timeoutRaw) : 10;
+      if (!Number.isInteger(timeout) || timeout < 1 || timeout > 120) {
+        throw new Error('QQ 机器人超时必须是 1-120 的整数');
+      }
+      return {
+        account_id: accountId,
+        target_type: targetType,
+        target_id: targetId,
+        sandbox: isChecked('channel-qqbot-sandbox'),
+        timeout_seconds: timeout,
+      };
+    }
+
     if (type === 'bark') {
       const url = valueOf('channel-bark-url').trim();
       if (!url) throw new Error('请填写 Bark 服务地址');
@@ -2626,6 +2841,74 @@
     try {
       await apiRequest('/senders/' + encodeURIComponent(sender.id), { method: 'DELETE' });
       showToast('发信配置已删除', 'success');
+      await loadChannels();
+    } catch (err) {
+      setButtonLoading(button, false);
+      if (handleUnauthorized(err)) return;
+      showToast(err.message, 'error');
+      render();
+    }
+  }
+
+  async function handleQQBotAccountSubmit(form) {
+    const editor = state.qqbotAccountEditor;
+    if (!editor) return;
+    const isEdit = editor.mode === 'edit';
+    const name = valueOf('qqbot-account-name').trim();
+    if (!name) {
+      showFormError('qqbot-account-error', '请输入机器人账号名称');
+      return;
+    }
+    const body = { name };
+    if (!isEdit) {
+      const appId = valueOf('qqbot-account-app-id').trim();
+      const secret = valueOf('qqbot-account-secret').trim();
+      if (!appId) {
+        showFormError('qqbot-account-error', '请输入 AppID');
+        return;
+      }
+      if (!secret) {
+        showFormError('qqbot-account-error', '请输入 Client Secret');
+        return;
+      }
+      body.app_id = appId;
+      body.client_secret = secret;
+    } else {
+      const secret = valueOf('qqbot-account-secret').trim();
+      if (secret && secret !== '***') body.client_secret = secret;
+    }
+    const button = form.querySelector('button[type="submit"]');
+    setButtonLoading(button, true, isEdit ? '保存中…' : '创建中…');
+    showFormError('qqbot-account-error', '');
+    try {
+      if (isEdit) {
+        await apiRequest('/qqbot-accounts/' + encodeURIComponent(editor.account.id), {
+          method: 'PATCH',
+          body,
+        });
+      } else {
+        await apiRequest('/qqbot-accounts', { method: 'POST', body });
+      }
+      state.qqbotAccountEditor = null;
+      renderModal();
+      showToast(isEdit ? '机器人账号已更新' : '机器人账号已创建', 'success');
+      await loadChannels();
+    } catch (err) {
+      setButtonLoading(button, false);
+      if (handleUnauthorized(err)) return;
+      showFormError('qqbot-account-error', err.message);
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function deleteQQBotAccount(button) {
+    const account = (state.qqbotAccounts || []).find((item) => item.id === button.dataset.id);
+    if (!account) return;
+    if (!window.confirm(`确定删除机器人账号「${account.name}」吗？被 qq_bot 渠道引用的账号无法删除。`)) return;
+    setButtonLoading(button, true, '删除中…');
+    try {
+      await apiRequest('/qqbot-accounts/' + encodeURIComponent(account.id), { method: 'DELETE' });
+      showToast('机器人账号已删除', 'success');
       await loadChannels();
     } catch (err) {
       setButtonLoading(button, false);
@@ -3233,6 +3516,7 @@
       }
       const wasEdit = editor.mode === 'edit';
       state.channelEditor = null;
+    state.qqbotAccountEditor = null;
       renderModal();
       showToast(wasEdit ? '渠道已更新' : '渠道已创建', 'success');
       await loadChannels();
@@ -3320,7 +3604,9 @@
         loadChannels();
         break;
       case 'switch-channel-tab':
-        state.channelTab = element.dataset.tab === 'senders' ? 'senders' : 'channels';
+        state.channelTab = ['senders', 'qqbot-accounts'].includes(element.dataset.tab)
+          ? element.dataset.tab
+          : 'channels';
         render();
         break;
       case 'new-channel':
@@ -3336,6 +3622,17 @@
         break;
       case 'toggle-channel':
         toggleChannel(element);
+        break;
+      case 'new-qqbot-account':
+        openQQBotAccountEditor(null);
+        break;
+      case 'edit-qqbot-account': {
+        const account = (state.qqbotAccounts || []).find((item) => item.id === element.dataset.id);
+        if (account) openQQBotAccountEditor(account);
+        break;
+      }
+      case 'delete-qqbot-account':
+        deleteQQBotAccount(element);
         break;
       case 'new-sender':
         openSenderEditor(null);
@@ -3456,6 +3753,7 @@
     else if (formType === 'send') handleSendSubmit(form);
     else if (formType === 'notifications-filter') handleFilterSubmit(form);
     else if (formType === 'channel') handleChannelSubmit(form);
+    else if (formType === 'qqbot-account') handleQQBotAccountSubmit(form);
     else if (formType === 'sender') handleSenderSubmit(form);
     else if (formType === 'application') handleApplicationSubmit(form);
     else if (formType === 'route') handleRouteSubmit(form);
@@ -3473,7 +3771,7 @@
   });
 
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && (state.detail.id !== null || state.channelEditor || state.senderEditor || state.sendKeyEditor || state.newSendKey || state.adminKeyEditor || state.newAdminKey || state.applicationEditor || state.routeEditor)) {
+    if (event.key === 'Escape' && (state.detail.id !== null || state.channelEditor || state.qqbotAccountEditor || state.senderEditor || state.sendKeyEditor || state.newSendKey || state.adminKeyEditor || state.newAdminKey || state.applicationEditor || state.routeEditor)) {
       closeModal();
     }
   });
