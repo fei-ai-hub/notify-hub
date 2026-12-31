@@ -88,15 +88,17 @@ QQ 开放平台（AppID/AppSecret、Gateway WS、发送消息 API）
 qq_bot_accounts
   id              TEXT PRIMARY KEY
   name            TEXT NOT NULL UNIQUE
-  config          TEXT NOT NULL   -- 加密 JSON: {"app_id":"...","client_secret":"..."}
+  app_id          TEXT NOT NULL UNIQUE       -- 明文（非敏感字段）
+  client_secret   TEXT NOT NULL              -- AES-256-GCM 密文列
   created_at      TEXT NOT NULL
   updated_at      TEXT NOT NULL
 ```
 
 - `name`：去除首尾空白后 1-100 个字符，全局唯一；
-- `app_id`：必填，去除首尾空白后为 1-64 位数字字符串（实现前按 QQ 官方当前 AppID 格式复核）；`app_id` 全局唯一，避免同一机器人重复账号产生连接冲突；
-- `client_secret`：必填，只写敏感字段，去除首尾空白后 1-256 个 Unicode 字符且禁止控制字符；
-- `config` 使用现有 AES-256-GCM 机制加密后存储；API 响应、列表、快照和日志中的 `client_secret` 一律脱敏为 `***`；不使用明文列保存 secret。
+- `app_id`：必填，去除首尾空白后为 1-64 位数字字符串（实现前按 QQ 官方当前 AppID 格式复核）；使用独立明文列 `app_id` 并建立 `UNIQUE` 约束，支持索引/并发判重，避免在加密 JSON 内藏字段导致无法建立唯一约束；创建后**不可修改**；
+- `client_secret`：必填，只写敏感字段，去除首尾空白后 1-256 个 Unicode 字符且禁止控制字符；使用现有 AES-256-GCM 机制加密后写入 `client_secret` 密文列（列中只保存密文）；
+- API 响应、列表、快照和日志中的 `client_secret` 一律脱敏为 `***`；任何情况下不得把明文写入数据库、日志或错误响应；
+- `group_openid`/`user_openid` 按机器人 AppID（及环境）隔离；`app_id` 不可修改，重新扫码绑定到另一个 AppID 时必须新建账号，不能覆盖已有账号，否则引用该账号的渠道目标 ID 会失效；切换渠道 `sandbox` 环境后也可能需要重新获取目标 ID。
 
 ### 4.2 机器人账号管理 API（管理员）
 
@@ -107,10 +109,11 @@ qq_bot_accounts
 | `GET /api/v1/qqbot-accounts` | 列表，返回 `id/name/app_id/client_secret="***"/created_at/updated_at` |
 | `POST /api/v1/qqbot-accounts` | 创建：`{name, app_id?, client_secret?, bind_session_id?}`；手动需 `app_id`+`client_secret`；扫码可用 `bind_session_id` 替代/补齐凭证 |
 | `GET /api/v1/qqbot-accounts/{id}` | 获取单个账号（secret 脱敏） |
-| `PATCH /api/v1/qqbot-accounts/{id}` | 更新 `name`、`client_secret` 或通过 `bind_session_id` 重新绑定；`client_secret` 省略或 `***` 保留旧值，无旧值且回传 `***` 返回 `400` |
+| `PATCH /api/v1/qqbot-accounts/{id}` | 仅更新 `name`、`client_secret` 或通过 `bind_session_id` 重新绑定；`client_secret` 省略或 `***` 保留旧值，无旧值且回传 `***` 返回 `400`；请求包含 `app_id` 字段返回 `400`；扫码返回不同 `app_id` 返回 `409 qq_bot_account_app_id_mismatch` |
 | `DELETE /api/v1/qqbot-accounts/{id}` | 删除账号；仍被任一 `qq_bot` 渠道引用时返回 `409 qq_bot_account_in_use` |
 
 - `bind_session_id` 只作为创建/更新账号请求的顶层临时控制字段，**不写入账号配置或渠道配置**；
+- 通过 `bind_session_id` 创建账号时使用扫码返回的 `app_id`；若请求同时提供 `app_id` 且不一致返回 `400`；通过 `bind_session_id` 更新已有账号时，若扫码返回的 `app_id` 与账号原 `app_id` 不一致，返回 `409 qq_bot_account_app_id_mismatch`（必须新建账号，不能改绑 AppID）；
 - 账号 `app_id` 全局唯一、名称唯一冲突返回 `409 conflict`；不存在返回 `404 qq_bot_account_not_found`；
 - 账号创建/更新/删除后触发 bot-bridge 账号同步；删除账号前必须先解除所有 `qq_bot` 渠道引用（渠道改绑或删除）。
 
@@ -150,6 +153,7 @@ qq_bot_accounts
 
 - 渠道配置中没有 `client_secret`；密钥只在 `qq_bot_accounts` 管理，并按其只写规则脱敏/保留。
 - 渠道 PATCH 按整体替换 `config`（`account_id`、`target_type`、`target_id`、`sandbox`、`timeout_seconds`）；未知字段拒绝。
+- `target_id` 与账号 AppID（以及环境）绑定；更换 `account_id` 或切换 `sandbox` 后，管理员应重新获取目标 ID，旧目标 ID 无法保证有效。
 - 投递快照 `channel_config` 只包含 `account_id`、`target_type`、`target_id`、`sandbox`、`timeout_seconds` 等非敏感目标信息，不包含 `client_secret`、`AppID` 或任何 token；账号后续修改不影响历史快照。
 - 删除仍被 `qq_bot` 渠道引用的账号返回 `409 qq_bot_account_in_use`；删除渠道后释放引用。
 
@@ -204,9 +208,10 @@ qq_bot_accounts
 
 - 校验 `accountKey`、目标 `target_type`/`target_id`；
 - 调用官方 SDK 发送文本消息；
-- 每账号维护有界并发/速率控制（如信号量，默认并发上限可配置）；在 `timeout_seconds` 内拿不到执行机会或连接/token 未就绪时返回明确错误，不无限排队；QQ 平台返回 429/频控时记录错误，不在 bot-bridge 内自动重试；
-- `timeout_seconds` 同时约束等待账号连接/token 就绪和发送请求的总时长；notify-hub 侧内部 HTTP 超时略大于该值并受全局派发超时限制；
-- 失败返回结构化错误，不泄漏 secret/token；bot-bridge 不记录完整消息正文，仅记录目标/状态/错误摘要。
+- 每账号默认最大并发发送数为 `4`，可通过 `BOT_BRIDGE_MAX_CONCURRENT_SENDS_PER_ACCOUNT`（范围 1-32）配置；使用信号量限制，不建立无界队列；在超时预算内拿不到执行机会返回 `bridge_busy`（内部 HTTP 503），不无限排队；
+- `timeout_seconds` 作为单次发送总预算，覆盖等待账号连接/令牌就绪（含懒重连）和调用 QQ 官方 API；预算耗尽返回 `bridge_timeout`（HTTP 504）；notify-hub 内部 HTTP 超时设置为 `timeout_seconds + 1s` 但不突破全局派发超时；
+- QQ 平台返回 429/频控、权限错误或其他业务错误时返回 `platform_error`（保留平台错误码/消息摘要，脱敏、最多 512 字节），不在 bot-bridge 内自动重试；notify-hub 可按现有机制记录失败并手动重试；
+- 结构化内部错误统一为 `{error:{code,message}}`，错误码至少包括 `invalid_request`、`account_unavailable`、`bridge_busy`、`bridge_timeout`、`platform_error`；不泄漏 secret/token；bot-bridge 不记录完整消息正文，仅记录目标/状态/错误摘要。
 
 ### 6.4 目标 openid 捕获辅助（P1）
 
@@ -214,7 +219,8 @@ qq_bot_accounts
 - bot-bridge 从收到的官方事件中提取：
   - 群聊：`group_openid`（记录群目标）；
   - 单聊：`user_openid`（记录单聊目标）。
-- 仅在内存保存最近若干目标 ID 及时间戳（TTL 例如 10 分钟，按账号扫码/群隔离），不保存消息正文，不用于回复逻辑；接口返回候选目标供 notify-hub 管理台填入 `target_id`。
+- 仅在内存保存最近若干目标 ID 及时间戳（TTL 10 分钟，按账号隔离，每类最多保留最近 10 个目标），不保存消息正文，不用于回复逻辑；接口返回候选目标供 notify-hub 管理台填入 `target_id`；
+- 未捕获到任何目标时接口返回 `200` 和空数组 `{"groups":[],"c2c":[]}`，不作为错误；候选过期后自动清理；
 - 群事件中的 `member_openid` 不得混用为私聊 `user_openid`；私聊目标必须来自 `C2C_MESSAGE_CREATE` 事件；群目标需要机器人被 @ 且具备接收消息权限。
 - 若未启用目标捕获，用户仍可从 QQ 开放平台事件日志/调试面板复制 `group_openid`/`user_openid` 手动填写。
 
@@ -234,8 +240,10 @@ qq_bot_accounts
   → 临时会话立即销毁
 ```
 
-- 二维码过期自动刷新或提示重新生成；关闭弹窗/超时清理绑定会话；绑定会话使用高熵随机 ID、一次性领取、管理员鉴权后才可查询。
-- bot-bridge 侧绑定结果接口返回 secret 仅允许 notify-hub 调用一次，notify-hub 领取后立即 `DELETE` 该绑定会话；日志/错误响应不得包含 secret。
+- 二维码过期自动刷新或提示重新生成；关闭弹窗/超时清理绑定会话；绑定会话使用高熵随机 ID（至少 128 bit）、管理员鉴权后才可查询；
+- 绑定会话生命周期：默认 TTL 5 分钟，每个管理员凭据（Web 会话 ID 或管理员密钥 ID，需在鉴权上下文记录 principal）最多并发 3 个待处理会话，超过时优先取消最旧会话或返回 `409`；过期/取消/消费后立即从内存清理；
+- notify-hub 重启或进程崩溃会使所有未消费绑定会话失效，后续轮询返回 `bind_session_expired`/`404`，前端提示重新扫码；待保存的 secret 仅存在 notify-hub 进程内存，不持久化；
+- bot-bridge 侧绑定结果接口返回 secret 仅允许 notify-hub 领取一次，notify-hub 领取后立即 `DELETE` 该绑定会话；若领取后账号保存失败（如名称冲突），临时 secret 不再可复用，用户需重新扫码；日志/错误响应不得包含 secret；
 - 如果 connector 许可或平台流程不稳定，保留手动填写 `app_id`/`client_secret` 的主路径，扫码绑定不阻塞 P0。
 
 ### 6.6 未来多 IM 扩展边界
@@ -279,18 +287,20 @@ NOTIFY_BOT_BRIDGE_URL=http://bot-bridge:8080
 
 新增管理员接口（沿用管理员会话/管理员密钥权限、限流和审计规范）：
 
-- `POST /api/v1/qqbot/bind-sessions`：创建扫码绑定会话，返回 `{id, qr_svg_url, expires_at}`；服务端调用 bot-bridge 获取 QR URL，并生成同源二维码图片/数据；浏览器不接触 bot-bridge，也不接收 secret。
-- `GET /api/v1/qqbot/bind-sessions/{id}`：轮询返回 `{status, app_id?, error?}`，永不返回 `client_secret`。
+- `POST /api/v1/qqbot/bind-sessions`：创建扫码绑定会话，返回 `{id, qr_svg_url, expires_at}`；服务端调用 bot-bridge 获取 QR URL，并生成同源二维码图片/数据；浏览器不接触 bot-bridge，也不接收 secret；绑定会话绑定到发起请求的管理员凭据 principal（Web 会话 ID 或管理员密钥 ID，鉴权中间件需记录该标识），同一凭据的并发/过期规则见 6.5。
+- `GET /api/v1/qqbot/bind-sessions/{id}`：轮询返回 `{status, app_id?, error?}`，永不返回 `client_secret`；会话不存在/已过期/属于其他管理员凭据时返回 `404`（或 `bind_session_expired`），不泄露其他会话信息。
 - `GET /api/v1/qqbot/bind-sessions/{id}/qr`：返回本次会话二维码图片（同源、管理员鉴权，`image/svg+xml` 或 PNG）。
 - `DELETE /api/v1/qqbot/bind-sessions/{id}`：取消并清理会话。
-- 创建/更新账号 `POST/PATCH /api/v1/qqbot-accounts` 时支持顶层 `bind_session_id`；服务端校验会话未过期/未消费后取 `app_id`+`client_secret`，加密写入账号并立即销毁临时会话；响应仍只显示 `client_secret: "***"`。
-- `GET /api/v1/channels/{id}/qqbot-targets`：管理员查询该渠道账号最近捕获的候选目标 `{groups:[{id,last_seen_at}], c2c:[{id,last_seen_at}]}`，用于前端填入 `target_id`（P1）。
+- 创建/更新账号 `POST/PATCH /api/v1/qqbot-accounts` 时支持顶层 `bind_session_id`；服务端校验会话属于当前管理员凭据、未过期/未消费后取 `app_id`+`client_secret`，加密写入账号并立即销毁临时会话；会话不可用/已被消费返回 `400 invalid_request` 或 `bind_session_expired`，响应仍只显示 `client_secret: "***"`。
+- `GET /api/v1/channels/{id}/qqbot-targets`：管理员查询该渠道账号最近捕获的候选目标 `{groups:[{id,last_seen_at}], c2c:[{id,last_seen_at}]}`，无数据时返回空数组；用于前端填入 `target_id`（P1）。
 - `GET /api/v1/channels/{id}/qqbot-status`：可选，返回账号连接状态/最近错误摘要；不得泄露凭证。
 
 ### 7.4 投递行为
 
 - 路由/发送密钥/手动发送的选择、`min_severity` 过滤、`skipped` 判定和投递快照全部沿用现有逻辑；`qq_bot` 渠道被禁用时由 notify-hub 直接记录 `skipped`/`channel_disabled`，不调用 bot-bridge。
-- 实际投递时由 notify-hub 解析 `account_id`（缺失/账号不存在按配置错误记录失败，不发起外呼），调用 bot-bridge；成功/失败及尝试记录、手动重试、通知状态汇总完全复用现有流程。
+- 实际投递前由 notify-hub 解析 `account_id` 与渠道配置：
+  - 渠道记录缺失/不可读、`account_id` 引用缺失、账号配置无法解密或读取 → 与现有 `channel_unavailable` 语义一致，记录 `skipped`/`channel_unavailable`，不发起外呼；
+  - 配置可用后调用 bot-bridge；bot-bridge 不可达、账号不可用、`bridge_timeout`/`bridge_busy`、QQ 平台拒绝等属于实际投递失败，记录 `failed` 及尝试记录；成功/失败及手动重试、通知状态汇总完全复用现有流程。
 - `channel_config` 快照包含 `account_id`、`target_type`、`target_id`、`sandbox`、`timeout_seconds`，不包含任何机器人凭证。
 - 旧数据库升级：新增 `016_qq_bot_accounts.sql` 创建表；升级前按运维规范停容器备份；不修改既有表结构/历史数据。
 
@@ -309,6 +319,7 @@ NOTIFY_BOT_BRIDGE_URL=http://bot-bridge:8080
   - 渠道类型徽章增加 QQ 机器人颜色。
 - 渠道列表摘要显示账号名称/ID、目标类型、目标 ID、沙箱标记；`client_secret` 不出现。
 - 浏览器不直接请求 bot-bridge；所有请求经 notify-hub 管理 API，沿用登录会话、CSRF、权限与审计。
+- 管理台需提示：`target_id` 与机器人 AppID/环境绑定，切换账号或沙箱后需重新获取；机器人账号更换 AppID 必须新建账号，不能修改已有账号。
 
 ## 9. 网络部署方案
 
@@ -387,6 +398,7 @@ services:
 networks:
   notify-hub_default:
     external: true
+    name: notify-hub_default
 ```
 
 说明：
@@ -428,7 +440,7 @@ NOTIFY_BOT_BRIDGE_URL=http://bot-bridge:8080
 
 ### 9.5 网络生命周期注意
 
-- `notify-hub_default` 当前由 notify-hub Compose 项目拥有；bot-bridge 通过 `external: true` 加入。
+- `notify-hub_default` 当前由 notify-hub Compose 项目拥有；bot-bridge 通过 `external: true` 且显式 `name: notify-hub_default` 加入，避免 Compose 项目名前缀导致网络查找不一致。
 - 升级/重建 notify-hub 网络前先确认已有网络存在（`docker network inspect notify-hub_default`）；不要在 bot-bridge 仍在运行时删除该网络。
 - 如果未来接入更多服务或希望解耦网络所有权，迁移到独立的外部共享网络（例如 `notify-internal`），两个 Compose 都声明 external，并同步更新本设计与节点部署手册。
 - 部署顺序：先保证 `notify-hub_default` 存在并创建/启动 bot-bridge（或让 bot-bridge 先启动等待网络），再升级启动 notify-hub；bot-bridge 缺失时 notify-hub 仍可启动，QQ 渠道发送失败并记录，恢复后通过账号对账自动重连。
@@ -485,8 +497,8 @@ docker inspect bot-bridge --format 'readonly={{.HostConfig.ReadonlyRootfs}} capd
 
 实现阶段需覆盖：
 
-- Go 单元/HTTP 测试：`qq_bot_accounts` 加密/脱敏/唯一约束/删除引用冲突、`qq_bot` 配置校验、`account_id` 引用校验、`skipped`/失败/重试、内部客户端错误映射、账号同步/对账、绑定会话权限与过期清理；
-- Node 单元/集成测试：`qq` adapter 发送载荷、账号共享连接/凭证更新重建、token/WS 重连、错误脱敏、并发/超时/忙错误、扫码绑定会话一次性和目标 openid 提取（禁止群成员 ID 当 `user_openid`）；
+- Go 单元/HTTP 测试：`qq_bot_accounts` 加密/脱敏/唯一约束/删除引用冲突/`app_id` 不可变/扫码不同 AppID 冲突、`qq_bot` 配置校验、`account_id` 引用校验、`skipped`/`channel_unavailable` 与失败重试、内部客户端错误映射、账号同步/对账、绑定会话管理员凭据绑定/重启失效/过期清理；
+- Node 单元/集成测试：`qq` adapter 发送载荷、账号共享连接/凭证更新重建、token/WS 重连、错误脱敏、并发/超时/忙错误、扫码绑定会话一次性和目标 openid 提取（禁止群成员 ID 当 `user_openid`、空候选返回空数组）；
 - 数据库测试：`016_qq_bot_accounts.sql` 新表/既有数据保留、旧库升级；
 - Docker E2E：mock QQ 官方 API/WS 服务验证完整通知投递、失败记录、重试和账号/渠道同步，验证既有 `im_push_bridge` 不受影响；
 - 浏览器 E2E：机器人账号管理（创建/编辑/脱敏/引用保护/扫码占位流程）、`qq_bot` 渠道创建/编辑、摘要脱敏、目标捕获辅助和路由/跳过；
