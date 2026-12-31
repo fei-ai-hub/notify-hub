@@ -18,14 +18,17 @@ Examples:
 """
 
 import argparse
+import base64
 import email
 import email.header
+import hashlib
 import http.cookiejar
 import json
 import os
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -211,6 +214,269 @@ class SMTPHandler(StreamRequestHandler):
                 self.wfile.write(b"250 OK\r\n")
 
 
+class QQMockState:
+    """Thread-safe shared state for the mock QQ HTTP and WebSocket servers."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.token_requests = []
+        self.gateway_requests = []
+        self.identify_payloads = []
+        self.send_requests = []
+        self.active_ws = 0
+        self.total_ws = 0
+        self.fail_mode = False
+        self.error_message = "mock platform error"
+
+    def set_fail(self, fail_mode, message=None):
+        with self.lock:
+            self.fail_mode = bool(fail_mode)
+            if message is not None:
+                self.error_message = message
+
+    def record(self, attr, value):
+        with self.lock:
+            getattr(self, attr).append(value)
+
+    def ws_opened(self):
+        with self.lock:
+            self.active_ws += 1
+            self.total_ws += 1
+
+    def ws_closed(self):
+        with self.lock:
+            self.active_ws = max(0, self.active_ws - 1)
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "token_requests": [dict(item) for item in self.token_requests],
+                "gateway_requests": [dict(item) for item in self.gateway_requests],
+                "identify_payloads": [dict(item) for item in self.identify_payloads],
+                "send_requests": [dict(item) for item in self.send_requests],
+                "active_ws": self.active_ws,
+                "total_ws": self.total_ws,
+                "fail_mode": self.fail_mode,
+            }
+
+
+class QQMockHTTPHandler(BaseHTTPRequestHandler):
+    server_version = "notify-hub-e2e-qq"
+
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length else b""
+        try:
+            return json.loads(raw.decode("utf-8")) if raw else {}
+        except json.JSONDecodeError:
+            return {}
+
+    def _send_json(self, status, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/gateway":
+            self.server.state.record(
+                "gateway_requests",
+                {"authorization": self.headers.get("Authorization", "")},
+            )
+            self._send_json(
+                200,
+                {
+                    "url": f"ws://{self.server.public_host}:{self.server.ws_port}/websocket",
+                },
+            )
+            return
+        self._send_json(404, {"code": 404, "message": "not found"})
+
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        body = self._read_json()
+        if path == "/app/getAppAccessToken":
+            self.server.state.record(
+                "token_requests",
+                {
+                    "path": path,
+                    "body": body,
+                    "authorization": self.headers.get("Authorization", ""),
+                },
+            )
+            self._send_json(
+                200,
+                {"access_token": "mock-access-token", "expires_in": 7200},
+            )
+            return
+
+        match = None
+        for kind, prefix in (("groups", "/v2/groups/"), ("users", "/v2/users/")):
+            if path.startswith(prefix) and path.endswith("/messages"):
+                target = path[len(prefix) : -len("/messages")]
+                match = (kind, urllib.parse.unquote(target))
+                break
+        if match:
+            kind, target_id = match
+            self.server.state.record(
+                "send_requests",
+                {
+                    "method": "POST",
+                    "path": path,
+                    "kind": kind,
+                    "target_id": target_id,
+                    "headers": {
+                        "authorization": self.headers.get("Authorization", ""),
+                        "content-type": self.headers.get("Content-Type", ""),
+                    },
+                    "body": body,
+                },
+            )
+            with self.server.state.lock:
+                fail_mode = self.server.state.fail_mode
+                error_message = self.server.state.error_message
+            if fail_mode:
+                self._send_json(400, {"code": 22009, "message": error_message})
+                return
+            self._send_json(
+                200,
+                {
+                    "id": "mock-qq-message",
+                    "timestamp": "2026-12-31T00:00:00+08:00",
+                },
+            )
+            return
+        self._send_json(404, {"code": 404, "message": "not found"})
+
+    def log_message(self, _format, *args):
+        pass
+
+
+class QQMockWebSocketHandler(StreamRequestHandler):
+    """Minimal RFC6455 server implementing QQ gateway HELLO/IDENTIFY/READY."""
+
+    def _send_frame(self, opcode, payload):
+        header = bytearray([0x80 | opcode])
+        length = len(payload)
+        if length < 126:
+            header.append(length)
+        elif length < 65536:
+            header.append(126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(127)
+            header.extend(struct.pack("!Q", length))
+        self.wfile.write(bytes(header) + payload)
+        self.wfile.flush()
+
+    def _send_json(self, payload):
+        self._send_frame(1, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+    def _read_frame(self):
+        first_two = self.rfile.read(2)
+        if len(first_two) < 2:
+            return None, b"", False
+        b1, b2 = first_two[0], first_two[1]
+        fin = bool(b1 & 0x80)
+        opcode = b1 & 0x0F
+        masked = bool(b2 & 0x80)
+        length = b2 & 0x7F
+        if length == 126:
+            raw = self.rfile.read(2)
+            if len(raw) < 2:
+                return None, b"", False
+            length = struct.unpack("!H", raw)[0]
+        elif length == 127:
+            raw = self.rfile.read(8)
+            if len(raw) < 8:
+                return None, b"", False
+            length = struct.unpack("!Q", raw)[0]
+        mask = self.rfile.read(4) if masked else b""
+        payload = self.rfile.read(length)
+        if len(payload) < length:
+            return None, b"", False
+        if masked:
+            payload = bytes(
+                byte ^ mask[index % 4] for index, byte in enumerate(payload)
+            )
+        return opcode, payload, fin
+
+    def handle(self):
+        request_line = self.rfile.readline()
+        if not request_line:
+            return
+        headers = {}
+        while True:
+            line = self.rfile.readline()
+            if not line or line in (b"\r\n", b"\n"):
+                break
+            name, _, value = line.decode("latin1").partition(":")
+            headers[name.strip().lower()] = value.strip()
+        key = headers.get("sec-websocket-key", "")
+        accept = base64.b64encode(
+            hashlib.sha1(
+                (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")
+            ).digest()
+        ).decode("ascii")
+        self.wfile.write(
+            (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            ).encode("ascii")
+        )
+        self.wfile.flush()
+        self.server.state.ws_opened()
+        try:
+            self._send_json({"op": 10, "d": {"heartbeat_interval": 45000}})
+            while True:
+                opcode, payload, _fin = self._read_frame()
+                if opcode is None:
+                    break
+                if opcode == 8:
+                    self._send_frame(8, payload[:2] if len(payload) >= 2 else b"")
+                    break
+                if opcode == 9:
+                    self._send_frame(10, payload)
+                    continue
+                if opcode != 1:
+                    continue
+                try:
+                    packet = json.loads(payload.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if packet.get("op") == 1:
+                    self._send_json({"op": 11})
+                elif packet.get("op") == 2:
+                    self.server.state.record("identify_payloads", packet.get("d", {}))
+                    self._send_json(
+                        {
+                            "op": 0,
+                            "s": 1,
+                            "t": "READY",
+                            "d": {
+                                "session_id": "mock-session",
+                                "user": {
+                                    "id": "mock-bot",
+                                    "username": "mock-bot",
+                                    "bot": True,
+                                },
+                                "shard": [0, 1],
+                            },
+                        }
+                    )
+                elif packet.get("op") == 6:
+                    self._send_json({"op": 0, "s": 2, "t": "RESUMED", "d": {}})
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            self.server.state.ws_closed()
+
+
 class Mocks:
     def __init__(self, log_dir):
         self.log_dir = Path(log_dir)
@@ -232,6 +498,17 @@ class Mocks:
         self.smtpd.allow_reuse_address = True
         self.smtpd.log_path = str(self.log_dir / "email.jsonl")
 
+        self.qq_state = QQMockState()
+        self.qq_wsd = ThreadingTCPServer(("0.0.0.0", 0), QQMockWebSocketHandler)
+        self.qq_wsd.daemon_threads = True
+        self.qq_wsd.allow_reuse_address = True
+        self.qq_wsd.state = self.qq_state
+        self.qq_httpd = ThreadingHTTPServer(("0.0.0.0", 0), QQMockHTTPHandler)
+        self.qq_httpd.daemon_threads = True
+        self.qq_httpd.state = self.qq_state
+        self.qq_httpd.ws_port = self.qq_wsd.server_address[1]
+        self.qq_httpd.public_host = "host.docker.internal"
+
         self.threads = []
 
     @property
@@ -250,14 +527,36 @@ class Mocks:
     def smtp_port(self):
         return self.smtpd.server_address[1]
 
+    @property
+    def qq_http_port(self):
+        return self.qq_httpd.server_address[1]
+
+    @property
+    def qq_ws_port(self):
+        return self.qq_wsd.server_address[1]
+
     def start(self):
-        for server in (self.httpd, self.im_push_httpd, self.bark_httpd, self.smtpd):
+        for server in (
+            self.httpd,
+            self.im_push_httpd,
+            self.bark_httpd,
+            self.smtpd,
+            self.qq_wsd,
+            self.qq_httpd,
+        ):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             self.threads.append(thread)
 
     def stop(self):
-        for server in (self.httpd, self.im_push_httpd, self.bark_httpd, self.smtpd):
+        for server in (
+            self.httpd,
+            self.im_push_httpd,
+            self.bark_httpd,
+            self.smtpd,
+            self.qq_wsd,
+            self.qq_httpd,
+        ):
             server.shutdown()
             server.server_close()
 
@@ -389,6 +688,14 @@ class Suite:
         else:
             self.failed += 1
             print(f"FAIL  {name}" + (f"  [{detail}]" if detail else ""), flush=True)
+
+    def wait_for(self, description, predicate, timeout=10):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.1)
+        return False
 
     def create_channel(self, name, kind, config):
         return self.client.request(
@@ -2596,6 +2903,415 @@ class Suite:
         )
         self.check("重试不存在通知返回 404", status == 404, f"{status} {body}")
 
+        # 8.5 QQ official bot channel through bot-bridge container and mock QQ platform.
+        qq_state = self.mocks.qq_state
+        qq_secret = f"e2e-qq-secret-{self.suffix}"
+        qq_account_name = f"qq-account-{self.suffix}"
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/qqbot-accounts",
+            {
+                "name": qq_account_name,
+                "app_id": "1000000001",
+                "client_secret": qq_secret,
+            },
+        )
+        qq_account_id = body.get("id") if isinstance(body, dict) else None
+        self.check(
+            "创建 QQ 机器人账号返回 201 且 secret 脱敏",
+            status == 201
+            and isinstance(qq_account_id, str)
+            and body.get("app_id") == "1000000001"
+            and body.get("client_secret") == "***"
+            and qq_secret not in json.dumps(body, ensure_ascii=False),
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request("GET", "/api/v1/qqbot-accounts")
+        self.check(
+            "QQ 机器人账号列表不泄露 secret",
+            status == 200
+            and any(item.get("id") == qq_account_id for item in body.get("items", []))
+            and body.get("items", [{}])[0].get("client_secret") == "***"
+            and qq_secret not in json.dumps(body, ensure_ascii=False),
+            f"{status} {body}",
+        )
+        status, _, body = self.create_channel(
+            f"qq-bad-account-{self.suffix}",
+            "qq_bot",
+            {
+                "account_id": "missing-account",
+                "target_type": "group",
+                "target_id": "group-openid",
+            },
+        )
+        self.check(
+            "qq_bot 渠道引用不存在账号返回 400",
+            status == 400 and body.get("error", {}).get("code") == "invalid_request",
+            f"{status} {body}",
+        )
+
+        qq_config = {
+            "account_id": qq_account_id,
+            "target_type": "group",
+            "target_id": "group-openid",
+            "sandbox": False,
+            "timeout_seconds": 5,
+        }
+        status, _, body = self.create_channel(
+            f"qq-channel-{self.suffix}", "qq_bot", qq_config
+        )
+        qq_channel_id = body.get("id") if isinstance(body, dict) else None
+        self.check(
+            "创建 qq_bot 渠道返回 201 且不包含账号 secret",
+            status == 201
+            and isinstance(qq_channel_id, str)
+            and body.get("type") == "qq_bot"
+            and body.get("config", {}).get("account_id") == qq_account_id
+            and body.get("config", {}).get("target_type") == "group"
+            and qq_secret not in json.dumps(body, ensure_ascii=False),
+            f"{status} {body}",
+        )
+        connected = self.wait_for(
+            "QQ bot-bridge account websocket",
+            lambda: qq_state.snapshot()["active_ws"] >= 1,
+            timeout=15,
+        )
+        self.check(
+            "bot-bridge 同步账号并建立 QQ WebSocket 连接",
+            connected,
+            str(qq_state.snapshot()["active_ws"]),
+        )
+        qq_token_ok = any(
+            isinstance(item.get("body"), dict)
+            and item["body"].get("appId") == "1000000001"
+            and item["body"].get("clientSecret") == qq_secret
+            for item in qq_state.snapshot()["token_requests"]
+        )
+        self.check(
+            "bot-bridge 使用同步账号凭证获取 QQ access token",
+            qq_token_ok,
+            str(qq_state.snapshot()["token_requests"])[:300],
+        )
+
+        qq_title = f"QQ 通知-{self.suffix}"
+        qq_content = f"QQ 主动消息正文-{self.suffix}"
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/notifications",
+            {
+                "title": qq_title,
+                "content": qq_content,
+                "severity": "warning",
+                "channels": [qq_channel_id],
+            },
+        )
+        qq_deliveries = body.get("deliveries", []) if isinstance(body, dict) else []
+        qq_delivery = qq_deliveries[0] if len(qq_deliveries) == 1 else {}
+        qq_snapshot = qq_delivery.get("channel_config", {})
+        self.check(
+            "QQ 渠道通知投递成功且快照不含凭证",
+            status == 201
+            and body.get("status") == "success"
+            and qq_delivery.get("channel_type") == "qq_bot"
+            and qq_delivery.get("status") == "success"
+            and len(qq_delivery.get("attempts", [])) == 1
+            and qq_delivery.get("attempts", [{}])[0].get("status") == "success"
+            and qq_snapshot.get("account_id") == qq_account_id
+            and qq_snapshot.get("target_type") == "group"
+            and qq_snapshot.get("target_id") == "group-openid"
+            and qq_snapshot.get("sandbox") is False
+            and qq_snapshot.get("timeout_seconds") == 5
+            and "client_secret" not in qq_snapshot
+            and "app_id" not in qq_snapshot
+            and qq_secret not in json.dumps(body, ensure_ascii=False),
+            f"{status} {body}",
+        )
+        qq_send_requests = qq_state.snapshot()["send_requests"]
+        self.check(
+            "Mock QQ 平台收到主动群消息请求",
+            len(qq_send_requests) == 1
+            and qq_send_requests[0].get("kind") == "groups"
+            and qq_send_requests[0].get("target_id") == "group-openid"
+            and qq_send_requests[0].get("body") == {
+                "content": f"{qq_title}\n{qq_content}",
+                "msg_type": 0,
+            }
+            and qq_send_requests[0].get("headers", {}).get("authorization")
+            == "QQBot mock-access-token",
+            str(qq_send_requests),
+        )
+
+        status, _, body = self.client.request(
+            "DELETE", f"/api/v1/qqbot-accounts/{qq_account_id}"
+        )
+        self.check(
+            "被 qq_bot 渠道引用的账号禁止删除",
+            status == 409
+            and body.get("error", {}).get("code") == "qq_bot_account_in_use",
+            f"{status} {body}",
+        )
+
+        self.mocks.qq_state.set_fail(
+            True,
+            f"rejected {qq_content} {qq_secret} access_token=mock-access-token",
+        )
+        fail_title = f"QQ 失败-{self.suffix}"
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/notifications",
+            {
+                "title": fail_title,
+                "content": qq_content,
+                "severity": "info",
+                "channels": [qq_channel_id],
+            },
+        )
+        qq_fail_delivery = (
+            body.get("deliveries", [{}])[0] if isinstance(body, dict) else {}
+        )
+        self.check(
+            "QQ 平台拒绝时投递失败且错误脱敏",
+            status == 201
+            and body.get("status") == "failed"
+            and qq_fail_delivery.get("status") == "failed"
+            and len(qq_fail_delivery.get("attempts", [])) == 1
+            and "22009" in qq_fail_delivery.get("error", "")
+            and qq_secret not in json.dumps(body, ensure_ascii=False)
+            and qq_content not in qq_fail_delivery.get("error", "")
+            and "mock-access-token" not in qq_fail_delivery.get("error", ""),
+            f"{status} {body}",
+        )
+        qq_fail_notification_id = body.get("id") if isinstance(body, dict) else None
+        self.mocks.qq_state.set_fail(False)
+        status, _, body = self.client.request(
+            "POST", f"/api/v1/notifications/{qq_fail_notification_id}/retry"
+        )
+        qq_retry_delivery = (
+            body.get("deliveries", [{}])[0] if isinstance(body, dict) else {}
+        )
+        self.check(
+            "QQ 平台恢复后手动重试成功",
+            status == 200
+            and body.get("status") == "success"
+            and qq_retry_delivery.get("status") == "success"
+            and len(qq_retry_delivery.get("attempts", [])) == 2
+            and qq_retry_delivery.get("attempts", [{}])[0].get("status") == "failed"
+            and qq_retry_delivery.get("attempts", [{}, {}])[1].get("status") == "success",
+            f"{status} {body}",
+        )
+
+        qq_skip_secret = f"e2e-qq-skip-secret-{self.suffix}"
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/qqbot-accounts",
+            {
+                "name": f"qq-skip-account-{self.suffix}",
+                "app_id": "1000000002",
+                "client_secret": qq_skip_secret,
+            },
+        )
+        qq_skip_account_id = body.get("id") if isinstance(body, dict) else None
+        self.check(
+            "创建禁用渠道用 QQ 账号返回 201",
+            status == 201 and isinstance(qq_skip_account_id, str),
+            f"{status} {body}",
+        )
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/channels",
+            {
+                "name": f"qq-skip-channel-{self.suffix}",
+                "type": "qq_bot",
+                "enabled": False,
+                "config": {
+                    "account_id": qq_skip_account_id,
+                    "target_type": "c2c",
+                    "target_id": "user-openid",
+                    "timeout_seconds": 5,
+                },
+            },
+        )
+        qq_skip_channel_id = body.get("id") if isinstance(body, dict) else None
+        self.check(
+            "创建禁用 qq_bot 渠道返回 201",
+            status == 201 and isinstance(qq_skip_channel_id, str),
+            f"{status} {body}",
+        )
+        skip_connected = self.wait_for(
+            "disabled channel account still connects",
+            lambda: qq_state.snapshot()["active_ws"] >= 2,
+            timeout=15,
+        )
+        self.check(
+            "禁用 qq_bot 渠道仍保留账号连接",
+            skip_connected,
+            str(qq_state.snapshot()["active_ws"]),
+        )
+        status, _, body = self.client.request(
+            "POST",
+            "/api/v1/applications",
+            {"name": f"qq-app-{self.suffix}"},
+        )
+        qq_app_id = body.get("id") if isinstance(body, dict) else None
+        self.check(
+            "创建 QQ 测试应用返回 201",
+            status == 201 and isinstance(qq_app_id, str),
+            f"{status} {body}",
+        )
+        status, _, body = self.create_route(
+            qq_app_id,
+            f"qq-skip-route-{self.suffix}",
+            [{"channel_id": qq_skip_channel_id, "min_severity": "info"}],
+        )
+        qq_skip_route_id = body.get("id") if isinstance(body, dict) else None
+        self.check(
+            "创建绑定禁用 qq_bot 渠道的路由返回 201",
+            status == 201 and isinstance(qq_skip_route_id, str),
+            f"{status} {body}",
+        )
+        status, _, body = self.create_send_key(
+            qq_app_id, qq_skip_route_id, f"qq-skip-key-{self.suffix}"
+        )
+        qq_skip_api_key = body.get("api_key") if isinstance(body, dict) else None
+        self.check(
+            "创建 QQ 路由发送密钥返回 201",
+            status == 201 and isinstance(qq_skip_api_key, str),
+            f"{status} {body}",
+        )
+        sends_before_skip = len(qq_state.snapshot()["send_requests"])
+        qq_skip_client = APIClient(self.client.base_url, qq_skip_api_key or "")
+        status, _, body = self.send_via_key(
+            qq_skip_client,
+            f"QQ 跳过-{self.suffix}",
+            "disabled qq channel must be skipped",
+            severity="info",
+        )
+        qq_skip_delivery = (
+            body.get("deliveries", [{}])[0] if isinstance(body, dict) else {}
+        )
+        self.check(
+            "禁用 qq_bot 渠道经路由发送记录 skipped 且不调用 bot-bridge",
+            status == 201
+            and body.get("status") == "skipped"
+            and qq_skip_delivery.get("status") == "skipped"
+            and qq_skip_delivery.get("skip_reason") == "channel_disabled"
+            and len(qq_skip_delivery.get("attempts", [])) == 0
+            and len(qq_state.snapshot()["send_requests"]) == sends_before_skip,
+            f"{status} {body}",
+        )
+
+        before_release_ws = qq_state.snapshot()["active_ws"]
+        status, _, _ = self.client.request(
+            "DELETE", f"/api/v1/channels/{qq_channel_id}"
+        )
+        self.check("删除未绑定路由的 qq_bot 渠道返回 204", status == 204, str(status))
+        status, _, _ = self.client.request(
+            "DELETE", f"/api/v1/qqbot-accounts/{qq_account_id}"
+        )
+        self.check("删除无引用 QQ 账号返回 204", status == 204, str(status))
+        released = self.wait_for(
+            "QQ bot-bridge account connection release",
+            lambda: qq_state.snapshot()["active_ws"] < before_release_ws,
+            timeout=10,
+        )
+        self.check(
+            "删除渠道与账号后 bot-bridge 释放对应连接",
+            released,
+            f"before={before_release_ws} after={qq_state.snapshot()['active_ws']}",
+        )
+
+        # 8.6 Container and network safety checks for bot-bridge.
+        port_result = subprocess.run(
+            ["docker", "port", "bot-bridge-e2e"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.check(
+            "bot-bridge 未发布宿主机端口（docker port 为空）",
+            port_result.returncode == 0 and port_result.stdout.strip() == "",
+            f"rc={port_result.returncode} out={port_result.stdout!r} err={port_result.stderr!r}",
+        )
+        inspect_result = subprocess.run(
+            [
+                "docker",
+                "inspect",
+                "bot-bridge-e2e",
+                "--format",
+                "{{json .HostConfig.PortBindings}}",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.check(
+            "bot-bridge PortBindings 为空",
+            inspect_result.returncode == 0
+            and inspect_result.stdout.strip() in ("", "{}", "null"),
+            f"rc={inspect_result.returncode} out={inspect_result.stdout!r} err={inspect_result.stderr!r}",
+        )
+        network_result = subprocess.run(
+            [
+                "docker",
+                "network",
+                "inspect",
+                "notify-hub-e2e_default",
+                "--format",
+                "{{range .Containers}}{{.Name}} {{end}}",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        network_names = sorted(network_result.stdout.split())
+        self.check(
+            "notify-hub-e2e_default 网络成员仅为 notify-hub 与 bot-bridge",
+            network_result.returncode == 0
+            and network_names == ["bot-bridge-e2e", "notify-hub-e2e"],
+            f"rc={network_result.returncode} names={network_names} err={network_result.stderr!r}",
+        )
+        security_result = subprocess.run(
+            [
+                "docker",
+                "inspect",
+                "bot-bridge-e2e",
+                "--format",
+                "{{.HostConfig.ReadonlyRootfs}}|{{.HostConfig.CapDrop}}|{{.Config.User}}",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        security_parts = security_result.stdout.strip().split("|")
+        self.check(
+            "bot-bridge 只读根文件系统、去全部 capability 且以 10001 运行",
+            security_result.returncode == 0
+            and len(security_parts) == 3
+            and security_parts[0] == "true"
+            and "ALL" in security_parts[1]
+            and security_parts[2] == "10001:10001",
+            f"rc={security_result.returncode} out={security_result.stdout!r} err={security_result.stderr!r}",
+        )
+        bridge_health = subprocess.run(
+            [
+                "docker",
+                "exec",
+                "notify-hub-e2e",
+                "wget",
+                "-qO-",
+                "http://bot-bridge:8080/healthz",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.check(
+            "notify-hub 可通过专用网络访问 bot-bridge /healthz",
+            bridge_health.returncode == 0
+            and json.loads(bridge_health.stdout or "{}").get("status") == "ok",
+            f"rc={bridge_health.returncode} out={bridge_health.stdout!r} err={bridge_health.stderr!r}",
+        )
+
         # 9. Request size and malformed JSON.
         large = {
             "title": "too-large",
@@ -2680,13 +3396,17 @@ def run_command(command, env, check=True, capture=False):
     return subprocess.run(command, **kwargs)
 
 
-def image_exists():
+def image_exists(image=IMAGE):
     result = subprocess.run(
-        ["docker", "image", "inspect", IMAGE],
+        ["docker", "image", "inspect", image],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     return result.returncode == 0
+
+
+def required_images_exist():
+    return image_exists(IMAGE) and image_exists("bot-bridge:e2e")
 
 
 def build_image(env):
@@ -2723,11 +3443,12 @@ def wait_for_health(base_url, timeout=90):
 
 
 def print_compose_logs(env):
-    run_command(
-        compose_command() + ["logs", "--no-color", "--tail=100", "notify-hub"],
-        env,
-        check=False,
-    )
+    for service in ("notify-hub", "bot-bridge"):
+        run_command(
+            compose_command() + ["logs", "--no-color", "--tail=100", service],
+            env,
+            check=False,
+        )
 
 
 def parse_args():
@@ -2790,13 +3511,14 @@ def main():
 
     mocks = Mocks(mock_dir)
     mocks.start()
+    env["QQ_MOCK_HTTP_PORT"] = str(mocks.qq_http_port)
     print(f"==> Mock 日志目录: {mock_dir}", flush=True)
     print(f"==> API: {base_url}", flush=True)
 
     success = False
     try:
         compose_down(env)
-        if args.build or not image_exists():
+        if args.build or not required_images_exist():
             build_image(env)
 
         print("==> 启动隔离的 Docker Compose 环境", flush=True)

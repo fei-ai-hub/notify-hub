@@ -25,9 +25,9 @@
 
 ## 环境与地址映射
 
-- SDK 1.1.0 默认统一使用 `https://api.bot.qq.com`，本次验证未设置自定义地址。
-- 未验证到独立的旧版沙箱域名；bot-bridge 不硬编码已废弃的旧域名，`sandbox` 仍作为显式配置字段传入并通过 `accountKey = account_id + ":" + sandbox` 隔离连接、令牌和目标 ID。
-- 若 QQ 官方后续为沙箱提供独立 API/网关地址，仅需调整 bot-bridge adapter 的地址映射常量并更新本文档。
+- 本次验证使用 SDK 1.1.0 默认地址：API/网关 `https://api.sgroup.qq.com`、token `https://bots.qq.com`。
+- 未验证到独立的旧版沙箱域名；bot-bridge 默认使用上述地址，支持通过测试/部署环境覆盖 base URL；`sandbox` 仍作为显式配置字段传入并通过 `accountKey = account_id + ":" + sandbox` 隔离连接、令牌和目标 ID。
+- 若 QQ 官方后续为沙箱提供独立 API/网关地址，仅需调整 bot-bridge adapter 的地址映射或环境配置并更新本文档。
 
 ## P1 connector 许可结论
 

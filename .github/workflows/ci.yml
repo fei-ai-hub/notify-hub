@@ -82,6 +82,23 @@ jobs:
           fi
           "$govulncheck_bin" ./...
 
+  bot_bridge:
+    name: bot-bridge
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "22.24.0"
+          cache: npm
+          cache-dependency-path: bot-bridge/package-lock.json
+      - name: Test bot-bridge
+        working-directory: bot-bridge
+        run: |
+          npm ci
+          npm test
+
   docker_build:
     name: docker-build
     runs-on: ubuntu-latest
@@ -98,6 +115,15 @@ jobs:
           tags: notify-hub:ci
           cache-from: type=gha,scope=notify-hub-docker
           cache-to: type=gha,mode=max,scope=notify-hub-docker
+      - name: Docker build bot-bridge
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: bot-bridge
+          file: bot-bridge/Dockerfile
+          push: false
+          tags: bot-bridge:ci
+          cache-from: type=gha,scope=bot-bridge-docker
+          cache-to: type=gha,mode=max,scope=bot-bridge-docker
 
   e2e:
     name: e2e
@@ -180,7 +206,7 @@ jobs:
 
   test:
     name: test
-    needs: [lint, unit, security, docker_build]
+    needs: [lint, unit, security, bot_bridge, docker_build]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -190,10 +216,11 @@ jobs:
           LINT_RESULT: ${{ needs.lint.result }}
           UNIT_RESULT: ${{ needs.unit.result }}
           SECURITY_RESULT: ${{ needs.security.result }}
+          BOT_BRIDGE_RESULT: ${{ needs.bot_bridge.result }}
           DOCKER_BUILD_RESULT: ${{ needs.docker_build.result }}
         run: |
           set -euo pipefail
-          for result in "$LINT_RESULT" "$UNIT_RESULT" "$SECURITY_RESULT" "$DOCKER_BUILD_RESULT"; do
+          for result in "$LINT_RESULT" "$UNIT_RESULT" "$SECURITY_RESULT" "$BOT_BRIDGE_RESULT" "$DOCKER_BUILD_RESULT"; do
             if [ "$result" != "success" ]; then
               echo "::error::parallel test job did not succeed: ${result}"
               exit 1
