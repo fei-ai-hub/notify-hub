@@ -47,6 +47,12 @@ var (
 	ErrSenderNotFound = errors.New("sender not found")
 	// ErrSenderInUse marks a sender still referenced by one or more channels.
 	ErrSenderInUse = errors.New("sender is in use")
+	// ErrQQBotAccountNotFound marks an unknown shared QQ bot account.
+	ErrQQBotAccountNotFound = errors.New("qq bot account not found")
+	// ErrQQBotAccountInUse marks an account still referenced by a qq_bot channel.
+	ErrQQBotAccountInUse = errors.New("qq bot account is in use")
+	// ErrQQBotAccountAppIDMismatch marks a bind attempt for a different AppID.
+	ErrQQBotAccountAppIDMismatch = errors.New("qq bot account app_id mismatch")
 	// ErrSendKeyNotFound marks an unknown managed send API key.
 	ErrSendKeyNotFound = errors.New("send key not found")
 	// ErrAdminKeyNotFound marks an unknown managed administrator API key.
