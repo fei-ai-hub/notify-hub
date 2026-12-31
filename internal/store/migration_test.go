@@ -842,3 +842,74 @@ func TestMigration015AddsSendRoutesAndPreservesLegacyScopes(t *testing.T) {
 		t.Fatalf("RouteChannelInUse(ch_new) = %v, %v, want true", inUse, err)
 	}
 }
+
+func TestMigration016QQBotAccountsPreservesExistingData(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "migration016.db")
+	db := createLegacyDatabaseBefore(t, path, "016_qq_bot_accounts.sql")
+	createdAt := "2026-12-31T00:00:00.123456789Z"
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO channels (id, name, type, enabled, config, created_at, updated_at)
+		VALUES ('ch_legacy', 'legacy-log', 'log', 1, '{}', ?, ?)`, createdAt, createdAt); err != nil {
+		t.Fatalf("insert legacy channel: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close legacy database: %v", err)
+	}
+
+	st, err := Open(ctx, path, testStoreKey)
+	if err != nil {
+		t.Fatalf("open migrated database: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	var count int
+	if err := st.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM schema_migrations WHERE version = '016_qq_bot_accounts.sql'`).Scan(&count); err != nil {
+		t.Fatalf("check migration 016: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("migration 016 count = %d, want 1", count)
+	}
+	if _, err := st.GetChannel(ctx, "ch_legacy"); err != nil {
+		t.Fatalf("legacy channel after migration: %v", err)
+	}
+
+	var columns int
+	rows, err := st.db.QueryContext(ctx, `PRAGMA table_info(qq_bot_accounts)`)
+	if err != nil {
+		t.Fatalf("pragma table_info: %v", err)
+	}
+	for rows.Next() {
+		columns++
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("close table_info rows: %v", err)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("table_info rows: %v", err)
+	}
+	if columns != 6 {
+		t.Fatalf("qq_bot_accounts columns = %d, want 6", columns)
+	}
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if err := st.CreateQQBotAccount(ctx, &model.QQBotAccount{
+		ID: "qqa_legacy_db", Name: "ops", AppID: "1000000001",
+		ClientSecret: "secret", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("CreateQQBotAccount() on migrated database: %v", err)
+	}
+	if err := st.CreateQQBotAccount(ctx, &model.QQBotAccount{
+		ID: "qqa_duplicate_name", Name: "ops", AppID: "1000000002",
+		ClientSecret: "secret2", CreatedAt: now, UpdatedAt: now,
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("migrated unique name constraint error = %v, want ErrConflict", err)
+	}
+	if err := st.CreateQQBotAccount(ctx, &model.QQBotAccount{
+		ID: "qqa_duplicate_appid", Name: "other", AppID: "1000000001",
+		ClientSecret: "secret3", CreatedAt: now, UpdatedAt: now,
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("migrated unique app_id constraint error = %v, want ErrConflict", err)
+	}
+}

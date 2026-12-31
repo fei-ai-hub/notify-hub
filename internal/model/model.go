@@ -14,12 +14,13 @@ const (
 	ChannelTypeLog          ChannelType = "log"
 	ChannelTypeIMPushBridge ChannelType = "im_push_bridge"
 	ChannelTypeBark         ChannelType = "bark"
+	ChannelTypeQQBot        ChannelType = "qq_bot"
 )
 
 // Valid reports whether the channel type is supported.
 func (t ChannelType) Valid() bool {
 	switch t {
-	case ChannelTypeWebhook, ChannelTypeEmail, ChannelTypeLog, ChannelTypeIMPushBridge, ChannelTypeBark:
+	case ChannelTypeWebhook, ChannelTypeEmail, ChannelTypeLog, ChannelTypeIMPushBridge, ChannelTypeBark, ChannelTypeQQBot:
 		return true
 	default:
 		return false
@@ -233,6 +234,18 @@ type Sender struct {
 	Config    json.RawMessage `json:"config"`
 	CreatedAt time.Time       `json:"created_at"`
 	UpdatedAt time.Time       `json:"updated_at"`
+}
+
+// QQBotAccount is a reusable QQ official bot credential shared by multiple
+// qq_bot channels. ClientSecret is encrypted at rest and must never be
+// serialized directly; API handlers expose a redacted view instead.
+type QQBotAccount struct {
+	ID           string    `json:"id"`
+	Name         string    `json:"name"`
+	AppID        string    `json:"app_id"`
+	ClientSecret string    `json:"-"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 // SendKey is an API key managed through the admin UI/API that may only send
