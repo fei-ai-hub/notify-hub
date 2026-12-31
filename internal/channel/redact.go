@@ -74,6 +74,22 @@ func RedactConfig(channelType model.ChannelType, raw json.RawMessage) json.RawMe
 		}
 		return marshalConfigObject(obj)
 
+	case model.ChannelTypeQQBot:
+		obj, err := decodeConfigObject(raw)
+		if err != nil {
+			return json.RawMessage(`{}`)
+		}
+		// Whitelist only the documented non-sensitive fields. This also keeps
+		// snapshots safe if a legacy or manually edited config contains
+		// unexpected credential-like keys.
+		sanitized := make(map[string]json.RawMessage)
+		for _, key := range []string{"account_id", "target_type", "target_id", "sandbox", "timeout_seconds"} {
+			if value, ok := obj[key]; ok {
+				sanitized[key] = value
+			}
+		}
+		return marshalConfigObject(sanitized)
+
 	default:
 		return json.RawMessage(`{}`)
 	}
@@ -161,6 +177,13 @@ func MergeRedactedConfig(channelType model.ChannelType, existing, patch json.Raw
 
 	case model.ChannelTypeBark:
 		return mergeRedactedWriteOnly(existing, patch, "device_key", "bark")
+
+	case model.ChannelTypeQQBot:
+		obj, err := decodeConfigObject(patch)
+		if err != nil {
+			return nil, fmt.Errorf("invalid qq_bot config: %w", err)
+		}
+		return marshalConfigObject(obj), nil
 
 	default:
 		return nil, fmt.Errorf("unsupported channel type %q", channelType)

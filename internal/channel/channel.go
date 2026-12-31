@@ -133,6 +133,9 @@ func ValidateConfig(channelType model.ChannelType, raw json.RawMessage) error {
 	case model.ChannelTypeBark:
 		_, err := parseBarkConfig(raw)
 		return err
+	case model.ChannelTypeQQBot:
+		_, err := ParseQQBotConfig(raw)
+		return err
 	default:
 		return fmt.Errorf("unsupported channel type %q", channelType)
 	}

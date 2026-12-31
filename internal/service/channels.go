@@ -3,12 +3,14 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf8"
 
 	"notify-hub/internal/channel"
 	"notify-hub/internal/model"
+	"notify-hub/internal/store"
 )
 
 const (
@@ -49,7 +51,7 @@ func (s *Service) CreateChannel(ctx context.Context, in ChannelInput) (*model.Ch
 		return nil, err
 	}
 	if !in.Type.Valid() {
-		return nil, fmt.Errorf("%w: type must be webhook, email, log or im_push_bridge", ErrInvalidInput)
+		return nil, fmt.Errorf("%w: type must be webhook, email, log, im_push_bridge, bark or qq_bot", ErrInvalidInput)
 	}
 	if len(in.Config) > maxChannelConfig {
 		return nil, fmt.Errorf("%w: channel config must be at most 256KB", ErrInvalidInput)
@@ -62,6 +64,11 @@ func (s *Service) CreateChannel(ctx context.Context, in ChannelInput) (*model.Ch
 	}
 	if in.Type == model.ChannelTypeEmail {
 		if err := s.ensureSenderExists(ctx, in.Config); err != nil {
+			return nil, err
+		}
+	}
+	if in.Type == model.ChannelTypeQQBot {
+		if err := s.ensureQQBotAccountExists(ctx, in.Config); err != nil {
 			return nil, err
 		}
 	}
@@ -125,6 +132,11 @@ func (s *Service) UpdateChannel(ctx context.Context, id string, patch ChannelPat
 				return nil, err
 			}
 		}
+		if existing.Type == model.ChannelTypeQQBot {
+			if err := s.ensureQQBotAccountExists(ctx, merged); err != nil {
+				return nil, err
+			}
+		}
 		existing.Config = merged
 	}
 
@@ -160,6 +172,20 @@ func (s *Service) DeleteChannel(ctx context.Context, id string) error {
 		return ErrNotificationProcessing
 	}
 	return s.store.DeleteChannel(ctx, id)
+}
+
+func (s *Service) ensureQQBotAccountExists(ctx context.Context, raw json.RawMessage) error {
+	accountID, err := channel.QQBotAccountID(raw)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	if _, err := s.store.GetQQBotAccount(ctx, accountID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("%w: qq_bot account %q not found", ErrInvalidInput, accountID)
+		}
+		return fmt.Errorf("get qq_bot account %q: %w", accountID, err)
+	}
+	return nil
 }
 
 func validateChannelName(raw string) (string, error) {
