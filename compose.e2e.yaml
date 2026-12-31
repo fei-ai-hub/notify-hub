@@ -18,6 +18,36 @@ services:
       # The mock webhook runs on the host reachable through this name. E2E is
       # the only place where private targets are explicitly allowlisted.
       NOTIFY_WEBHOOK_ALLOWED_HOSTS: "host.docker.internal"
+      NOTIFY_BOT_BRIDGE_URL: "http://bot-bridge:8080"
     extra_hosts:
       # Let the container reach the mock webhook / SMTP servers on the host.
       - "host.docker.internal:host-gateway"
+
+  bot-bridge:
+    image: bot-bridge:e2e
+    build:
+      context: ./bot-bridge
+      dockerfile: Dockerfile
+    container_name: bot-bridge-e2e
+    restart: "no"
+    init: true
+    environment:
+      NODE_ENV: production
+      PORT: "8080"
+      HOME: /tmp
+      LOG_LEVEL: info
+      BOT_BRIDGE_QQ_API_BASE_URL: "http://host.docker.internal:${QQ_MOCK_HTTP_PORT:-18080}"
+      BOT_BRIDGE_QQ_TOKEN_BASE_URL: "http://host.docker.internal:${QQ_MOCK_HTTP_PORT:-18080}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    user: "10001:10001"
+    pids_limit: 256
+    mem_limit: "512m"
+    cpus: "1.0"

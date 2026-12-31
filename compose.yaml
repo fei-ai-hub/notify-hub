@@ -31,6 +31,7 @@ services:
       NOTIFY_RETENTION_DAYS: "${NOTIFY_RETENTION_DAYS:-30}"
       NOTIFY_AUTH_FAILURE_LIMIT: "${NOTIFY_AUTH_FAILURE_LIMIT:-10}"
       NOTIFY_WEBHOOK_ALLOWED_HOSTS: "${NOTIFY_WEBHOOK_ALLOWED_HOSTS:-}"
+      NOTIFY_BOT_BRIDGE_URL: "${NOTIFY_BOT_BRIDGE_URL:-http://bot-bridge:8080}"
     volumes:
       # 持久化数据直接 bind mount 到宿主机目录，禁止命名卷。
       - "${NOTIFY_DATA_DIR:-./data}:/data"
