@@ -16,9 +16,14 @@ type Message struct {
 	NotificationID string
 	Title          string
 	Content        string
-	Severity       model.Severity
-	Metadata       json.RawMessage
-	SentAt         time.Time
+	// OriginalContent is the undecorated notification content before the
+	// registry appends the per-attempt send time footer. Senders use it for
+	// error redaction without changing the wire content.
+	OriginalContent string
+	Severity        model.Severity
+	Metadata        json.RawMessage
+	SentAt          time.Time
+	AttemptAt       time.Time
 }
 
 // Sender delivers a message using a channel-specific configuration.
@@ -30,6 +35,21 @@ type Sender interface {
 type Registry struct {
 	senders       map[model.ChannelType]Sender
 	webhookPolicy *webhookHostPolicy
+	now           func() time.Time
+}
+
+const sendTimeLayout = "2006-01-02 15:04:05"
+
+var sendTimeLocation = time.FixedZone("Asia/Shanghai", 8*60*60)
+
+func formatSendTime(sentAt time.Time) string {
+	return sentAt.In(sendTimeLocation).Format(sendTimeLayout)
+}
+
+// AppendSendTime appends the human-readable Beijing send time footer to a
+// channel message body. The stored notification content remains unchanged.
+func AppendSendTime(content string, sentAt time.Time) string {
+	return content + "\n发送时间：" + formatSendTime(sentAt)
 }
 
 // NewRegistry builds a registry with all built-in senders and the default
@@ -46,6 +66,9 @@ func NewRegistry(logger *slog.Logger) *Registry {
 // RegistryOptions customizes sender registration without changing built-ins.
 type RegistryOptions struct {
 	ExtraSenders map[model.ChannelType]Sender
+	// Now optionally overrides the clock used for per-attempt send time
+	// footers. Nil selects time.Now.
+	Now func() time.Time
 }
 
 // NewRegistryWithPolicy builds a registry whose webhook and IM push bridge
@@ -78,9 +101,14 @@ func NewRegistryWithOptions(logger *slog.Logger, webhookAllowedHosts []string, o
 			senders[channelType] = sender
 		}
 	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
 	return &Registry{
 		senders:       senders,
 		webhookPolicy: policy,
+		now:           now,
 	}, nil
 }
 
@@ -89,6 +117,18 @@ func (r *Registry) Send(ctx context.Context, channel *model.Channel, msg Message
 	sender, ok := r.senders[channel.Type]
 	if !ok {
 		return fmt.Errorf("unsupported channel type %q", channel.Type)
+	}
+	now := r.now
+	if now == nil {
+		now = time.Now
+	}
+	// Each actual delivery attempt gets the current Beijing time appended to
+	// its body; retries and fallback attempts therefore carry their own time.
+	attemptAt := now()
+	msg.OriginalContent = msg.Content
+	msg.AttemptAt = attemptAt
+	if channel.Type != model.ChannelTypeEmail {
+		msg.Content = AppendSendTime(msg.Content, attemptAt)
 	}
 	return sender.Send(ctx, channel.Config, msg)
 }

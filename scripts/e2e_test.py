@@ -25,6 +25,7 @@ import hashlib
 import http.cookiejar
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -45,6 +46,16 @@ ROOT = Path(__file__).resolve().parents[1]
 PROJECT = "notify-hub-e2e"
 IMAGE = "notify-hub:e2e"
 IM_PUSH_SECRET = "e2e-bridge-secret-0123"
+SEND_TIME_SUFFIX_RE = re.compile(r"\n发送时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+SEND_TIME_LINE_RE = re.compile(r"\n发送时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
+
+
+def has_send_time_footer(text, expected_prefix):
+    return (
+        isinstance(text, str)
+        and text.startswith(expected_prefix + "\n发送时间：")
+        and bool(SEND_TIME_SUFFIX_RE.search(text))
+    )
 
 PROXY_VARS = (
     "http_proxy",
@@ -1282,8 +1293,13 @@ class Suite:
             except json.JSONDecodeError:
                 bridge_payload = None
             self.check(
-                "IM 推送桥载荷仅包含标题与正文文本",
-                bridge_payload == {"text": f"{bridge_title}\n{bridge_content}"},
+                "IM 推送桥载荷仅包含标题与正文文本且末尾带发送时间",
+                isinstance(bridge_payload, dict)
+                and set(bridge_payload.keys()) == {"text"}
+                and has_send_time_footer(
+                    bridge_payload.get("text", ""),
+                    f"{bridge_title}\n{bridge_content}",
+                ),
                 f"{bridge_payload}",
             )
 
@@ -1337,14 +1353,14 @@ class Suite:
             )
             self.check(
                 "Bark 请求体包含 device_key/title/body/group/level 且保留旧密钥",
-                bark_payload
-                == {
-                    "device_key": bark_device_key,
-                    "title": bark_title,
-                    "body": bark_content,
-                    "group": bark_group_updated,
-                    "level": "passive",
-                },
+                isinstance(bark_payload, dict)
+                and set(bark_payload.keys())
+                == {"device_key", "title", "body", "group", "level"}
+                and bark_payload.get("device_key") == bark_device_key
+                and bark_payload.get("title") == bark_title
+                and has_send_time_footer(bark_payload.get("body", ""), bark_content)
+                and bark_payload.get("group") == bark_group_updated
+                and bark_payload.get("level") == "passive",
                 f"{bark_payload}",
             )
 
@@ -1732,6 +1748,11 @@ class Suite:
                 f"{payload}",
             )
             self.check(
+                "Webhook 正文末尾带发送时间",
+                has_send_time_footer(payload.get("content", ""), "这是一条端到端功能测试通知。"),
+                f"{payload}",
+            )
+            self.check(
                 "Webhook 载荷 metadata 正确",
                 payload.get("metadata", {}).get("suffix") == self.suffix,
                 f"{payload}",
@@ -1759,6 +1780,11 @@ class Suite:
                 body_text[:200],
             )
             self.check("邮件正文包含通知 ID", notification_id in body_text, body_text[:300])
+            self.check(
+                "邮件正文末尾包含发送时间",
+                bool(SEND_TIME_SUFFIX_RE.search(body_text.rstrip())),
+                body_text[:400],
+            )
 
         # 5.1 Task routes, route-bound send keys, skipped deliveries and
         # route-scoped idempotency.
@@ -3032,10 +3058,13 @@ class Suite:
             len(qq_send_requests) == 1
             and qq_send_requests[0].get("kind") == "groups"
             and qq_send_requests[0].get("target_id") == "group-openid"
-            and qq_send_requests[0].get("body") == {
-                "content": f"{qq_title}\n{qq_content}",
-                "msg_type": 0,
-            }
+            and isinstance(qq_send_requests[0].get("body"), dict)
+            and set(qq_send_requests[0]["body"].keys()) == {"content", "msg_type"}
+            and qq_send_requests[0]["body"].get("msg_type") == 0
+            and has_send_time_footer(
+                qq_send_requests[0]["body"].get("content", ""),
+                f"{qq_title}\n{qq_content}",
+            )
             and qq_send_requests[0].get("headers", {}).get("authorization")
             == "QQBot mock-access-token",
             str(qq_send_requests),

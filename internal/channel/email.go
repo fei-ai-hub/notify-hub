@@ -324,6 +324,9 @@ func buildEmailMessage(msg Message, from *mail.Address, to []*mail.Address) ([]b
 	if metadata := strings.TrimSpace(string(metadataOrEmpty(msg.Metadata))); metadata != "" && metadata != "{}" {
 		fmt.Fprintf(&text, "metadata: %s\n", metadata)
 	}
+	if !msg.AttemptAt.IsZero() {
+		fmt.Fprintf(&text, "\n发送时间：%s\n", formatSendTime(msg.AttemptAt))
+	}
 
 	var quoted bytes.Buffer
 	qp := quotedprintable.NewWriter(&quoted)

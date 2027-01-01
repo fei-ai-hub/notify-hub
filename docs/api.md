@@ -629,7 +629,7 @@ QQ 官方机器人凭证作为共享账号单独管理，仅管理员密钥/管�
 - 配置 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 后，Webhook URL 的主机必须在白名单内，否则创建/更新返回 `400`
 - IM 推送桥 `config` 为 `{"url":"<完整 /send 端点>","secret":"<至少 16 字符>","timeout_seconds":10,"alias":"<可选>","target":"<可选>","bot":"<可选>"}`：`url` 必须为不含用户信息的 `http`/`https` 地址，`timeout_seconds` 可选且范围 1-120；`alias`（上游 `im-push-bridge` 别名，推荐）、`target`（`targetId` 或 `botId/targetId`，覆盖 alias）与 `bot`（`botId`，覆盖 alias）均可选，去除首尾空白后为空视为未设置并从请求体省略，非空最多 256 个 Unicode 字符且不允许控制字符；其主机与 Webhook 共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 白名单策略，默认拒绝回环/私网目标
 - Bark `config` 为 `{"url":"https://bark.example.com","device_key":"example-device-key","group":"notify-hub","level":"active","timeout_seconds":10}`：`url` 必填，仅允许 `http`/`https`、禁止 userinfo/query/fragment，路径仅允许空、`/` 或 `/push`；`device_key` 必填、去除首尾空白后 1-256 个 Unicode 字符且禁止控制字符，是只写字段（响应为 `***`）；`group` 可选、去除首尾空白后为空默认 `notify-hub`、最多 256 个 Unicode 字符且禁止控制字符；`level` 可选、去除首尾空白后为空默认 `active`，仅允许 `active`/`passive`/`timeSensitive`/`critical`（`critical` 需要 iOS 重要警告权限）；`timeout_seconds` 可选且范围 1-120，默认 10；其主机与 Webhook 共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 白名单策略，默认拒绝回环/私网目标
-- `qq_bot` `config` 为 `{"account_id":"<QQ_BOT_ACCOUNT_ID>","target_type":"group","target_id":"<GROUP_OPENID>","sandbox":false,"timeout_seconds":10}`：`account_id` 必须引用已存在的 QQ 机器人账号（不存在返回 `400`）；`target_type` 仅支持 `group`/`c2c`；`target_id` 去除首尾空白后 1-256 个 Unicode 字符且禁止控制字符；`sandbox` 默认 `false` 且为布尔值；`timeout_seconds` 为 1-120 的整数，默认 `10`；渠道配置和投递快照不包含机器人 `client_secret`/AppID/token。向 QQ 发送时文本为 `<title>\n<content>`，最多 5000 个 UTF-16 码元，超限该渠道失败且不截断；不附加严重级别、metadata、通知 ID 或页脚。平台主动消息策略、URL 白名单与群聊授权要求见 `docs/qqbot-platform-validation.md` 和 `docs/operations.md`
+- `qq_bot` `config` 为 `{"account_id":"<QQ_BOT_ACCOUNT_ID>","target_type":"group","target_id":"<GROUP_OPENID>","sandbox":false,"timeout_seconds":10}`：`account_id` 必须引用已存在的 QQ 机器人账号（不存在返回 `400`）；`target_type` 仅支持 `group`/`c2c`；`target_id` 去除首尾空白后 1-256 个 Unicode 字符且禁止控制字符；`sandbox` 默认 `false` 且为布尔值；`timeout_seconds` 为 1-120 的整数，默认 `10`；渠道配置和投递快照不包含机器人 `client_secret`/AppID/token。向 QQ 发送时文本为 `<title>\n<content>`，其中正文末尾自动追加发送时间行；最多 5000 个 UTF-16 码元（含追加时间行），超限该渠道失败且不截断；不附加严重级别、metadata 或通知 ID。平台主动消息策略、URL 白名单与群聊授权要求见 `docs/qqbot-platform-validation.md` 和 `docs/operations.md`
 - 邮件渠道 `config` 为 `{"sender_id":"...","to":["..."]}`：`sender_id` 必须引用已存在的发信配置，`to` 至少包含一个合法收件地址；多个收件人属于同一渠道
 - 邮件渠道禁止内联 SMTP 字段；旧版本内联配置会在升级启动时自动迁移为共享发信配置
 
@@ -808,7 +808,8 @@ QQ 官方机器人凭证作为共享账号单独管理，仅管理员密钥/管�
 5. 新请求要求路由启用，否则返回 `403 route_disabled`
 6. 按路由绑定逐渠道判定基础资格：渠道缺失/不可读/配置不可用 → `skipped`/`channel_unavailable`；渠道禁用 → `skipped`/`channel_disabled`；`severity < min_severity` → `skipped`/`severity_below_minimum`；其余为有资格投递
 7. 持久化通知与全部初始投递（`skipped` 也落库，无尝试记录），并保存 `delivery_mode` 与 `position` 快照；`broadcast` 按现有并发逻辑投递全部有资格渠道；`failover` 按顺序串行尝试，首个成功后剩余渠道更新为 `skipped`/`previous_channel_succeeded`，全局超时后剩余渠道更新为 `skipped`/`dispatch_timeout`（均不发起外呼）
-8. 返回 `201 Created` 与最终通知对象（含全部 `deliveries`；发送密钥响应隐藏 `channel_config`）。全部跳过仍返回 `201` 且通知 `status=skipped`，`finished_at` 等于创建时间
+8. 实际外发时，在每次渠道投递尝试的正文末尾（`content`/邮件正文/推送文本/Bark body/QQ 文本/日志 content）追加发送时间行 `\n发送时间：YYYY-MM-DD HH:mm:ss`（北京时间 Asia/Shanghai，UTC+8，使用该次实际尝试时刻；通知保存/响应/导出中的原始 `content` 不变；`failover` 与手动重试各次尝试分别取当时时间；渠道长度限制按追加后的最终文本计算）
+9. 返回 `201 Created` 与最终通知对象（含全部 `deliveries`；发送密钥响应隐藏 `channel_config`）。全部跳过仍返回 `201` 且通知 `status=skipped`，`finished_at` 等于创建时间
 
 通知整体状态：`broadcast` 下至少一个实际投递且全部成功为 `success`，有成功有失败为 `partial`，全部失败为 `failed`，全部跳过为 `skipped`；`failover` 下任意渠道成功即 `success`（前序失败记录保留），无成功且有失败为 `failed`，全部跳过为 `skipped`。通知对象含 `route_id`/`route_name`/`delivery_mode`，`route_name` 随路由当前名称变化；管理员/Web 会话发送的通知不归属应用或路由（`delivery_mode=broadcast`）。
 
@@ -816,7 +817,7 @@ QQ 官方机器人凭证作为共享账号单独管理，仅管理员密钥/管�
 
 - `channels` 必填且非空（至少一个渠道 ID 或名称），最多 100 个目标，重复目标自动去重；不会隐式广播到全部渠道
 - 指定已禁用或不存在的渠道返回 `400`；`severity` 同样必填
-- 目标包含 `im_push_bridge` 渠道时，投递文本为「标题 + 换行 + 正文」，按 JS UTF-16 长度最多 4000 字符；渠道配置了非空 `alias`/`target`/`bot` 时请求体同时携带对应字段（`alias` 推荐，`target`/`bot` 覆盖别名中的对应部分）；超限只会使该渠道投递失败（仍返回 `201`，对应 `delivery.status=failed`），不会截断或影响其他渠道
+- 目标包含 `im_push_bridge` 渠道时，投递文本为「标题 + 换行 + 正文」，正文末尾自动追加发送时间行，按 JS UTF-16 长度最多 4000 字符（含时间行）；渠道配置了非空 `alias`/`target`/`bot` 时请求体同时携带对应字段（`alias` 推荐，`target`/`bot` 覆盖别名中的对应部分）；超限只会使该渠道投递失败（仍返回 `201`，对应 `delivery.status=failed`），不会截断或影响其他渠道
 - 创建的通知 `application_id`、`route_id` 为空，响应不包含应用/路由字段
 
 请求会等待投递完成，返回 `201 Created` 和最终通知对象，`Location` 指向通知详情。`broadcast` 模式实际投递并发执行，`failover` 模式按渠道顺序串行尝试并在首个成功后停止；整体受 `NOTIFY_DISPATCH_TIMEOUT` 限制；所有通知共用的并发出站投递数受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 限制；`skipped` 投递不占并发、不发外呼。
@@ -961,7 +962,7 @@ CSV 与 JSON 导出均不包含投递的 `channel_config` 配置快照，避免�
 - 通知状态为 `processing` 或仍存在 `pending` 投递时返回 `409 notification_processing`，避免与仍在进行的初次发送竞争
 - 没有 `failed` 投递时返回 `409 no_failed_deliveries`（全部跳过的通知也返回该错误）；`failover` 已有成功投递时即使存在历史失败投递也返回该错误
 - 只重试 `failed` 渠道，不重试 `success` 或 `skipped` 渠道；已有尝试记录保留，新尝试以递增的 `attempt` 追加
-- 重试复用当前投递超时、并发槽位和整体超时语义；`failover` 按 `position` 升序串行重试并在成功后停止；`sent_at` 使用通知原创建时间，投递记录保留原渠道名称、类型与配置快照
+- 重试复用当前投递超时、并发槽位和整体超时语义；`failover` 按 `position` 升序串行重试并在成功后停止；`sent_at` 使用通知原创建时间（发送时间行使用该次实际尝试的北京时间），投递记录保留原渠道名称、类型与配置快照
 - 重试结束后按通知 `delivery_mode` 快照重新汇总通知状态：`broadcast` 下全部成功 `success`、部分成功 `partial`、全部失败 `failed`；`failover` 下任一成功即 `success`、无成功且有失败为 `failed`、全部跳过为 `skipped`；更新 `finished_at`，返回 `200` 和最新通知对象（含 `deliveries` 与 `attempts`）
 - 渠道重试失败仍返回 `200` 和更新后的通知结果，不会返回 `5xx`
 - 每个重试的渠道尝试计入 `notify_hub_deliveries_total{type,status}` 与 `notify_hub_deliveries_in_flight`；重试完成计入 `notify_hub_notification_retries_total{status}`；**不重复增加** `notify_hub_notifications_total`；`skipped` 投递不计入重试投递指标

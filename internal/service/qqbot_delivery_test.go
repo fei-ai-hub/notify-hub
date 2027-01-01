@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -118,8 +119,10 @@ func TestQQBotRouteDeliverySuccessAndSnapshotRedaction(t *testing.T) {
 		t.Fatalf("bridge requests = %d, want 1", len(requests))
 	}
 	body := requests[0]
+	text, _ := body["text"].(string)
+	textWithTime := regexp.MustCompile(`^deploy done\nversion v1\n发送时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$`)
 	if body["account_key"] != "acct-1:true" || body["target_type"] != "group" ||
-		body["target_id"] != "group-openid" || body["text"] != "deploy done\nversion v1" ||
+		body["target_id"] != "group-openid" || !textWithTime.MatchString(text) ||
 		body["timeout_seconds"] != float64(7) {
 		t.Fatalf("bridge request = %+v", body)
 	}
