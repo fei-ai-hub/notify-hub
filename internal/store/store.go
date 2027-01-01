@@ -59,6 +59,7 @@ type Store interface {
 	GetRoute(ctx context.Context, id string) (*model.SendRoute, error)
 	ListRoutes(ctx context.Context, applicationID string) ([]model.SendRoute, error)
 	UpdateRoute(ctx context.Context, route *model.SendRoute, replaceChannels bool) error
+	UpdateRoutePartial(ctx context.Context, id string, name *string, enabled *bool, deliveryMode *model.DeliveryMode, channels []model.RouteChannel, replaceChannels bool, updatedAt time.Time) error
 	RouteChannelInUse(ctx context.Context, channelID string) (bool, error)
 
 	CreateAdminKey(ctx context.Context, key *model.AdminKey) error

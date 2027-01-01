@@ -573,7 +573,7 @@ SQLite 使用 WAL 模式，运行中直接复制文件可能丢失未检查点�
 ### 当前限制与取舍
 
 - 发送为同步执行：请求会等待所有实际投递渠道返回，受 `NOTIFY_DISPATCH_TIMEOUT` 限制；`skipped` 投递不发起外呼
-- 进程在投递过程中崩溃时，下次启动会把遗留的 `processing` 通知收尾为 `success` / `partial` / `failed`，未完成的投递标记为失败；不会自动重新投递
+- 进程在投递过程中崩溃时，下次启动会收尾遗留的 `processing` 通知并按通知 `delivery_mode` 重算状态（`broadcast` 为 `success`/`partial`/`failed`，`failover` 任一成功即 `success`）；`failover` 中已有成功后的 `pending` 投递改为 `skipped`/`previous_channel_succeeded`，其余未完成投递标记为失败；不会自动重新投递
 - 通知和投递记录默认保留 30 天，由 `NOTIFY_RETENTION_DAYS` 控制；清理会同时删除对应的幂等键和投递尝试，超期后用同一 key 重试会被视为新请求
 - 暂无自动重试/异步队列、模板和订阅；任务路由支持 `broadcast`（按 `min_severity` 过滤后全部投递）与 `failover`（按顺序首个成功即停止）两种模式，失败渠道需管理员在通知详情中手动重试（同步执行，使用当前渠道配置；跳过投递不会重试；`failover` 已有成功投递时禁止重试）
 - 支持 `Idempotency-Key` 请求头：发送密钥按绑定路由作用域隔离（升级前旧通知兼容应用作用域），管理员/Web 会话共享空作用域；相同作用域内 key 且内容相同返回已有通知（路由禁用后仍可重放），内容不同返回 `409`；不同路由/应用可复用同一 key；首次投递失败后用同一 key 重试会返回首次失败结果，不会重新投递

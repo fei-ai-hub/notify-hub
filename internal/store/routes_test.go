@@ -349,6 +349,25 @@ func TestRouteStoreFailoverModeAndDeliveryOrder(t *testing.T) {
 		t.Fatalf("ListRoutes(failover) = %+v", byID[route.ID])
 	}
 
+	// Replacing failover bindings must persist the submitted positions.
+	got.Channels = []model.RouteChannel{
+		{ChannelID: "ch_beta", MinSeverity: model.SeverityInfo, Position: 1},
+		{ChannelID: "ch_alpha", MinSeverity: model.SeverityWarning, Position: 2},
+	}
+	got.UpdatedAt = now.Add(time.Minute)
+	if err := st.UpdateRoute(ctx, got, true); err != nil {
+		t.Fatalf("UpdateRoute(replace failover order): %v", err)
+	}
+	reordered, err := st.GetRoute(ctx, route.ID)
+	if err != nil {
+		t.Fatalf("GetRoute(after reorder): %v", err)
+	}
+	if len(reordered.Channels) != 2 || reordered.Channels[0].ChannelID != "ch_beta" ||
+		reordered.Channels[0].Position != 1 || reordered.Channels[1].ChannelID != "ch_alpha" ||
+		reordered.Channels[1].Position != 2 {
+		t.Fatalf("reordered failover channels = %+v, want beta(pos1), alpha(pos2)", reordered.Channels)
+	}
+
 	finishedAt := now.Add(time.Second)
 	notification := &model.Notification{
 		ID: "ntf_failover", ApplicationID: app.ID, RouteID: route.ID,

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"notify-hub/internal/model"
 )
@@ -150,11 +151,12 @@ func (s *SQLiteStore) UpdateRoute(ctx context.Context, route *model.SendRoute, r
 		}
 		for _, binding := range route.Channels {
 			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO send_route_channels (route_id, channel_id, min_severity)
-				VALUES (?, ?, ?)`,
+				INSERT INTO send_route_channels (route_id, channel_id, min_severity, position)
+				VALUES (?, ?, ?, ?)`,
 				route.ID,
 				binding.ChannelID,
 				string(binding.MinSeverity),
+				binding.Position,
 			); err != nil {
 				return mapConstraintError(err)
 			}
@@ -162,6 +164,65 @@ func (s *SQLiteStore) UpdateRoute(ctx context.Context, route *model.SendRoute, r
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit update route transaction: %w", err)
+	}
+	return nil
+}
+
+// UpdateRoutePartial updates only the supplied route fields and optionally
+// replaces channel bindings atomically. It avoids overwriting unrelated fields
+// that may have been changed by concurrent requests.
+func (s *SQLiteStore) UpdateRoutePartial(ctx context.Context, id string, name *string, enabled *bool, deliveryMode *model.DeliveryMode, channels []model.RouteChannel, replaceChannels bool, updatedAt time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin partial update route transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	sets := []string{"updated_at = ?"}
+	args := []any{formatTimestamp(updatedAt)}
+	if name != nil {
+		sets = append(sets, "name = ?")
+		args = append(args, *name)
+	}
+	if enabled != nil {
+		sets = append(sets, "enabled = ?")
+		args = append(args, boolToInt(*enabled))
+	}
+	if deliveryMode != nil {
+		sets = append(sets, "delivery_mode = ?")
+		args = append(args, string(deliveryMode.Normalized()))
+	}
+	args = append(args, id)
+	res, err := tx.ExecContext(ctx, `UPDATE send_routes SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...)
+	if err != nil {
+		return mapConstraintError(err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update route: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	if replaceChannels {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM send_route_channels WHERE route_id = ?`, id); err != nil {
+			return fmt.Errorf("delete route channels: %w", err)
+		}
+		for _, binding := range channels {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO send_route_channels (route_id, channel_id, min_severity, position)
+				VALUES (?, ?, ?, ?)`,
+				id,
+				binding.ChannelID,
+				string(binding.MinSeverity),
+				binding.Position,
+			); err != nil {
+				return mapConstraintError(err)
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit partial update route transaction: %w", err)
 	}
 	return nil
 }

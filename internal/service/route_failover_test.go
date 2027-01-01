@@ -344,3 +344,67 @@ func TestFailoverRetryStopsOnFirstSuccessAndDoesNotDuplicate(t *testing.T) {
 		t.Fatalf("rejected second retry sent requests")
 	}
 }
+
+func TestFailoverRetryTimeoutDoesNotRecordUnattemptedDelivery(t *testing.T) {
+	var slow atomic.Bool
+	var firstRequests atomic.Int32
+	firstServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		firstRequests.Add(1)
+		if slow.Load() {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(500 * time.Millisecond):
+			}
+			return
+		}
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer firstServer.Close()
+	var secondRequests atomic.Int32
+	secondServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secondRequests.Add(1)
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer secondServer.Close()
+
+	svc, _ := newTestService(t, 150*time.Millisecond)
+	ctx := t.Context()
+	app, err := svc.CreateApplication(ctx, service.ApplicationInput{Name: "重试超时"})
+	if err != nil {
+		t.Fatalf("CreateApplication(): %v", err)
+	}
+	first := createTestChannel(t, svc, "01-first", webhookConfig(t, firstServer.URL, nil))
+	second := createTestChannel(t, svc, "02-second", webhookConfig(t, secondServer.URL, nil))
+	route := createTestFailoverRoute(t, svc, app.ID, "retry-timeout",
+		routeChannel(first.ID, model.SeverityInfo),
+		routeChannel(second.ID, model.SeverityInfo),
+	)
+	notification, err := svc.SendViaRoute(ctx, service.RouteSendInput{
+		Title: "retry timeout", Content: "initial fails", Severity: model.SeverityInfo,
+		RouteID: route.ID, ApplicationID: app.ID,
+	})
+	if err != nil || notification.Status != model.StatusFailed {
+		t.Fatalf("SendViaRoute() = %+v, %v", notification, err)
+	}
+	slow.Store(true)
+	retried, err := svc.RetryNotification(ctx, notification.ID)
+	if err != nil {
+		t.Fatalf("RetryNotification(): %v", err)
+	}
+	if retried.Status != model.StatusFailed {
+		t.Fatalf("retried status = %q, want failed", retried.Status)
+	}
+	if firstRequests.Load() != 2 || secondRequests.Load() != 1 {
+		t.Fatalf("requests first=%d second=%d, want 2/1 (second not retried after timeout)",
+			firstRequests.Load(), secondRequests.Load())
+	}
+	if len(retried.Deliveries) != 2 {
+		t.Fatalf("deliveries = %+v", retried.Deliveries)
+	}
+	if len(retried.Deliveries[0].Attempts) != 2 {
+		t.Fatalf("first retry attempts = %+v, want 2", retried.Deliveries[0].Attempts)
+	}
+	if len(retried.Deliveries[1].Attempts) != 1 {
+		t.Fatalf("second delivery attempts = %+v, want unchanged 1", retried.Deliveries[1].Attempts)
+	}
+}

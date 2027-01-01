@@ -183,6 +183,9 @@ func (s *Service) RetryNotification(ctx context.Context, id string) (*model.Noti
 
 func (s *Service) retryFailoverDeliveries(baseCtx, dispatchCtx context.Context, notification *model.Notification, items []retryItem) {
 	for i := range items {
+		if dispatchCtx.Err() != nil {
+			return
+		}
 		item := &items[i]
 		if item.resolveError != nil {
 			startedAt := s.now().UTC()
@@ -197,20 +200,6 @@ func (s *Service) retryFailoverDeliveries(baseCtx, dispatchCtx context.Context, 
 			}
 			continue
 		}
-		if err := dispatchCtx.Err(); err != nil {
-			startedAt := s.now().UTC()
-			finishedAt := s.now().UTC()
-			errorMessage := truncate(fmt.Sprintf("delivery timed out: %v", err), maxDeliveryErr)
-			metrics.DeliveriesTotal.WithLabelValues(string(item.channelType), string(model.DeliveryStatusFailed)).Inc()
-			if persistErr := s.persistDeliveryResult(baseCtx, item.deliveryID, model.DeliveryStatusFailed, errorMessage, startedAt, finishedAt); persistErr != nil {
-				s.logger.Error("persist delivery result failed",
-					"notification_id", notification.ID,
-					"delivery_id", item.deliveryID,
-					"error", persistErr)
-			}
-			return
-		}
-
 		startedAt := s.now().UTC()
 		metrics.DeliveriesInFlight.Inc()
 		var sendErr error
@@ -253,6 +242,9 @@ func (s *Service) retryFailoverDeliveries(baseCtx, dispatchCtx context.Context, 
 				"error", err)
 		}
 		if status == model.DeliveryStatusSuccess {
+			return
+		}
+		if dispatchCtx.Err() != nil {
 			return
 		}
 	}
