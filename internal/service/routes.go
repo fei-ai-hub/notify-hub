@@ -118,47 +118,45 @@ func (s *Service) UpdateRoute(ctx context.Context, id string, patch RoutePatch) 
 	if patch.Name == nil && patch.Enabled == nil && patch.DeliveryMode == nil && patch.Channels == nil {
 		return nil, fmt.Errorf("%w: name, enabled, delivery_mode or channels is required", ErrInvalidInput)
 	}
-	route, err := s.store.GetRoute(ctx, id)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil, ErrRouteNotFound
-	}
-	if err != nil {
+	if _, err := s.store.GetRoute(ctx, id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, ErrRouteNotFound
+		}
 		return nil, fmt.Errorf("find route: %w", err)
 	}
+	var name *string
 	if patch.Name != nil {
-		name, err := normalizeRouteName(*patch.Name)
+		normalized, err := normalizeRouteName(*patch.Name)
 		if err != nil {
 			return nil, err
 		}
-		route.Name = name
+		name = &normalized
 	}
-	if patch.Enabled != nil {
-		route.Enabled = *patch.Enabled
-	}
+	var deliveryMode *model.DeliveryMode
 	if patch.DeliveryMode != nil {
-		deliveryMode, err := normalizeRouteDeliveryMode(*patch.DeliveryMode, false)
+		normalized, err := normalizeRouteDeliveryMode(*patch.DeliveryMode, false)
 		if err != nil {
 			return nil, err
 		}
-		route.DeliveryMode = deliveryMode
+		deliveryMode = &normalized
 	}
+	var channels []model.RouteChannel
 	replaceChannels := false
 	if patch.Channels != nil {
-		channels, err := s.normalizeRouteChannels(ctx, *patch.Channels, false)
+		normalized, err := s.normalizeRouteChannels(ctx, *patch.Channels, false)
 		if err != nil {
 			return nil, err
 		}
-		route.Channels = channels
+		channels = normalized
 		replaceChannels = true
 	}
-	route.UpdatedAt = s.now().UTC()
-	if err := s.store.UpdateRoute(ctx, route, replaceChannels); err != nil {
+	if err := s.store.UpdateRoutePartial(ctx, id, name, patch.Enabled, deliveryMode, channels, replaceChannels, s.now().UTC()); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, ErrRouteNotFound
 		}
 		return nil, err
 	}
-	reloaded, err := s.store.GetRoute(ctx, route.ID)
+	reloaded, err := s.store.GetRoute(ctx, id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, ErrRouteNotFound

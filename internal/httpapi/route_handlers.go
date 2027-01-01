@@ -57,20 +57,28 @@ func (h *Handlers) createRoute(c *gin.Context) {
 		ApplicationID string                `json:"application_id"`
 		Name          string                `json:"name"`
 		Enabled       *bool                 `json:"enabled"`
-		DeliveryMode  string                `json:"delivery_mode"`
+		DeliveryMode  json.RawMessage       `json:"delivery_mode"`
 		Channels      []routeChannelRequest `json:"channels"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeBindError(c, err)
 		return
 	}
-	created, err := h.service.CreateRoute(c.Request.Context(), service.RouteInput{
+	deliveryMode, err := parseOptionalDeliveryMode(req.DeliveryMode)
+	if err != nil {
+		badRequest(c, err.Error())
+		return
+	}
+	input := service.RouteInput{
 		ApplicationID: req.ApplicationID,
 		Name:          req.Name,
 		Enabled:       req.Enabled,
-		DeliveryMode:  model.DeliveryMode(strings.TrimSpace(req.DeliveryMode)),
 		Channels:      routeChannelInputs(req.Channels),
-	})
+	}
+	if deliveryMode != nil {
+		input.DeliveryMode = *deliveryMode
+	}
+	created, err := h.service.CreateRoute(c.Request.Context(), input)
 	if err != nil {
 		h.serviceError(c, err)
 		return
@@ -84,18 +92,19 @@ func (h *Handlers) updateRoute(c *gin.Context) {
 	var req struct {
 		Name         *string         `json:"name"`
 		Enabled      *bool           `json:"enabled"`
-		DeliveryMode *string         `json:"delivery_mode"`
+		DeliveryMode json.RawMessage `json:"delivery_mode"`
 		Channels     json.RawMessage `json:"channels"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeBindError(c, err)
 		return
 	}
-	patch := service.RoutePatch{Name: req.Name, Enabled: req.Enabled}
-	if req.DeliveryMode != nil {
-		mode := model.DeliveryMode(strings.TrimSpace(*req.DeliveryMode))
-		patch.DeliveryMode = &mode
+	deliveryMode, err := parseOptionalDeliveryMode(req.DeliveryMode)
+	if err != nil {
+		badRequest(c, err.Error())
+		return
 	}
+	patch := service.RoutePatch{Name: req.Name, Enabled: req.Enabled, DeliveryMode: deliveryMode}
 	if len(req.Channels) > 0 {
 		channels, err := decodeRouteChannels(req.Channels)
 		if err != nil {
@@ -112,6 +121,25 @@ func (h *Handlers) updateRoute(c *gin.Context) {
 	}
 	h.auditRoute(c, "update", updated)
 	c.JSON(http.StatusOK, updated)
+}
+
+func parseOptionalDeliveryMode(raw json.RawMessage) (*model.DeliveryMode, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil, errors.New("delivery_mode must be broadcast or failover")
+	}
+	var value string
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return nil, errors.New("delivery_mode must be broadcast or failover")
+	}
+	mode := model.DeliveryMode(strings.TrimSpace(value))
+	if !mode.Valid() {
+		return nil, errors.New("delivery_mode must be broadcast or failover")
+	}
+	return &mode, nil
 }
 
 func decodeRouteChannels(raw json.RawMessage) ([]routeChannelRequest, error) {

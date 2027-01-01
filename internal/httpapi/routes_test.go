@@ -716,6 +716,25 @@ func TestRouteAPIDeliveryModeAndFailoverOrder(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest || errorCode(t, data) != "invalid_request" {
 		t.Fatalf("blank patch mode status = %d, body = %s", resp.StatusCode, data)
 	}
+	for _, body := range []map[string]any{
+		{"delivery_mode": nil},
+		{"delivery_mode": ""},
+		{"delivery_mode": "   "},
+	} {
+		resp, data = api.do(http.MethodPost, "/api/v1/routes", map[string]any{
+			"application_id": appID, "name": "bad-null-mode", "delivery_mode": body["delivery_mode"],
+			"channels": []map[string]any{{"channel_id": channelA}},
+		})
+		if resp.StatusCode != http.StatusBadRequest || errorCode(t, data) != "invalid_request" {
+			t.Fatalf("invalid create delivery_mode=%v status = %d, body = %s", body["delivery_mode"], resp.StatusCode, data)
+		}
+		resp, data = api.do(http.MethodPatch, "/api/v1/routes/"+created.ID, map[string]any{
+			"enabled": true, "delivery_mode": body["delivery_mode"],
+		})
+		if resp.StatusCode != http.StatusBadRequest || errorCode(t, data) != "invalid_request" {
+			t.Fatalf("invalid patch delivery_mode=%v status = %d, body = %s", body["delivery_mode"], resp.StatusCode, data)
+		}
+	}
 }
 
 func TestSendContextIncludesDeliveryModeAndFailoverOrder(t *testing.T) {
