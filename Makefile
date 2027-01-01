@@ -1,5 +1,5 @@
 APP     := notify-hub
-VERSION ?= v0.18.1
+VERSION ?= v0.19.0
 GO      ?= go
 PYTHON  ?= python3
 COMPOSE  = docker compose -f compose.yaml -f compose.dev.yaml
