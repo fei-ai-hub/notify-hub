@@ -199,3 +199,82 @@ func TestRouteServiceLifecycle(t *testing.T) {
 		t.Fatalf("route changed after failed updates: %+v, %v", still, err)
 	}
 }
+
+func TestRouteServiceDeliveryModeAndChannelOrder(t *testing.T) {
+	svc, _ := newTestService(t, 2*time.Second)
+	ctx := t.Context()
+	app, err := svc.CreateApplication(ctx, service.ApplicationInput{Name: "路由模式应用"})
+	if err != nil {
+		t.Fatalf("CreateApplication(): %v", err)
+	}
+	first := createLogChannel(t, svc, "z-primary", true)
+	second := createLogChannel(t, svc, "a-backup", true)
+
+	created, err := svc.CreateRoute(ctx, service.RouteInput{
+		ApplicationID: app.ID,
+		Name:          "failover-route",
+		DeliveryMode:  model.DeliveryModeFailover,
+		Channels: []service.RouteChannelInput{
+			{ChannelID: first.ID, MinSeverity: model.SeverityWarning},
+			{ChannelID: second.ID, MinSeverity: model.SeverityInfo},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute(failover): %v", err)
+	}
+	if created.DeliveryMode != model.DeliveryModeFailover {
+		t.Fatalf("delivery_mode = %q, want failover", created.DeliveryMode)
+	}
+	if len(created.Channels) != 2 || created.Channels[0].ChannelID != first.ID || created.Channels[0].Position != 1 ||
+		created.Channels[1].ChannelID != second.ID || created.Channels[1].Position != 2 {
+		t.Fatalf("failover channels order = %+v, want first then second", created.Channels)
+	}
+
+	defaultRoute, err := svc.CreateRoute(ctx, service.RouteInput{
+		ApplicationID: app.ID,
+		Name:          "broadcast-route",
+		Channels: []service.RouteChannelInput{
+			{ChannelID: first.ID, MinSeverity: model.SeverityInfo},
+			{ChannelID: second.ID, MinSeverity: model.SeverityInfo},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute(default): %v", err)
+	}
+	if defaultRoute.DeliveryMode != model.DeliveryModeBroadcast {
+		t.Fatalf("default delivery_mode = %q, want broadcast", defaultRoute.DeliveryMode)
+	}
+	if defaultRoute.Channels[0].ChannelID != second.ID || defaultRoute.Channels[1].ChannelID != first.ID {
+		t.Fatalf("broadcast channels = %+v, want name order a-backup then z-primary", defaultRoute.Channels)
+	}
+
+	broadcastMode := model.DeliveryModeBroadcast
+	updated, err := svc.UpdateRoute(ctx, created.ID, service.RoutePatch{DeliveryMode: &broadcastMode})
+	if err != nil {
+		t.Fatalf("UpdateRoute(delivery_mode only): %v", err)
+	}
+	if updated.DeliveryMode != model.DeliveryModeBroadcast || len(updated.Channels) != 2 ||
+		updated.Channels[0].ChannelID != second.ID {
+		t.Fatalf("updated route = %+v", updated)
+	}
+	failoverMode := model.DeliveryModeFailover
+	updated, err = svc.UpdateRoute(ctx, created.ID, service.RoutePatch{DeliveryMode: &failoverMode})
+	if err != nil {
+		t.Fatalf("UpdateRoute(back to failover): %v", err)
+	}
+	if updated.DeliveryMode != model.DeliveryModeFailover ||
+		updated.Channels[0].ChannelID != first.ID || updated.Channels[1].ChannelID != second.ID {
+		t.Fatalf("failover order after mode toggle = %+v", updated.Channels)
+	}
+
+	invalid := model.DeliveryMode("round-robin")
+	if _, err := svc.CreateRoute(ctx, service.RouteInput{
+		ApplicationID: app.ID, Name: "invalid-mode", DeliveryMode: invalid,
+		Channels: []service.RouteChannelInput{{ChannelID: first.ID, MinSeverity: model.SeverityInfo}},
+	}); !errors.Is(err, service.ErrInvalidInput) {
+		t.Fatalf("CreateRoute(invalid delivery_mode) error = %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.UpdateRoute(ctx, created.ID, service.RoutePatch{DeliveryMode: &invalid}); !errors.Is(err, service.ErrInvalidInput) {
+		t.Fatalf("UpdateRoute(invalid delivery_mode) error = %v, want ErrInvalidInput", err)
+	}
+}

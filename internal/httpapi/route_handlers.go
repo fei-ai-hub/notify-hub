@@ -57,6 +57,7 @@ func (h *Handlers) createRoute(c *gin.Context) {
 		ApplicationID string                `json:"application_id"`
 		Name          string                `json:"name"`
 		Enabled       *bool                 `json:"enabled"`
+		DeliveryMode  string                `json:"delivery_mode"`
 		Channels      []routeChannelRequest `json:"channels"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -67,6 +68,7 @@ func (h *Handlers) createRoute(c *gin.Context) {
 		ApplicationID: req.ApplicationID,
 		Name:          req.Name,
 		Enabled:       req.Enabled,
+		DeliveryMode:  model.DeliveryMode(strings.TrimSpace(req.DeliveryMode)),
 		Channels:      routeChannelInputs(req.Channels),
 	})
 	if err != nil {
@@ -80,15 +82,20 @@ func (h *Handlers) createRoute(c *gin.Context) {
 
 func (h *Handlers) updateRoute(c *gin.Context) {
 	var req struct {
-		Name     *string         `json:"name"`
-		Enabled  *bool           `json:"enabled"`
-		Channels json.RawMessage `json:"channels"`
+		Name         *string         `json:"name"`
+		Enabled      *bool           `json:"enabled"`
+		DeliveryMode *string         `json:"delivery_mode"`
+		Channels     json.RawMessage `json:"channels"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeBindError(c, err)
 		return
 	}
 	patch := service.RoutePatch{Name: req.Name, Enabled: req.Enabled}
+	if req.DeliveryMode != nil {
+		mode := model.DeliveryMode(strings.TrimSpace(*req.DeliveryMode))
+		patch.DeliveryMode = &mode
+	}
 	if len(req.Channels) > 0 {
 		channels, err := decodeRouteChannels(req.Channels)
 		if err != nil {
@@ -135,6 +142,7 @@ func (h *Handlers) auditRoute(c *gin.Context, action string, route *model.SendRo
 		"route_name", route.Name,
 		"application_id", route.ApplicationID,
 		"enabled", route.Enabled,
+		"delivery_mode", route.DeliveryMode.Normalized(),
 		"channel_count", len(route.Channels),
 		"bindings", strings.Join(bindings, ","),
 		"client_ip", c.ClientIP(),

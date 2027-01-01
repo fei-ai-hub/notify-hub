@@ -19,6 +19,12 @@
     channel_unavailable: '渠道不可用',
     channel_disabled: '渠道已禁用',
     severity_below_minimum: '级别低于路由最低要求',
+    previous_channel_succeeded: '前序渠道已成功',
+    dispatch_timeout: '派发超时',
+  };
+  const DELIVERY_MODE_LABELS = {
+    broadcast: '全部投递',
+    failover: '顺序故障转移',
   };
   const SEVERITY_LABELS = {
     info: '信息',
@@ -700,6 +706,7 @@
       route: route || null,
       draftName: route ? route.name || '' : '',
       draftEnabled: route ? route.enabled !== false : true,
+      deliveryMode: route && route.delivery_mode === 'failover' ? 'failover' : 'broadcast',
       channels: bindings,
       error: '',
     };
@@ -865,11 +872,15 @@
   function summarizeRouteChannels(route) {
     const bindings = route && Array.isArray(route.channels) ? route.channels : [];
     if (!bindings.length) return '未绑定渠道';
-    return bindings.map((binding) => {
+    const items = bindings.map((binding) => {
       const name = binding.channel_name || binding.channel_id || '未知渠道';
       const unavailable = binding.channel_enabled === false || !binding.channel_name ? '（不可用）' : '';
       return `${name}${unavailable} >= ${SEVERITY_LABELS[binding.min_severity] || binding.min_severity || '信息'}`;
-    }).join('；');
+    });
+    if (route && route.delivery_mode === 'failover') {
+      return `顺序：${items.join(' → ')}`;
+    }
+    return items.join('；');
   }
 
   function routeOptionLabel(route) {
@@ -1912,7 +1923,7 @@
       <div class="delivery-item">
         <div class="delivery-head">
           <div>
-            <div class="delivery-name">${esc(delivery.channel_name || '未知渠道')}</div>
+            <div class="delivery-name">${delivery.position ? `#${esc(delivery.position)} ` : ''}${esc(delivery.channel_name || '未知渠道')}</div>
             <div class="muted small">${esc(CHANNEL_TYPE_LABELS[delivery.channel_type] || delivery.channel_type || '')}${finished ? ' · ' + esc(finished) : ''}</div>
           </div>
           ${statusBadge(delivery.status)}
@@ -1951,6 +1962,8 @@
   function renderNotificationDetail(notification) {
     const deliveries = Array.isArray(notification.deliveries) ? notification.deliveries : [];
     const failedCount = deliveries.filter((delivery) => delivery.status === 'failed').length;
+    const hasSuccess = deliveries.some((delivery) => delivery.status === 'success');
+    const canRetry = failedCount > 0 && !(notification.delivery_mode === 'failover' && hasSuccess);
     return `
       <div class="detail-head">
         <div>
@@ -1960,12 +1973,13 @@
             <span class="meta-item"><span class="meta-label">ID</span><code>${esc(notification.id)}</code></span>
             ${notification.application_id || notification.application_name ? `<span class="meta-item"><span class="meta-label">应用</span>${esc(notification.application_name || notification.application_id)}${notification.application_id && notification.application_name ? ` <code>${esc(notification.application_id)}</code>` : ''}</span>` : ''}
             ${notification.route_id || notification.route_name ? `<span class="meta-item"><span class="meta-label">任务路由</span>${esc(notification.route_name || notification.route_id)}${notification.route_id && notification.route_name ? ` <code>${esc(notification.route_id)}</code>` : ''}</span>` : ''}
+            ${notification.delivery_mode ? `<span class="meta-item"><span class="meta-label">投递模式</span>${esc(DELIVERY_MODE_LABELS[notification.delivery_mode] || notification.delivery_mode)}</span>` : ''}
             <span class="meta-item"><span class="meta-label">创建</span>${esc(formatTime(notification.created_at))}</span>
             ${notification.finished_at ? `<span class="meta-item"><span class="meta-label">完成</span>${esc(formatTime(notification.finished_at))}</span>` : ''}
           </div>
         </div>
         <div class="detail-head-actions">
-          ${failedCount ? `<button class="btn btn-sm btn-primary" type="button" data-action="retry-notification" data-id="${esc(notification.id)}">重试失败渠道（${failedCount}）</button>` : ''}
+          ${canRetry ? `<button class="btn btn-sm btn-primary" type="button" data-action="retry-notification" data-id="${esc(notification.id)}">重试失败渠道（${failedCount}）</button>` : ''}
           <button class="btn btn-sm btn-danger-ghost" type="button" data-action="delete-notification" data-id="${esc(notification.id)}">删除通知</button>
         </div>
       </div>
@@ -2205,6 +2219,8 @@
     const isEdit = editor.mode === 'edit';
     const channels = state.channels || [];
     const bindings = editor.channels || [];
+    const deliveryMode = editor.deliveryMode === 'failover' ? 'failover' : 'broadcast';
+    const failover = deliveryMode === 'failover';
     const channelOptions = (selectedId) => channels.length
       ? channels.map((channel) => {
           const label = `${channel.name}${channel.enabled ? '' : '（已禁用）'}`;
@@ -2226,7 +2242,14 @@
             ${['info', 'warning', 'critical'].map((value) => option(value, SEVERITY_LABELS[value] || value, binding.min_severity || 'info')).join('')}
           </select>
         </div>
-        <button class="btn btn-sm btn-danger-ghost route-binding-remove" type="button" data-action="remove-route-binding" ${bindings.length <= 1 ? 'disabled' : ''}>移除</button>
+        <div class="route-binding-row-actions">
+          ${failover ? `
+            <span class="route-binding-position" title="投递顺序">${index + 1}</span>
+            <button class="btn btn-sm btn-ghost" type="button" data-action="move-route-binding-up" aria-label="上移" ${index === 0 ? 'disabled' : ''}>↑</button>
+            <button class="btn btn-sm btn-ghost" type="button" data-action="move-route-binding-down" aria-label="下移" ${index === bindings.length - 1 ? 'disabled' : ''}>↓</button>
+          ` : ''}
+          <button class="btn btn-sm btn-danger-ghost route-binding-remove" type="button" data-action="remove-route-binding" ${bindings.length <= 1 ? 'disabled' : ''}>移除</button>
+        </div>
       </div>
     `).join('');
     const disabled = channels.length === 0;
@@ -2253,12 +2276,20 @@
               </div>
             </div>
             <div class="field">
+              <label for="route-delivery-mode">投递模式</label>
+              <select id="route-delivery-mode">
+                ${option('broadcast', '全部投递（按最低级别筛选后全部发送）', deliveryMode)}
+                ${option('failover', '顺序故障转移（按顺序发送，首个成功即停止）', deliveryMode)}
+              </select>
+              <p class="hint">${failover ? '按下方顺序依次尝试渠道；失败或跳过会继续下一个，首个成功后其余渠道不再发送。' : '按通知严重级别与各渠道最低级别比较，符合条件的所有渠道都会被投递。'}</p>
+            </div>
+            <div class="field">
               <label>渠道绑定（至少一项，重复渠道需先移除）</label>
               ${disabled ? '<div class="notice">还没有可用渠道，请先前往渠道管理创建渠道，再配置任务路由。</div>' : ''}
               <div id="route-bindings" class="route-bindings">${rows}</div>
               <div class="route-binding-actions">
                 <button class="btn btn-sm btn-ghost" type="button" data-action="add-route-binding" ${disabled ? 'disabled' : ''}>添加渠道绑定</button>
-                <span class="muted small">投递时按通知严重级别与渠道最低级别比较；低于最低级别、渠道禁用或不可用时记录为已跳过。</span>
+                <span class="muted small">${failover ? '使用 ↑ / ↓ 调整顺序；低于最低级别、渠道禁用或不可用时记录为已跳过并继续尝试下一渠道。' : '投递时按通知严重级别与渠道最低级别比较；低于最低级别、渠道禁用或不可用时记录为已跳过。'}</span>
               </div>
             </div>
             <div class="form-error" id="route-error" ${editor.error ? '' : 'hidden'}>${esc(editor.error)}</div>
@@ -3335,6 +3366,8 @@
     if (nameInput) editor.draftName = nameInput.value;
     const enabledInput = byId('route-enabled');
     if (enabledInput) editor.draftEnabled = enabledInput.checked;
+    const modeSelect = byId('route-delivery-mode');
+    if (modeSelect) editor.deliveryMode = modeSelect.value === 'failover' ? 'failover' : 'broadcast';
     const rows = Array.from(document.querySelectorAll('#route-bindings [data-route-binding]'));
     if (!rows.length) return;
     editor.channels = rows.map((row) => {
@@ -3366,6 +3399,23 @@
       state.routeEditor.error = '';
       renderModal();
     }
+  }
+
+  function moveRouteBinding(element, direction) {
+    if (!state.routeEditor) return;
+    const row = element.closest('[data-route-binding]');
+    const rows = Array.from(document.querySelectorAll('#route-bindings [data-route-binding]'));
+    const index = rows.indexOf(row);
+    if (index < 0) return;
+    syncRouteBindingsFromModal();
+    const channels = state.routeEditor.channels || [];
+    const target = index + direction;
+    if (target < 0 || target >= channels.length) return;
+    const moved = channels[index];
+    channels[index] = channels[target];
+    channels[target] = moved;
+    state.routeEditor.error = '';
+    renderModal();
   }
 
   async function handleRouteSubmit(form) {
@@ -3401,9 +3451,11 @@
       }
       channels.push({ channel_id: channelId, min_severity: minSeverity });
     }
+    const deliveryMode = valueOf('route-delivery-mode') === 'failover' ? 'failover' : 'broadcast';
     const body = {
       name,
       enabled: isChecked('route-enabled'),
+      delivery_mode: deliveryMode,
       channels,
     };
     const button = form.querySelector('button[type="submit"]');
@@ -4009,6 +4061,12 @@
       case 'remove-route-binding':
         removeRouteBinding(element);
         break;
+      case 'move-route-binding-up':
+        moveRouteBinding(element, -1);
+        break;
+      case 'move-route-binding-down':
+        moveRouteBinding(element, 1);
+        break;
       case 'edit-send-key-route': {
         const key = (state.sendKeys || []).find((item) => item.id === element.dataset.id);
         if (key) openSendKeyRouteEditor(key.application_id, key);
@@ -4111,6 +4169,12 @@
       state.channelEditor.type = event.target.value;
       const fields = byId('channel-config-fields');
       if (fields) fields.innerHTML = renderChannelConfigFields(event.target.value, {}, false);
+    }
+    if (event.target && event.target.id === 'route-delivery-mode' && state.routeEditor) {
+      syncRouteBindingsFromModal();
+      state.routeEditor.deliveryMode = event.target.value === 'failover' ? 'failover' : 'broadcast';
+      state.routeEditor.error = '';
+      renderModal();
     }
   });
 

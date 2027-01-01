@@ -27,15 +27,17 @@ type RouteInput struct {
 	ApplicationID string
 	Name          string
 	Enabled       *bool
+	DeliveryMode  model.DeliveryMode
 	Channels      []RouteChannelInput
 }
 
 // RoutePatch describes a partial route update. When Channels is non-nil it
 // replaces all channel bindings.
 type RoutePatch struct {
-	Name     *string
-	Enabled  *bool
-	Channels *[]RouteChannelInput
+	Name         *string
+	Enabled      *bool
+	DeliveryMode *model.DeliveryMode
+	Channels     *[]RouteChannelInput
 }
 
 // ListRoutes returns routes ordered by application and route name. An empty
@@ -77,6 +79,10 @@ func (s *Service) CreateRoute(ctx context.Context, in RouteInput) (*model.SendRo
 	if err != nil {
 		return nil, err
 	}
+	deliveryMode, err := normalizeRouteDeliveryMode(in.DeliveryMode, true)
+	if err != nil {
+		return nil, err
+	}
 	channels, err := s.normalizeRouteChannels(ctx, in.Channels, true)
 	if err != nil {
 		return nil, err
@@ -92,6 +98,7 @@ func (s *Service) CreateRoute(ctx context.Context, in RouteInput) (*model.SendRo
 		ApplicationName: app.Name,
 		Name:            name,
 		Enabled:         enabled,
+		DeliveryMode:    deliveryMode,
 		Channels:        channels,
 		CreatedAt:       now,
 		UpdatedAt:       now,
@@ -108,8 +115,8 @@ func (s *Service) CreateRoute(ctx context.Context, in RouteInput) (*model.SendRo
 
 // UpdateRoute partially updates a route. Routes cannot be deleted.
 func (s *Service) UpdateRoute(ctx context.Context, id string, patch RoutePatch) (*model.SendRoute, error) {
-	if patch.Name == nil && patch.Enabled == nil && patch.Channels == nil {
-		return nil, fmt.Errorf("%w: name, enabled or channels is required", ErrInvalidInput)
+	if patch.Name == nil && patch.Enabled == nil && patch.DeliveryMode == nil && patch.Channels == nil {
+		return nil, fmt.Errorf("%w: name, enabled, delivery_mode or channels is required", ErrInvalidInput)
 	}
 	route, err := s.store.GetRoute(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
@@ -127,6 +134,13 @@ func (s *Service) UpdateRoute(ctx context.Context, id string, patch RoutePatch) 
 	}
 	if patch.Enabled != nil {
 		route.Enabled = *patch.Enabled
+	}
+	if patch.DeliveryMode != nil {
+		deliveryMode, err := normalizeRouteDeliveryMode(*patch.DeliveryMode, false)
+		if err != nil {
+			return nil, err
+		}
+		route.DeliveryMode = deliveryMode
 	}
 	replaceChannels := false
 	if patch.Channels != nil {
@@ -175,6 +189,17 @@ func (s *Service) ResolveSendRoute(ctx context.Context, applicationID, routeID s
 	return route, nil
 }
 
+func normalizeRouteDeliveryMode(raw model.DeliveryMode, defaultBroadcast bool) (model.DeliveryMode, error) {
+	mode := model.DeliveryMode(strings.TrimSpace(string(raw)))
+	if mode == "" && defaultBroadcast {
+		return model.DeliveryModeBroadcast, nil
+	}
+	if !mode.Valid() {
+		return "", fmt.Errorf("%w: delivery_mode must be broadcast or failover", ErrInvalidInput)
+	}
+	return mode, nil
+}
+
 func normalizeRouteName(raw string) (string, error) {
 	name := strings.TrimSpace(raw)
 	if name == "" {
@@ -195,7 +220,7 @@ func (s *Service) normalizeRouteChannels(ctx context.Context, raw []RouteChannel
 	}
 	seen := make(map[string]struct{}, len(raw))
 	channels := make([]model.RouteChannel, 0, len(raw))
-	for _, item := range raw {
+	for index, item := range raw {
 		channelID := strings.TrimSpace(item.ChannelID)
 		if channelID == "" {
 			return nil, fmt.Errorf("%w: channel_id is required", ErrInvalidInput)
@@ -227,6 +252,7 @@ func (s *Service) normalizeRouteChannels(ctx context.Context, raw []RouteChannel
 			ChannelType:    target.Type,
 			ChannelEnabled: target.Enabled,
 			MinSeverity:    minSeverity,
+			Position:       index + 1,
 		})
 	}
 	return channels, nil

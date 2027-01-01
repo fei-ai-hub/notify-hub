@@ -179,7 +179,7 @@ docker inspect bot-bridge --format 'readonly={{.HostConfig.ReadonlyRootfs}} capd
 - `GET /api/v1/send/context` 仅发送密钥可用，返回密钥元数据、所属应用、绑定路由（`route_enabled`）及路由中已启用渠道与 `min_severity`；管理员调用返回 `403 forbidden`；密钥有效但路由未绑定/不可用/禁用时返回 `200`、`route_enabled=false`、`channels=[]`（新发送仍返回对应 `403` 路由错误）；旧 `/api/v1/send/channels` 已移除返回 `404`。
 - 完整密钥只在创建响应中返回一次，服务端只保存 SHA-256 摘要和 `key_hint`，创建时可选设置 `expires_at`（RFC 3339，必须晚于当前时间，省略表示永不过期）。
 - 删除后立即吊销，到期后自动拒绝鉴权，使用该密钥的请求返回 `401`；过期密钥记录仍保留在列表中，可由管理员手动删除，且不会删除历史通知记录，历史通知仍通过 `application_id`/`route_id` 归属原应用与路由。
-- 使用发送密钥创建的通知保存 `application_id` 与 `route_id`，通知列表/详情返回当前 `application_name`/`route_name` 并支持 `GET /api/v1/notifications?application_id=<id>&route_id=<id>` 筛选；管理员密钥、Web 会话和升级前旧通知不归属应用/路由。应用、路由重命名即时反映在历史通知展示中。
+- 使用发送密钥创建的通知保存 `application_id`、`route_id` 与 `delivery_mode` 快照，投递保存顺序快照；通知列表/详情返回当前 `application_name`/`route_name` 并支持 `GET /api/v1/notifications?application_id=<id>&route_id=<id>` 筛选；管理员密钥、Web 会话和升级前旧通知不归属应用/路由。应用、路由重命名即时反映在历史通知展示中。
 - 幂等键按发送密钥绑定路由作用域 `route:<route_id>` 隔离（升级前旧通知兼容应用作用域，管理员/Web 会话共享空作用域）；不同路由/应用可独立使用同一幂等键，同一路由下密钥轮换共享作用域；相同内容重放、不同内容返回 `409`；路由禁用后已有幂等键仍可重放，新请求返回 `403 route_disabled`。
 - 管理员可在通知记录中按时间范围、关键词、应用、任务路由、渠道、通知状态与投递状态（含 `skipped`）筛选（`channel` 与 `delivery_status` 同时提供时必须匹配同一条投递记录）；`GET /api/v1/notifications/export?format=csv|json` 复用筛选条件、忽略分页，按小批次流式导出且不包含 `channel_config` 快照；CSV 固定列含 `route_id`/`route_name`/`skipped_count`，并对公式起始字符加单引号前缀以防表格公式注入。`DELETE /api/v1/notifications/{id}` 与 `DELETE /api/v1/channels/{id}` 均与手动重试串行；删除渠道先检查路由绑定，仍被任一任务路由绑定时返回 `409 channel_in_use`（优先于通知处理中检查），解绑后关联通知 `processing` 或存在 `pending` 投递时返回 `409 notification_processing`；删除成功时级联删除投递与尝试记录并释放对应幂等键。
 - 投递记录保存实际投递尝试历史（`attempts`）；管理员可在通知详情中查看并调用 `POST /api/v1/notifications/{id}/retry` 同步手动重试全部 `failed` 投递，使用当前渠道配置，失败渠道追加尝试并仅按实际投递重算通知状态；`skipped` 投递不会重试。通知 `processing` 或存在 `pending` 投递时返回 `409 notification_processing`，无失败投递（含全部跳过）返回 `409 no_failed_deliveries`。手动重试增加投递/重试指标，不重复增加通知创建指标。
@@ -230,12 +230,13 @@ docker compose logs --tail=100 notify-hub
 
 升级到包含迁移 `011_applications.sql` 的版本时，现有发送密钥会自动迁移为同名同 ID 应用并继续可用，现有通知保留但升级前旧通知 `application_id` 为空（无法回溯归属）；升级前请按上面流程停服备份。
 
-升级到包含迁移 `012_application_disable_key_usage.sql`、`013_idempotency_scope.sql`、`014_delivery_attempts.sql`、`015_send_routes.sql` 的版本时：
+升级到包含迁移 `012_application_disable_key_usage.sql`、`013_idempotency_scope.sql`、`014_delivery_attempts.sql`、`015_send_routes.sql`、`017_route_delivery_mode.sql` 的版本时：
 - 既有应用默认为启用，既有发送密钥 `last_used_at` 为空、`use_count=0`；
 - 幂等唯一索引从应用作用域替换为路由/兼容应用/空作用域表达式（迁移前全局唯一，不会产生冲突）；
 - 新增 `delivery_attempts` 表并把既有投递回填为第 1 次尝试；
 - 新增 `send_routes`、`send_route_channels`、`send_keys.route_id`、`notifications.route_id`、`deliveries.skip_reason`；既有通知和投递记录保留（旧通知 `route_id` 为空、旧投递 `skip_reason` 为空），既有发送密钥 `route_id` 为空；
 - **必须先停服备份**：`docker compose stop notify-hub` 后按第 6 节打包数据目录再升级。升级后需在管理台为相关应用创建任务路由，并在「应用 → 调整路由」或通过 `PATCH /api/v1/send-keys/{id}` 为旧发送密钥补绑路由，补绑前旧密钥发送和查询可用渠道返回 `403 route_not_configured`；不会自动把旧空 `allowed_channels` 转成广播。若旧密钥原配置了空 `allowed_channels`，同样必须由管理员显式创建路由并确认渠道绑定，禁止隐式全渠道发送。
+- 迁移 `017_route_delivery_mode.sql` 为 `send_routes`/`notifications` 增加 `delivery_mode`（历史数据默认 `broadcast`），为 `send_route_channels`/`deliveries` 增加 `position`（历史数据默认 0），不改变已有路由行为。
 - 升级默认保留现有数据库和数据目录内容，升级前仍建议按上面流程备份。
 
 升级到包含迁移 `016_qq_bot_accounts.sql` 的版本时：
@@ -252,7 +253,7 @@ docker compose logs --tail=100 notify-hub
 
 迁移 `011_applications.sql` 的兼容边界：旧版本程序可读取既有发送密钥、继续发送通知和删除密钥，但 `send_keys.application_id` 为 `NOT NULL`，旧版本无法新建发送密钥；旧版本写入的通知也不带 `application_id`。如需完整回滚到旧版本并恢复新建发送密钥能力，必须按第 3 步回滚镜像并同时恢复升级前数据备份。
 
-迁移 `012`-`015` 的兼容边界：旧版本程序不感知任务路由/跳过投递、应用启停、按路由/应用作用域幂等和投递尝试记录；迁移后旧版本可能绕过应用停用或任务路由继续使用发送密钥、按旧语义广播或写入缺少尝试记录的通知/投递（或不按新作用域处理幂等冲突）。迁移 `016_qq_bot_accounts.sql` 只新增机器人账号表，不改既有数据/表；旧版本程序不识别 `qq_bot_accounts` 和 `qq_bot` 渠道，完整回滚仍应停止容器、恢复升级前数据目录和对应旧固定镜像；`NOTIFY_SECRET_KEY` 必须与恢复的备份匹配。回滚 bot-bridge 时同步把独立 Compose 的镜像 tag 改回上一固定版本并执行 `docker compose pull && docker compose up -d`；不要手改 `schema_migrations` 或迁移表。
+迁移 `012`-`017` 的兼容边界：旧版本程序不感知任务路由/投递模式/顺序、跳过投递、应用启停、按路由/应用作用域幂等和投递尝试记录；迁移后旧版本可能绕过应用停用或任务路由继续使用发送密钥、按旧语义广播或写入缺少尝试记录的通知/投递（或不按新作用域处理幂等冲突）。迁移 `016_qq_bot_accounts.sql` 只新增机器人账号表，不改既有数据/表；旧版本程序不识别 `qq_bot_accounts` 和 `qq_bot` 渠道，完整回滚仍应停止容器、恢复升级前数据目录和对应旧固定镜像；`NOTIFY_SECRET_KEY` 必须与恢复的备份匹配。回滚 bot-bridge 时同步把独立 Compose 的镜像 tag 改回上一固定版本并执行 `docker compose pull && docker compose up -d`；不要手改 `schema_migrations` 或迁移表。
 
 tag 一旦发布不可移动；不要删除或重打已发布 tag。
 

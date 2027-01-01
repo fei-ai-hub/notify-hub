@@ -376,8 +376,8 @@ func (s *SQLiteStore) CreateNotification(ctx context.Context, notification *mode
 	defer tx.Rollback()
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO notifications (id, application_id, route_id, title, content, severity, metadata, status, idempotency_key, idempotency_fingerprint, created_at, finished_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO notifications (id, application_id, route_id, title, content, severity, metadata, status, delivery_mode, idempotency_key, idempotency_fingerprint, created_at, finished_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		notification.ID,
 		nullableString(notification.ApplicationID),
 		nullableString(notification.RouteID),
@@ -386,6 +386,7 @@ func (s *SQLiteStore) CreateNotification(ctx context.Context, notification *mode
 		string(notification.Severity),
 		jsonOrEmpty(notification.Metadata),
 		string(notification.Status),
+		string(notification.DeliveryMode.Normalized()),
 		nullableString(notification.IdempotencyKey),
 		nullableString(notification.IdempotencyFingerprint),
 		formatTimestamp(notification.CreatedAt),
@@ -397,8 +398,8 @@ func (s *SQLiteStore) CreateNotification(ctx context.Context, notification *mode
 	for _, delivery := range deliveries {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO deliveries
-				(id, notification_id, channel_id, channel_name, channel_type, channel_config, status, error, skip_reason, created_at, finished_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				(id, notification_id, channel_id, channel_name, channel_type, channel_config, status, error, skip_reason, position, created_at, finished_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			delivery.ID,
 			delivery.NotificationID,
 			delivery.ChannelID,
@@ -408,6 +409,7 @@ func (s *SQLiteStore) CreateNotification(ctx context.Context, notification *mode
 			string(delivery.Status),
 			delivery.Error,
 			delivery.SkipReason,
+			delivery.Position,
 			formatTimestamp(delivery.CreatedAt),
 			nullableTimestamp(delivery.FinishedAt),
 		); err != nil {
@@ -426,7 +428,7 @@ func (s *SQLiteStore) GetNotification(ctx context.Context, id string) (*model.No
 	row := s.db.QueryRowContext(ctx, `
 		SELECT n.id, COALESCE(n.application_id, ''), COALESCE(a.name, ''),
 		       COALESCE(n.route_id, ''), COALESCE(r.name, ''),
-		       n.title, n.content, n.severity, n.metadata, n.status, n.created_at, n.finished_at
+		       n.title, n.content, n.severity, n.metadata, n.status, n.delivery_mode, n.created_at, n.finished_at
 		FROM notifications n
 		LEFT JOIN applications a ON a.id = n.application_id
 		LEFT JOIN send_routes r ON r.id = n.route_id
@@ -546,7 +548,7 @@ func (s *SQLiteStore) ListNotifications(ctx context.Context, filter model.Notifi
 	query := `
 		SELECT n.id, COALESCE(n.application_id, ''), COALESCE(a.name, ''),
 		       COALESCE(n.route_id, ''), COALESCE(r.name, ''),
-		       n.title, n.content, n.severity, n.metadata, n.status, n.created_at, n.finished_at
+		       n.title, n.content, n.severity, n.metadata, n.status, n.delivery_mode, n.created_at, n.finished_at
 		FROM notifications n
 		LEFT JOIN applications a ON a.id = n.application_id
 		LEFT JOIN send_routes r ON r.id = n.route_id
@@ -652,7 +654,7 @@ func (s *SQLiteStore) StreamExportNotifications(ctx context.Context, filter mode
 		rows, err := s.db.QueryContext(ctx, `
 			SELECT n.id, COALESCE(n.application_id, ''), COALESCE(a.name, ''),
 			       COALESCE(n.route_id, ''), COALESCE(r.name, ''),
-			       n.title, n.content, n.severity, n.metadata, n.status, n.created_at, n.finished_at
+			       n.title, n.content, n.severity, n.metadata, n.status, n.delivery_mode, n.created_at, n.finished_at
 			FROM notifications n
 			LEFT JOIN applications a ON a.id = n.application_id
 			LEFT JOIN send_routes r ON r.id = n.route_id
@@ -708,10 +710,10 @@ func (s *SQLiteStore) loadNotificationDeliveries(ctx context.Context, clause str
 		byID[notification.ID] = notification
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT del.id, del.notification_id, del.channel_id, del.channel_name, del.channel_type, del.channel_config, del.status, del.error, del.skip_reason, del.created_at, del.finished_at
+		SELECT del.id, del.notification_id, del.channel_id, del.channel_name, del.channel_type, del.channel_config, del.status, del.error, del.skip_reason, del.position, del.created_at, del.finished_at
 		FROM deliveries del JOIN notifications n ON n.id = del.notification_id
 		WHERE `+clause+`
-		ORDER BY del.notification_id, del.channel_name, del.channel_id, del.id`, args...)
+		ORDER BY del.notification_id, CASE WHEN del.position > 0 THEN 0 ELSE 1 END, del.position, del.channel_name, del.channel_id, del.id`, args...)
 	if err != nil {
 		return fmt.Errorf("list deliveries: %w", err)
 	}
@@ -843,6 +845,31 @@ func (s *SQLiteStore) RecordDeliveryAttempt(ctx context.Context, deliveryID stri
 	return nil
 }
 
+// MarkDeliverySkipped marks a pending delivery as skipped by route orchestration.
+func (s *SQLiteStore) MarkDeliverySkipped(ctx context.Context, deliveryID, reason string, finishedAt time.Time) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE deliveries
+		SET status = ?, skip_reason = ?, finished_at = ?
+		WHERE id = ? AND status = ?`,
+		string(model.DeliveryStatusSkipped),
+		reason,
+		formatTimestamp(finishedAt),
+		deliveryID,
+		string(model.DeliveryStatusPending),
+	)
+	if err != nil {
+		return fmt.Errorf("mark delivery skipped: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("mark delivery skipped: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // UpdateNotificationResult records the overall outcome of a notification.
 func (s *SQLiteStore) UpdateNotificationResult(ctx context.Context, id string, status model.NotificationStatus, finishedAt time.Time) error {
 	res, err := s.db.ExecContext(ctx, `
@@ -906,6 +933,29 @@ func (s *SQLiteStore) RecoverInterrupted(ctx context.Context, finishedAt time.Ti
 	}
 
 	formattedFinishedAt := formatTimestamp(finishedAt)
+	// In failover mode, pending deliveries after an already-successful delivery
+	// are leftovers that must not become failures (nor create attempts).
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE deliveries
+		SET status = ?, skip_reason = ?, finished_at = ?
+		WHERE status = ?
+		  AND EXISTS (
+		      SELECT 1
+		      FROM notifications n
+		      JOIN deliveries prior ON prior.notification_id = n.id
+		      WHERE n.id = deliveries.notification_id
+		        AND n.delivery_mode = ?
+		        AND prior.status = ?
+		  )`,
+		string(model.DeliveryStatusSkipped),
+		model.SkipReasonPreviousChannelSucceeded,
+		formattedFinishedAt,
+		string(model.DeliveryStatusPending),
+		string(model.DeliveryModeFailover),
+		string(model.DeliveryStatusSuccess),
+	); err != nil {
+		return 0, fmt.Errorf("skip failover deliveries after success: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO delivery_attempts (delivery_id, attempt, status, error, started_at, finished_at)
 		SELECT d.id,
@@ -968,6 +1018,10 @@ func (s *SQLiteStore) RecoverInterrupted(ctx context.Context, finishedAt time.Ti
 }
 
 func deriveInterruptedNotificationStatus(ctx context.Context, tx *sql.Tx, notificationID string) (model.NotificationStatus, error) {
+	var deliveryMode string
+	if err := tx.QueryRowContext(ctx, `SELECT delivery_mode FROM notifications WHERE id = ?`, notificationID).Scan(&deliveryMode); err != nil {
+		return "", fmt.Errorf("load notification mode for interrupted notification %s: %w", notificationID, err)
+	}
 	rows, err := tx.QueryContext(ctx, `SELECT status FROM deliveries WHERE notification_id = ?`, notificationID)
 	if err != nil {
 		return "", fmt.Errorf("load deliveries for interrupted notification %s: %w", notificationID, err)
@@ -989,9 +1043,22 @@ func deriveInterruptedNotificationStatus(ctx context.Context, tx *sql.Tx, notifi
 	}
 	successes := counts[model.DeliveryStatusSuccess]
 	failed := counts[model.DeliveryStatusFailed]
+	skipped := counts[model.DeliveryStatusSkipped]
+	if model.DeliveryMode(deliveryMode).Normalized() == model.DeliveryModeFailover {
+		if successes > 0 {
+			return model.StatusSuccess, nil
+		}
+		if failed > 0 {
+			return model.StatusFailed, nil
+		}
+		if skipped > 0 {
+			return model.StatusSkipped, nil
+		}
+		return model.StatusFailed, nil
+	}
 	real := successes + failed
 	if real == 0 {
-		if counts[model.DeliveryStatusSkipped] > 0 {
+		if skipped > 0 {
 			return model.StatusSkipped, nil
 		}
 		return model.StatusFailed, nil
@@ -1072,6 +1139,7 @@ func scanNotification(scanner interface{ Scan(dest ...any) error }) (*model.Noti
 		severity     string
 		metadata     string
 		status       string
+		deliveryMode string
 		createdAt    string
 		finishedAt   sql.NullString
 	)
@@ -1086,6 +1154,7 @@ func scanNotification(scanner interface{ Scan(dest ...any) error }) (*model.Noti
 		&severity,
 		&metadata,
 		&status,
+		&deliveryMode,
 		&createdAt,
 		&finishedAt,
 	); err != nil {
@@ -1094,6 +1163,7 @@ func scanNotification(scanner interface{ Scan(dest ...any) error }) (*model.Noti
 	notification.Severity = model.Severity(severity)
 	notification.Metadata = json.RawMessage(metadata)
 	notification.Status = model.NotificationStatus(status)
+	notification.DeliveryMode = model.DeliveryMode(deliveryMode).Normalized()
 	notification.CreatedAt = parseTimestamp(createdAt)
 	notification.FinishedAt = parseOptionalTimestamp(finishedAt)
 	return &notification, nil
@@ -1120,6 +1190,7 @@ func scanDelivery(scanner interface{ Scan(dest ...any) error }) (*model.Delivery
 		&status,
 		&errorMessage,
 		&skipReason,
+		&delivery.Position,
 		&createdAt,
 		&finishedAt,
 	); err != nil {

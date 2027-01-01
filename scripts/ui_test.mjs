@@ -787,6 +787,7 @@ try {
   assert.equal((await page.locator('#route-modal-title').textContent()).trim(), '编辑任务路由');
   assert.equal(await page.inputValue('#route-channel-0'), channelId);
   assert.equal(await page.inputValue('#route-min-severity-0'), 'warning');
+  assert.equal(await page.inputValue('#route-delivery-mode'), 'broadcast');
   await page.fill('#route-name', routeNameEdited);
   const routeEditResponse = await submitAndWait(
     'form[data-form="route"]',
@@ -811,6 +812,36 @@ try {
   assert.equal(route2.channels[0].min_severity, 'info');
   await page.locator('#route-modal-title').waitFor({ state: 'detached' });
   await routeRow(route2Name).waitFor({ state: 'visible' });
+
+  // 3.2.1. Failover route: ordered channels can be reordered before save.
+  const failoverRouteName = `备援路由-${suffix}`;
+  await appRow().locator('button[data-action="new-application-route"]').click();
+  await page.locator('#route-modal-title').waitFor({ state: 'visible' });
+  await page.fill('#route-name', failoverRouteName);
+  await page.selectOption('#route-delivery-mode', 'failover');
+  await page.selectOption('#route-channel-0', imPushChannel.id);
+  await page.selectOption('#route-min-severity-0', 'warning');
+  await page.locator('button[data-action="add-route-binding"]').click();
+  await page.locator('#route-bindings [data-route-binding]').nth(1).waitFor({ state: 'visible' });
+  await page.locator('#route-bindings [data-route-binding]').nth(1)
+    .locator('.route-binding-channel').selectOption(channelId);
+  await page.selectOption('#route-min-severity-1', 'info');
+  await page.locator('#route-bindings [data-route-binding]').nth(1)
+    .locator('button[data-action="move-route-binding-up"]').click();
+  assert.equal(await page.inputValue('#route-channel-0'), channelId, 'failover reorder must move selected channel up');
+  assert.equal(await page.inputValue('#route-min-severity-0'), 'info', 'failover reorder must preserve min severity');
+  assert.equal(await page.inputValue('#route-channel-1'), imPushChannel.id);
+  assert.equal(await page.inputValue('#route-min-severity-1'), 'warning');
+  const failoverResponse = await submitAndWait('form[data-form="route"]', 'POST', '/api/v1/routes', 201);
+  const failoverRoute = await failoverResponse.json();
+  assert.equal(failoverRoute.delivery_mode, 'failover');
+  assert.equal(failoverRoute.channels[0].channel_id, channelId);
+  assert.equal(failoverRoute.channels[1].channel_id, imPushChannel.id);
+  await page.locator('#route-modal-title').waitFor({ state: 'detached' });
+  await routeRow(failoverRouteName).waitFor({ state: 'visible' });
+  const failoverRowText = await routeRow(failoverRouteName).textContent();
+  assert.match(failoverRowText, /顺序：/);
+  assert.ok(failoverRowText.indexOf(channelName) < failoverRowText.indexOf(imPushChannelName), 'failover summary must show ordered channels');
 
   await appRow().locator('button[data-action="new-application-route"]').click();
   await page.locator('#route-modal-title').waitFor({ state: 'visible' });

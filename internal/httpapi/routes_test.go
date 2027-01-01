@@ -665,3 +665,137 @@ func TestChannelDeleteRouteInUsePrecedesProcessingHTTP(t *testing.T) {
 		t.Fatalf("get deleted channel = %d %s, want 404", resp.StatusCode, data)
 	}
 }
+
+func TestRouteAPIDeliveryModeAndFailoverOrder(t *testing.T) {
+	api := newTestAPI(t)
+	appID := createTestApplication(t, api, "模式应用")
+	channelA := createTestChannelID(t, api, "z-primary", "log", map[string]any{"level": "info"})
+	channelB := createTestChannelID(t, api, "a-backup", "log", map[string]any{"level": "info"})
+
+	resp, data := api.do(http.MethodPost, "/api/v1/routes", map[string]any{
+		"application_id": appID,
+		"name":           "failover-api",
+		"delivery_mode":  "failover",
+		"channels": []map[string]any{
+			{"channel_id": channelA, "min_severity": "warning"},
+			{"channel_id": channelB, "min_severity": "info"},
+		},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create failover route status = %d, body = %s", resp.StatusCode, data)
+	}
+	created := decode[model.SendRoute](t, data)
+	if created.DeliveryMode != model.DeliveryModeFailover || len(created.Channels) != 2 ||
+		created.Channels[0].ChannelID != channelA || created.Channels[1].ChannelID != channelB {
+		t.Fatalf("created failover route = %+v", created)
+	}
+
+	for _, body := range []map[string]any{
+		{"application_id": appID, "name": "bad-create", "delivery_mode": "round-robin", "channels": []map[string]any{{"channel_id": channelA}}},
+	} {
+		resp, data := api.do(http.MethodPost, "/api/v1/routes", body)
+		if resp.StatusCode != http.StatusBadRequest || errorCode(t, data) != "invalid_request" {
+			t.Fatalf("invalid create body=%v status = %d, body = %s", body, resp.StatusCode, data)
+		}
+	}
+
+	resp, data = api.do(http.MethodPatch, "/api/v1/routes/"+created.ID, map[string]any{"delivery_mode": "broadcast"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("patch mode only status = %d, body = %s", resp.StatusCode, data)
+	}
+	updated := decode[model.SendRoute](t, data)
+	if updated.DeliveryMode != model.DeliveryModeBroadcast || len(updated.Channels) != 2 ||
+		updated.Channels[0].ChannelID != channelB {
+		t.Fatalf("updated broadcast route = %+v", updated)
+	}
+	resp, data = api.do(http.MethodPatch, "/api/v1/routes/"+created.ID, map[string]any{"delivery_mode": "invalid"})
+	if resp.StatusCode != http.StatusBadRequest || errorCode(t, data) != "invalid_request" {
+		t.Fatalf("invalid patch mode status = %d, body = %s", resp.StatusCode, data)
+	}
+	resp, data = api.do(http.MethodPatch, "/api/v1/routes/"+created.ID, map[string]any{"delivery_mode": ""})
+	if resp.StatusCode != http.StatusBadRequest || errorCode(t, data) != "invalid_request" {
+		t.Fatalf("blank patch mode status = %d, body = %s", resp.StatusCode, data)
+	}
+}
+
+func TestSendContextIncludesDeliveryModeAndFailoverOrder(t *testing.T) {
+	api := newTestAPI(t)
+	appID := createTestApplication(t, api, "上下文应用")
+	firstID := createTestChannelID(t, api, "z-first", "log", map[string]any{"level": "info"})
+	secondID := createTestChannelID(t, api, "a-second", "log", map[string]any{"level": "info"})
+
+	resp, data := api.do(http.MethodPost, "/api/v1/routes", map[string]any{
+		"application_id": appID,
+		"name":           "failover-context",
+		"delivery_mode":  "failover",
+		"channels": []map[string]any{
+			{"channel_id": firstID, "min_severity": "warning"},
+			{"channel_id": secondID, "min_severity": "info"},
+		},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create route status = %d, body = %s", resp.StatusCode, data)
+	}
+	route := decode[model.SendRoute](t, data)
+	_, sendKey := createTestSendKey(t, api, appID, route.ID, "context-key")
+
+	resp, data = api.doWithKey(http.MethodGet, "/api/v1/send/context", nil, sendKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("send context status = %d, body = %s", resp.StatusCode, data)
+	}
+	contextView := decodeSendContext(t, data)
+	if contextView.DeliveryMode != string(model.DeliveryModeFailover) {
+		t.Fatalf("send context delivery_mode = %q", contextView.DeliveryMode)
+	}
+	if len(contextView.Channels) != 2 || contextView.Channels[0].ID != firstID || contextView.Channels[1].ID != secondID {
+		t.Fatalf("send context failover channels = %+v", contextView.Channels)
+	}
+}
+
+func TestSendViaFailoverRouteHTTPStopsAfterFirstSuccess(t *testing.T) {
+	api := newTestAPI(t)
+	appID := createTestApplication(t, api, "故障转移应用")
+	firstID := createTestChannelID(t, api, "failover-primary", "log", map[string]any{"level": "info"})
+	secondID := createTestChannelID(t, api, "failover-backup", "log", map[string]any{"level": "info"})
+	resp, data := api.do(http.MethodPost, "/api/v1/routes", map[string]any{
+		"application_id": appID,
+		"name":           "failover-send",
+		"delivery_mode":  "failover",
+		"channels": []map[string]any{
+			{"channel_id": firstID, "min_severity": "info"},
+			{"channel_id": secondID, "min_severity": "info"},
+		},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create failover route status = %d, body = %s", resp.StatusCode, data)
+	}
+	route := decode[model.SendRoute](t, data)
+	_, sendKey := createTestSendKey(t, api, appID, route.ID, "failover-send-key")
+	headers := map[string]string{"X-API-Key": sendKey, "Idempotency-Key": "failover-http-key"}
+	body := map[string]any{"title": "failover", "content": "first succeeds", "severity": "info"}
+	resp, data = api.doWithHeaders(http.MethodPost, "/api/v1/notifications", body, headers)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("send failover status = %d, body = %s", resp.StatusCode, data)
+	}
+	notification := decode[model.Notification](t, data)
+	if notification.Status != model.StatusSuccess || notification.DeliveryMode != model.DeliveryModeFailover {
+		t.Fatalf("failover notification = %+v", notification)
+	}
+	if len(notification.Deliveries) != 2 ||
+		notification.Deliveries[0].Position != 1 || notification.Deliveries[0].ChannelID != firstID ||
+		notification.Deliveries[0].Status != model.DeliveryStatusSuccess ||
+		notification.Deliveries[1].Position != 2 || notification.Deliveries[1].ChannelID != secondID ||
+		notification.Deliveries[1].Status != model.DeliveryStatusSkipped ||
+		notification.Deliveries[1].SkipReason != model.SkipReasonPreviousChannelSucceeded ||
+		len(notification.Deliveries[1].Attempts) != 0 {
+		t.Fatalf("failover deliveries = %+v", notification.Deliveries)
+	}
+	resp, data = api.doWithHeaders(http.MethodPost, "/api/v1/notifications", body, headers)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("replay failover status = %d, body = %s", resp.StatusCode, data)
+	}
+	replay := decode[model.Notification](t, data)
+	if replay.ID != notification.ID || replay.Status != model.StatusSuccess {
+		t.Fatalf("replay failover = %+v, want id %s", replay, notification.ID)
+	}
+}

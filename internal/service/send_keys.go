@@ -188,6 +188,7 @@ type SendKeyContext struct {
 	RouteID         string
 	RouteName       string
 	RouteEnabled    bool
+	DeliveryMode    model.DeliveryMode
 	Channels        []model.RouteChannel
 }
 
@@ -219,6 +220,7 @@ func (s *Service) GetSendKeyContext(ctx context.Context, key *model.SendKey) (*S
 	result.RouteID = route.ID
 	result.RouteName = route.Name
 	result.RouteEnabled = route.Enabled
+	result.DeliveryMode = route.DeliveryMode.Normalized()
 	if !route.Enabled {
 		return result, nil
 	}
