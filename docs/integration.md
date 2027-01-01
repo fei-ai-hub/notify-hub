@@ -422,14 +422,15 @@ if __name__ == "__main__":
 
 外部程序不需要知道渠道内部配置，但了解路由过滤和不同渠道的呈现方式有助于编写通知内容：
 
+- **统一发送时间**：所有实际外发渠道消息（Webhook `content`、邮件正文、IM 推送桥 `text`、Bark `body`、QQ 机器人文本及本地日志 `content`）在每次实际投递尝试时自动于正文末尾追加一行 `发送时间：YYYY-MM-DD HH:mm:ss`（北京时间 Asia/Shanghai，UTC+8）；通知保存、API 响应与导出中的 `content` 保持原始输入不变；手动重试和 `failover` 各渠道尝试分别使用当时的发送时间；渠道长度限制按追加后的最终文本计算，超限仍失败不截断。
 - **路由过滤**：每个绑定渠道独立判断 `severity >= min_severity`；通知级别不足、渠道禁用或渠道不可用时记录 `skipped` 投递与对应 `skip_reason`，不发起外部调用、没有尝试记录；全部跳过时通知整体 `status=skipped`。查询可用渠道不会包含已禁用渠道，且返回每项 `min_severity` 供排查。
 
-- **Webhook**：以 JSON POST 到管理员配置的地址，载荷包含 `notification_id`、`title`、`content`、`severity`、`metadata`、`sent_at`；目标返回 HTTP 2xx 视为成功。
-- **邮件**：主题为 `title`，正文为纯文本，包含 `content`、严重级别、通知 ID 和 metadata；收件人由邮件渠道配置决定。
-- **IM 推送桥**：以 `{"text":"<title>\n<content>"}` 推送到上游桥发送端点，配置了非空 `alias`/`target`/`bot` 时请求体附带对应字段（`alias` 推荐，`target`/`bot` 覆盖别名的对应部分），使用 `x-push-secret` 鉴权；上游返回 HTTP 2xx 且未明确 `sent=false`/非 `confirmed` 状态视为成功，纯文本最长 4000 字符，目标聊天由渠道别名/覆盖字段或上游唯一会话决定。
+- **Webhook**：以 JSON POST 到管理员配置的地址，载荷包含 `notification_id`、`title`、`content`（末尾带发送时间行）、`severity`、`metadata`、`sent_at`；目标返回 HTTP 2xx 视为成功。
+- **邮件**：主题为 `title`，正文为纯文本，包含带发送时间行的 `content`、严重级别、通知 ID 和 metadata；收件人由邮件渠道配置决定。
+- **IM 推送桥**：以 `{"text":"<title>\n<content>"}`（`content` 末尾带发送时间行）推送到上游桥发送端点，配置了非空 `alias`/`target`/`bot` 时请求体附带对应字段（`alias` 推荐，`target`/`bot` 覆盖别名的对应部分），使用 `x-push-secret` 鉴权；上游返回 HTTP 2xx 且未明确 `sent=false`/非 `confirmed` 状态视为成功，纯文本最长 4000 字符，目标聊天由渠道别名/覆盖字段或上游唯一会话决定。
 - **日志**：写入 notify-hub 服务日志，级别由渠道配置决定。
-- **Bark**：向自建 Bark 服务的 `/push` 发送 JSON `{"device_key":"...","title":"<title>","body":"<content>","group":"<group>","level":"<level>"}`，`group`/`level` 由渠道配置决定（默认 `notify-hub`/`active`），调用方无需也不能在发送请求中指定；不附加额外的严重级别、metadata 或页脚；HTTP 2xx 且响应 JSON 无显式非 200 `code` 视为成功，禁止重定向；`device_key` 只写保存，不会在响应或投递快照中返回明文。
-- **QQ 官方机器人**：向绑定账号的群聊或单聊发送纯文本「`title` + 换行 + `content`」，最多 5000 个 UTF-16 码元，超限时该渠道投递失败且不截断；不附加严重级别、metadata、通知 ID 或页脚。机器人账号缺失/不可解密按 `channel_unavailable` 跳过，实际调用平台失败记录 `failed`（错误脱敏且最多 512 字节），管理员可手动重试；主动消息频控/权限和 URL 白名单由 QQ 开放平台决定。
+- **Bark**：向自建 Bark 服务的 `/push` 发送 JSON `{"device_key":"...","title":"<title>","body":"<content>","group":"<group>","level":"<level>"}`（`body` 末尾带发送时间行），`group`/`level` 由渠道配置决定（默认 `notify-hub`/`active`），调用方无需也不能在发送请求中指定；不附加额外的严重级别或 metadata；HTTP 2xx 且响应 JSON 无显式非 200 `code` 视为成功，禁止重定向；`device_key` 只写保存，不会在响应或投递快照中返回明文。
+- **QQ 官方机器人**：向绑定账号的群聊或单聊发送纯文本「`title` + 换行 + `content`」（`content` 末尾带发送时间行），最多 5000 个 UTF-16 码元，超限时该渠道投递失败且不截断；不附加严重级别、metadata 或通知 ID。机器人账号缺失/不可解密按 `channel_unavailable` 跳过，实际调用平台失败记录 `failed`（错误脱敏且最多 512 字节），管理员可手动重试；主动消息频控/权限和 URL 白名单由 QQ 开放平台决定。
 
 实际投递是同步并发执行的，不会自动重试；每次实际投递尝试会记录尝试历史，`skipped` 投递不产生尝试记录。若需要失败重发，由调用方使用新的幂等键重新发送（如果路由规则或级别未变，低级别渠道仍会跳过），或联系管理员在通知详情中手动重试失败渠道（管理员重试使用当前渠道配置，只重试 `failed`，不改变已成功或已跳过投递，也不改变已有尝试记录）。
 

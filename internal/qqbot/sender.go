@@ -67,7 +67,7 @@ func (s *Sender) Send(ctx context.Context, raw json.RawMessage, msg channel.Mess
 			s.logger().Warn("qq bot account resync failed",
 				"account_id", cfg.AccountID,
 				"sandbox", cfg.Sandbox,
-				"error", sanitizeText(syncErr.Error(), account.ClientSecret, text, msg.Content, msg.Title))
+				"error", sanitizeText(syncErr.Error(), account.ClientSecret, text, msg.Content, msg.OriginalContent, msg.Title))
 		} else {
 			err = s.Client.Send(callCtx, request)
 		}
@@ -75,7 +75,7 @@ func (s *Sender) Send(ctx context.Context, raw json.RawMessage, msg channel.Mess
 	if err == nil {
 		return nil
 	}
-	return sanitizedSendError(err, account.ClientSecret, text, msg.Content, msg.Title)
+	return sanitizedSendError(err, account.ClientSecret, text, msg.Content, msg.OriginalContent, msg.Title)
 }
 
 func (s *Sender) logger() *slog.Logger {

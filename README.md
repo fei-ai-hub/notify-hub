@@ -115,6 +115,8 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/notifications \
   }'
 ```
 
+所有实际外发渠道消息（Webhook `content`、邮件正文、IM 推送桥 `text`、Bark `body`、QQ 机器人文本及本地日志 `content`）都会在**每次实际投递尝试**的正文末尾自动追加一行 `发送时间：YYYY-MM-DD HH:mm:ss`（北京时间 Asia/Shanghai，UTC+8）；通知保存/API 返回/导出中的 `content` 仍保持调用方原始内容，手动重试和 `failover` 各渠道每次尝试分别记录当时的发送时间。渠道长度上限按追加时间后的最终文本计算，超限仍失败不截断。
+
 管理员/Web 会话手动发送必须显式填写 `channels`（至少一个渠道 ID 或名称），省略、`null` 或传入空数组会返回 `400`，不会隐式广播。发送密钥发送时禁止在请求体出现 `channels` 字段（包括空数组、`null` 或非数组，均返回 `400 invalid_request`），目标渠道与最低级别完全由绑定路由决定；低于路由最低级别、渠道禁用或不可用会记录为 `skipped` 投递且不发起外呼，全部跳过时返回 `201` 且通知状态为 `skipped`；`failover` 路由按顺序发送，首个成功后停止并将后续渠道记为 `skipped`/`previous_channel_succeeded`。所有发送请求的 `severity` 均必填（`info`/`warning`/`critical`）。发送密钥只能调用 `POST /api/v1/notifications` 和 `GET /api/v1/send/context`，支持每个发送密钥独立限流；旧 `/api/v1/send/channels` 已移除。
 
 > 生产部署注意：未经 TLS 代理时，API Key 和通知内容通过明文 HTTP 传输；请仅在本机或可信内网访问，公网必须使用 HTTPS。
@@ -270,7 +272,7 @@ notify-hub/
 - `alias` 可选，推荐；填写上游 DSH Plugins 中 `im-push-bridge` 配置的别名（可从 `GET /api/dsh-im-push/chats` 返回的 `aliases` 查看）。去除首尾空白后为空视为未设置并从请求体省略，非空最多 256 个 Unicode 字符且不允许控制字符
 - `target` 可选，高级覆盖项：目标会话 ID（`targetId` 或 `botId/targetId`），用于覆盖 `alias` 中的 target 或在未配置别名时指定目标；校验规则同 `alias`
 - `bot` 可选，高级覆盖项：机器人/账号 ID（`botId`），用于覆盖 `alias` 中的 botId 或同名 target 去歧义；校验规则同 `alias`。Web 表单默认只展示 `alias`，`target`/`bot` 位于默认折叠的高级覆盖区且新渠道默认留空
-- 请求体为 `{"text":"<标题>\n<正文>"}`，配置了非空 `alias`/`target`/`bot` 时分别携带同名 JSON 字段；上游优先使用请求中的 `target`/`bot`，缺失部分从 `alias` 补齐，`alias` 不存在会返回 `404 alias-not-found` 并使该渠道投递失败。仅发送纯文本，按 JS UTF-16 长度最多 4000 字符，超出时该渠道投递失败而不会截断
+- 请求体为 `{"text":"<标题>\n<正文>"}`，其中正文末尾自动追加发送时间行；配置了非空 `alias`/`target`/`bot` 时分别携带同名 JSON 字段；上游优先使用请求中的 `target`/`bot`，缺失部分从 `alias` 补齐，`alias` 不存在会返回 `404 alias-not-found` 并使该渠道投递失败。仅发送纯文本，按 JS UTF-16 长度最多 4000 字符（含追加时间行），超出时该渠道投递失败而不会截断
 - 上游返回 HTTP 2xx 视为成功；显式 `sent=false` 或非 `confirmed` 的 `status` 视为失败，非 2xx 会记录最多 512 字节响应片段作为错误（不输出密钥）
 - 禁止跟随重定向，避免 `x-push-secret` 被转发到其他地址
 - 与 Webhook 共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 出站白名单策略：默认拒绝回环/私网地址，若桥接服务运行在本机或内网，需要把对应主机或 IP（如 `127.0.0.1`、`host.docker.internal`）加入白名单；同时确认容器网络能够访问该地址且上游桥允许来源（默认仅回环，容器跨主机访问时可能需要在上游配置 `allowRemote` 并做好网络隔离）
@@ -298,7 +300,7 @@ notify-hub/
 - `group` 可选：通知分组，去除首尾空白后为空默认 `notify-hub`，最多 256 个 Unicode 字符且禁止控制字符
 - `level` 可选：通知中断级别，去除首尾空白后为空默认 `active`，可选 `active`（正常提醒）、`passive`（静默通知）、`timeSensitive`（时效性通知）、`critical`（重要警告，需要 iOS 重要警告权限）
 - `timeout_seconds` 可选：默认 `10`，范围 `1-120`
-- 请求体只包含 `device_key`、`title`、`body`、`group`、`level`；不附加严重级别、metadata 或额外页脚；禁止跟随重定向
+- 请求体只包含 `device_key`、`title`、`body`、`group`、`level`；`body` 为正文加末尾自动发送时间行，不附加严重级别或 metadata；禁止跟随重定向
 - HTTP 2xx 视为成功；若响应 JSON 中存在 `code` 且不等于 `200` 则视为失败；错误响应最多记录 512 字节并脱敏 `device_key`
 - 已有 Bark 渠道未配置 `group`/`level` 时继续可用，发送时使用默认值
 - 与 Webhook/IM 推送桥共用 `NOTIFY_WEBHOOK_ALLOWED_HOSTS` 出站白名单策略：默认只允许公网目标；自建服务位于内网或配置了受限白名单时，需要把对应主机加入白名单
@@ -338,7 +340,7 @@ POST /api/v1/qqbot-accounts
 
 - `account_id` 必填且必须引用已存在的机器人账号（不存在返回 `400`）；`target_type` 为 `group` 或 `c2c`；`target_id` 去除首尾空白后 1-256 个 Unicode 字符且禁止控制字符；`sandbox` 默认 `false`，并参与账号连接/目标隔离（同一账号的正式与沙箱环境按 `account_id:sandbox` 分别连接）；`timeout_seconds` 为 1-120 的整数，默认 10。
 - 渠道配置和投递快照只包含上述非敏感字段，不包含 `client_secret`/AppID/token；`target_id` 与 AppID 及环境绑定，切换账号或沙箱后需要重新获取目标 ID。Web 管理台「渠道管理 → 机器人账号」维护账号（支持手动凭证与扫码绑定），渠道编辑弹窗可获取最近目标 ID 辅助填写（需先在群内 `@机器人` 或私聊机器人发送消息）并刷新连接状态；扫码绑定依赖 `@tencent-connect/qqbot-connector` 1.2.0（分发许可已确认，禁止移除固定版本约束）。
-- 投递文本为「`title` + 换行 + `content`」，最多 5000 个 UTF-16 码元，超限该渠道失败且不截断；不附加严重级别、metadata、通知 ID 或页脚。
+- 投递文本为「`title` + 换行 + `content`」，其中 `content` 末尾自动追加发送时间行；最多 5000 个 UTF-16 码元（含追加时间行），超限该渠道失败且不截断；不附加严重级别、metadata 或通知 ID。
 - notify-hub 使用固定内部地址 `NOTIFY_BOT_BRIDGE_URL`（默认 `http://bot-bridge:8080`）连接专用 Docker 网络中的 bot-bridge，不经过 `NOTIFY_WEBHOOK_ALLOWED_HOSTS`，也不允许在渠道配置自定义桥地址；bot-bridge 不发布宿主机端口。
 - 账号同步只覆盖至少被一个 `qq_bot` 渠道引用（含禁用渠道）的账号，创建/更新/删除渠道或账号后异步触发，并每 30 秒对账；bot-bridge 不可达时账号同步失败不阻塞 `/readyz`，发送前发现账号未加载会重新同步并最多重试一次。渠道禁用直接 `skipped/channel_disabled` 不调用桥；账号缺失/无法解密记录 `skipped/channel_unavailable`；实际调用桥后的失败记录 `failed` 及尝试历史，可手动重试。
 - 机器人密钥支持 `NOTIFY_SECRET_KEY` 加密存储；升级到含迁移 `016_qq_bot_accounts.sql` 的版本前必须停 notify-hub 并备份数据目录和 `NOTIFY_SECRET_KEY`。bot-bridge Compose、网络隔离约束、发布与回滚步骤见 [`docs/operations.md`](docs/operations.md)。
