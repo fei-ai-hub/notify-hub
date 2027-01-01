@@ -274,3 +274,167 @@ func TestNotificationRouteScopeSkippedRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestRouteStoreFailoverModeAndDeliveryOrder(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	app := &model.Application{ID: "app_failover", Name: "Failover App", Enabled: true, CreatedAt: now, UpdatedAt: now}
+	if err := st.CreateApplication(ctx, app); err != nil {
+		t.Fatalf("CreateApplication(): %v", err)
+	}
+	for _, ch := range []*model.Channel{
+		{ID: "ch_alpha", Name: "alpha", Type: model.ChannelTypeLog, Enabled: true, Config: json.RawMessage(`{}`), CreatedAt: now, UpdatedAt: now},
+		{ID: "ch_beta", Name: "beta", Type: model.ChannelTypeLog, Enabled: true, Config: json.RawMessage(`{}`), CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := st.CreateChannel(ctx, ch); err != nil {
+			t.Fatalf("CreateChannel(%s): %v", ch.ID, err)
+		}
+	}
+
+	route := &model.SendRoute{
+		ID: "route_failover", ApplicationID: app.ID, Name: "primary-backup", Enabled: true,
+		DeliveryMode: model.DeliveryModeFailover,
+		Channels: []model.RouteChannel{
+			{ChannelID: "ch_beta", MinSeverity: model.SeverityInfo, Position: 2},
+			{ChannelID: "ch_alpha", MinSeverity: model.SeverityWarning, Position: 1},
+		},
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := st.CreateRoute(ctx, route); err != nil {
+		t.Fatalf("CreateRoute(failover): %v", err)
+	}
+	got, err := st.GetRoute(ctx, route.ID)
+	if err != nil {
+		t.Fatalf("GetRoute(failover): %v", err)
+	}
+	if got.DeliveryMode != model.DeliveryModeFailover {
+		t.Fatalf("delivery_mode = %q, want failover", got.DeliveryMode)
+	}
+	if len(got.Channels) != 2 || got.Channels[0].ChannelID != "ch_alpha" || got.Channels[0].Position != 1 ||
+		got.Channels[1].ChannelID != "ch_beta" || got.Channels[1].Position != 2 {
+		t.Fatalf("failover channels order = %+v, want alpha(pos1), beta(pos2)", got.Channels)
+	}
+
+	// Broadcast routes retain the historical name-sorted response order.
+	broadcast := &model.SendRoute{
+		ID: "route_broadcast", ApplicationID: app.ID, Name: "broadcast", Enabled: true,
+		Channels: []model.RouteChannel{
+			{ChannelID: "ch_beta", MinSeverity: model.SeverityInfo, Position: 1},
+			{ChannelID: "ch_alpha", MinSeverity: model.SeverityInfo, Position: 2},
+		},
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := st.CreateRoute(ctx, broadcast); err != nil {
+		t.Fatalf("CreateRoute(broadcast): %v", err)
+	}
+	gotBroadcast, err := st.GetRoute(ctx, broadcast.ID)
+	if err != nil {
+		t.Fatalf("GetRoute(broadcast): %v", err)
+	}
+	if gotBroadcast.DeliveryMode != model.DeliveryModeBroadcast ||
+		len(gotBroadcast.Channels) != 2 || gotBroadcast.Channels[0].ChannelID != "ch_alpha" {
+		t.Fatalf("broadcast route = %+v", gotBroadcast)
+	}
+
+	all, err := st.ListRoutes(ctx, app.ID)
+	if err != nil {
+		t.Fatalf("ListRoutes(): %v", err)
+	}
+	byID := make(map[string]*model.SendRoute)
+	for i := range all {
+		byID[all[i].ID] = &all[i]
+	}
+	if byID[route.ID] == nil || byID[route.ID].Channels[0].ChannelID != "ch_alpha" {
+		t.Fatalf("ListRoutes(failover) = %+v", byID[route.ID])
+	}
+
+	finishedAt := now.Add(time.Second)
+	notification := &model.Notification{
+		ID: "ntf_failover", ApplicationID: app.ID, RouteID: route.ID,
+		Title: "failover", Content: "body", Severity: model.SeverityInfo,
+		Metadata: json.RawMessage(`{}`), Status: model.StatusSuccess,
+		DeliveryMode: model.DeliveryModeFailover, CreatedAt: now, FinishedAt: &finishedAt,
+	}
+	deliveries := []model.Delivery{
+		{ID: "dlv_fail_beta", NotificationID: notification.ID, ChannelID: "ch_beta", ChannelName: "beta",
+			ChannelType: model.ChannelTypeLog, ChannelConfig: json.RawMessage(`{}`),
+			Status: model.DeliveryStatusSuccess, Position: 2, CreatedAt: now, FinishedAt: &finishedAt},
+		{ID: "dlv_fail_alpha", NotificationID: notification.ID, ChannelID: "ch_alpha", ChannelName: "alpha",
+			ChannelType: model.ChannelTypeLog, ChannelConfig: json.RawMessage(`{}`),
+			Status: model.DeliveryStatusPending, Position: 1, CreatedAt: now},
+	}
+	if err := st.CreateNotification(ctx, notification, deliveries); err != nil {
+		t.Fatalf("CreateNotification(failover): %v", err)
+	}
+	gotNotification, err := st.GetNotification(ctx, notification.ID)
+	if err != nil {
+		t.Fatalf("GetNotification(failover): %v", err)
+	}
+	if gotNotification.DeliveryMode != model.DeliveryModeFailover {
+		t.Fatalf("notification delivery_mode = %q, want failover", gotNotification.DeliveryMode)
+	}
+	if len(gotNotification.Deliveries) != 2 || gotNotification.Deliveries[0].ChannelID != "ch_alpha" ||
+		gotNotification.Deliveries[0].Position != 1 || gotNotification.Deliveries[1].ChannelID != "ch_beta" ||
+		gotNotification.Deliveries[1].Position != 2 {
+		t.Fatalf("notification delivery order = %+v", gotNotification.Deliveries)
+	}
+	if err := st.MarkDeliverySkipped(ctx, "dlv_fail_alpha", model.SkipReasonPreviousChannelSucceeded, finishedAt); err != nil {
+		t.Fatalf("MarkDeliverySkipped(): %v", err)
+	}
+	afterSkip, err := st.GetNotification(ctx, notification.ID)
+	if err != nil {
+		t.Fatalf("GetNotification(after skip): %v", err)
+	}
+	skipped := afterSkip.Deliveries[0]
+	if skipped.Status != model.DeliveryStatusSkipped || skipped.SkipReason != model.SkipReasonPreviousChannelSucceeded ||
+		skipped.FinishedAt == nil || !skipped.FinishedAt.Equal(finishedAt) || len(skipped.Attempts) != 0 {
+		t.Fatalf("skipped delivery = %+v", skipped)
+	}
+}
+
+func TestRecoverInterruptedFailoverWithSuccessSkipsRemaining(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	notification := &model.Notification{
+		ID: "ntf_failover_interrupted", Title: "interrupted failover", Content: "body",
+		Severity: model.SeverityInfo, Metadata: json.RawMessage(`{}`), Status: model.StatusProcessing,
+		DeliveryMode: model.DeliveryModeFailover, CreatedAt: now,
+	}
+	deliveries := []model.Delivery{
+		{ID: "dlv_fail_1", NotificationID: notification.ID, ChannelID: "ch_a", ChannelName: "a",
+			ChannelType: model.ChannelTypeLog, ChannelConfig: json.RawMessage(`{}`),
+			Status: model.DeliveryStatusSuccess, Position: 1, CreatedAt: now},
+		{ID: "dlv_fail_2", NotificationID: notification.ID, ChannelID: "ch_b", ChannelName: "b",
+			ChannelType: model.ChannelTypeLog, ChannelConfig: json.RawMessage(`{}`),
+			Status: model.DeliveryStatusPending, Position: 2, CreatedAt: now},
+		{ID: "dlv_fail_3", NotificationID: notification.ID, ChannelID: "ch_c", ChannelName: "c",
+			ChannelType: model.ChannelTypeLog, ChannelConfig: json.RawMessage(`{}`),
+			Status: model.DeliveryStatusPending, Position: 3, CreatedAt: now},
+	}
+	if err := st.CreateNotification(ctx, notification, deliveries); err != nil {
+		t.Fatalf("CreateNotification(): %v", err)
+	}
+	recoveredAt := now.Add(2 * time.Second)
+	count, err := st.RecoverInterrupted(ctx, recoveredAt)
+	if err != nil || count != 1 {
+		t.Fatalf("RecoverInterrupted() = %d, %v, want 1", count, err)
+	}
+	got, err := st.GetNotification(ctx, notification.ID)
+	if err != nil {
+		t.Fatalf("GetNotification(): %v", err)
+	}
+	if got.Status != model.StatusSuccess || got.FinishedAt == nil || !got.FinishedAt.Equal(recoveredAt) {
+		t.Fatalf("recovered failover notification = %+v", got)
+	}
+	if got.Deliveries[0].Status != model.DeliveryStatusSuccess {
+		t.Fatalf("first delivery = %+v", got.Deliveries[0])
+	}
+	for _, d := range got.Deliveries[1:] {
+		if d.Status != model.DeliveryStatusSkipped || d.SkipReason != model.SkipReasonPreviousChannelSucceeded ||
+			len(d.Attempts) != 0 || d.Error != "" || d.FinishedAt == nil || !d.FinishedAt.Equal(recoveredAt) {
+			t.Fatalf("post-success recovered delivery = %+v", d)
+		}
+	}
+}

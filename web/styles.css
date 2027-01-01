@@ -1493,6 +1493,26 @@ body.modal-open {
   background: var(--surface-soft);
 }
 
+.route-binding-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 2px;
+}
+
+.route-binding-position {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 .route-binding-remove {
   margin-bottom: 2px;
 }

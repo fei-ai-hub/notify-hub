@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"notify-hub/internal/model"
@@ -19,12 +20,13 @@ func (s *SQLiteStore) CreateRoute(ctx context.Context, route *model.SendRoute) e
 	defer tx.Rollback()
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO send_routes (id, application_id, name, enabled, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?)`,
+		INSERT INTO send_routes (id, application_id, name, enabled, delivery_mode, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		route.ID,
 		route.ApplicationID,
 		route.Name,
 		boolToInt(route.Enabled),
+		string(route.DeliveryMode.Normalized()),
 		formatTimestamp(route.CreatedAt),
 		formatTimestamp(route.UpdatedAt),
 	); err != nil {
@@ -32,11 +34,12 @@ func (s *SQLiteStore) CreateRoute(ctx context.Context, route *model.SendRoute) e
 	}
 	for _, binding := range route.Channels {
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO send_route_channels (route_id, channel_id, min_severity)
-			VALUES (?, ?, ?)`,
+			INSERT INTO send_route_channels (route_id, channel_id, min_severity, position)
+			VALUES (?, ?, ?, ?)`,
 			route.ID,
 			binding.ChannelID,
 			string(binding.MinSeverity),
+			binding.Position,
 		); err != nil {
 			return mapConstraintError(err)
 		}
@@ -50,7 +53,7 @@ func (s *SQLiteStore) CreateRoute(ctx context.Context, route *model.SendRoute) e
 // GetRoute fetches a task route with its current channel bindings.
 func (s *SQLiteStore) GetRoute(ctx context.Context, id string) (*model.SendRoute, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT r.id, r.application_id, COALESCE(a.name, ''), r.name, r.enabled, r.created_at, r.updated_at
+		SELECT r.id, r.application_id, COALESCE(a.name, ''), r.name, r.enabled, r.delivery_mode, r.created_at, r.updated_at
 		FROM send_routes r
 		LEFT JOIN applications a ON a.id = r.application_id
 		WHERE r.id = ?`, id)
@@ -72,7 +75,7 @@ func (s *SQLiteStore) GetRoute(ctx context.Context, id string) (*model.SendRoute
 // applicationID lists all applications.
 func (s *SQLiteStore) ListRoutes(ctx context.Context, applicationID string) ([]model.SendRoute, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT r.id, r.application_id, COALESCE(a.name, ''), r.name, r.enabled, r.created_at, r.updated_at
+		SELECT r.id, r.application_id, COALESCE(a.name, ''), r.name, r.enabled, r.delivery_mode, r.created_at, r.updated_at
 		FROM send_routes r
 		LEFT JOIN applications a ON a.id = r.application_id
 		WHERE (? = '' OR r.application_id = ?)
@@ -124,9 +127,10 @@ func (s *SQLiteStore) UpdateRoute(ctx context.Context, route *model.SendRoute, r
 	defer tx.Rollback()
 
 	res, err := tx.ExecContext(ctx, `
-		UPDATE send_routes SET name = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+		UPDATE send_routes SET name = ?, enabled = ?, delivery_mode = ?, updated_at = ? WHERE id = ?`,
 		route.Name,
 		boolToInt(route.Enabled),
+		string(route.DeliveryMode.Normalized()),
 		formatTimestamp(route.UpdatedAt),
 		route.ID,
 	)
@@ -183,11 +187,11 @@ func (s *SQLiteStore) loadRouteChannels(ctx context.Context, clause string, args
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT rc.route_id, rc.channel_id, COALESCE(c.name, ''), COALESCE(c.type, ''),
-		       COALESCE(c.enabled, 0), rc.min_severity
+		       COALESCE(c.enabled, 0), rc.min_severity, rc.position
 		FROM send_route_channels rc
 		LEFT JOIN channels c ON c.id = rc.channel_id
 		WHERE `+clause+`
-		ORDER BY rc.route_id, COALESCE(c.name, ''), rc.channel_id`, args...)
+		ORDER BY rc.route_id, rc.position, COALESCE(c.name, ''), rc.channel_id`, args...)
 	if err != nil {
 		return fmt.Errorf("list route channels: %w", err)
 	}
@@ -207,6 +211,7 @@ func (s *SQLiteStore) loadRouteChannels(ctx context.Context, clause string, args
 			&channelType,
 			&channelEnabled,
 			&minSeverity,
+			&binding.Position,
 		); err != nil {
 			return fmt.Errorf("scan route channel: %w", err)
 		}
@@ -220,15 +225,38 @@ func (s *SQLiteStore) loadRouteChannels(ctx context.Context, clause string, args
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("list route channels: %w", err)
 	}
+	for _, route := range routes {
+		if route.DeliveryMode == model.DeliveryModeFailover {
+			sort.SliceStable(route.Channels, func(i, j int) bool {
+				left, right := route.Channels[i], route.Channels[j]
+				if left.Position != right.Position {
+					return left.Position < right.Position
+				}
+				if left.ChannelName != right.ChannelName {
+					return left.ChannelName < right.ChannelName
+				}
+				return left.ChannelID < right.ChannelID
+			})
+		} else {
+			sort.SliceStable(route.Channels, func(i, j int) bool {
+				left, right := route.Channels[i], route.Channels[j]
+				if left.ChannelName != right.ChannelName {
+					return left.ChannelName < right.ChannelName
+				}
+				return left.ChannelID < right.ChannelID
+			})
+		}
+	}
 	return nil
 }
 
 func scanRoute(scanner interface{ Scan(dest ...any) error }) (*model.SendRoute, error) {
 	var (
-		route     model.SendRoute
-		enabled   int
-		createdAt string
-		updatedAt string
+		route        model.SendRoute
+		enabled      int
+		deliveryMode string
+		createdAt    string
+		updatedAt    string
 	)
 	if err := scanner.Scan(
 		&route.ID,
@@ -236,12 +264,14 @@ func scanRoute(scanner interface{ Scan(dest ...any) error }) (*model.SendRoute, 
 		&route.ApplicationName,
 		&route.Name,
 		&enabled,
+		&deliveryMode,
 		&createdAt,
 		&updatedAt,
 	); err != nil {
 		return nil, err
 	}
 	route.Enabled = enabled != 0
+	route.DeliveryMode = model.DeliveryMode(deliveryMode).Normalized()
 	route.CreatedAt = parseTimestamp(createdAt)
 	route.UpdatedAt = parseTimestamp(updatedAt)
 	return &route, nil

@@ -195,6 +195,7 @@ type sendContextTestView struct {
 	RouteID         string     `json:"route_id"`
 	RouteName       string     `json:"route_name"`
 	RouteEnabled    bool       `json:"route_enabled"`
+	DeliveryMode    string     `json:"delivery_mode"`
 	Channels        []struct {
 		ID          string          `json:"id"`
 		Name        string          `json:"name"`

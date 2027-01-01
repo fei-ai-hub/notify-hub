@@ -92,6 +92,7 @@ func (s *Service) SendViaRoute(ctx context.Context, in RouteSendInput) (*model.N
 		Severity:               severity,
 		Metadata:               metadata,
 		Status:                 model.StatusProcessing,
+		DeliveryMode:           route.DeliveryMode.Normalized(),
 		ApplicationID:          route.ApplicationID,
 		ApplicationName:        route.ApplicationName,
 		RouteID:                route.ID,
@@ -106,7 +107,7 @@ func (s *Service) SendViaRoute(ctx context.Context, in RouteSendInput) (*model.N
 	realDeliveries := make([]model.Delivery, 0, len(route.Channels))
 	realIndexes := make([]int, 0, len(route.Channels))
 
-	for _, binding := range route.Channels {
+	for index, binding := range route.Channels {
 		delivery := model.Delivery{
 			ID:             newID(),
 			NotificationID: notification.ID,
@@ -114,6 +115,7 @@ func (s *Service) SendViaRoute(ctx context.Context, in RouteSendInput) (*model.N
 			ChannelName:    binding.ChannelName,
 			ChannelType:    binding.ChannelType,
 			ChannelConfig:  json.RawMessage(`{}`),
+			Position:       index + 1,
 			CreatedAt:      now,
 		}
 		if delivery.ChannelName == "" {
@@ -195,11 +197,154 @@ func (s *Service) SendViaRoute(ctx context.Context, in RouteSendInput) (*model.N
 		return s.reloadRouteNotification(context.WithoutCancel(ctx), notification, deliveries)
 	}
 
-	s.dispatch(ctx, notification, realChannels, realDeliveries)
+	if notification.DeliveryMode == model.DeliveryModeFailover {
+		s.dispatchFailover(ctx, notification, realChannels, realDeliveries)
+	} else {
+		s.dispatch(ctx, notification, realChannels, realDeliveries)
+	}
 	for i, responseIndex := range realIndexes {
 		deliveries[responseIndex] = realDeliveries[i]
 	}
 	return s.reloadRouteNotification(context.WithoutCancel(ctx), notification, deliveries)
+}
+
+func (s *Service) persistFailoverSkipped(ctx context.Context, delivery *model.Delivery, reason string, finishedAt time.Time) {
+	delivery.Status = model.DeliveryStatusSkipped
+	delivery.SkipReason = reason
+	delivery.Error = ""
+	delivery.FinishedAt = &finishedAt
+	metrics.DeliveriesSkippedTotal.WithLabelValues(string(delivery.ChannelType), reason).Inc()
+	if err := s.store.MarkDeliverySkipped(ctx, delivery.ID, reason, finishedAt); err != nil {
+		s.logger.Error("persist skipped delivery failed",
+			"notification_id", delivery.NotificationID,
+			"delivery_id", delivery.ID,
+			"error", err)
+	}
+}
+
+// dispatchFailover attempts eligible route channels in order and stops at the
+// first successful delivery. The remaining deliveries are recorded as skipped
+// without attempting outbound calls.
+func (s *Service) dispatchFailover(ctx context.Context, notification *model.Notification, channels []model.Channel, deliveries []model.Delivery) {
+	baseCtx := context.WithoutCancel(ctx)
+	dispatchCtx, cancel := context.WithTimeout(baseCtx, s.dispatchTimeout)
+	defer cancel()
+
+	failedAny := false
+	succeeded := false
+	for i := range channels {
+		if err := dispatchCtx.Err(); err != nil {
+			now := s.now().UTC()
+			if !failedAny {
+				delivery := &deliveries[i]
+				startedAt := now
+				finishedAt := now
+				errorMessage := truncate(fmt.Sprintf("delivery timed out: %v", err), maxDeliveryErr)
+				delivery.Status = model.DeliveryStatusFailed
+				delivery.Error = errorMessage
+				delivery.FinishedAt = &finishedAt
+				metrics.DeliveriesTotal.WithLabelValues(string(channels[i].Type), string(model.DeliveryStatusFailed)).Inc()
+				if persistErr := s.persistDeliveryResult(baseCtx, delivery.ID, model.DeliveryStatusFailed, errorMessage, startedAt, finishedAt); persistErr != nil {
+					s.logger.Error("persist delivery result failed",
+						"notification_id", notification.ID,
+						"delivery_id", delivery.ID,
+						"error", persistErr)
+				}
+				failedAny = true
+				for j := i + 1; j < len(deliveries); j++ {
+					s.persistFailoverSkipped(baseCtx, &deliveries[j], model.SkipReasonDispatchTimeout, now)
+				}
+			} else {
+				for j := i; j < len(deliveries); j++ {
+					s.persistFailoverSkipped(baseCtx, &deliveries[j], model.SkipReasonDispatchTimeout, now)
+				}
+			}
+			break
+		}
+
+		target := channels[i]
+		delivery := &deliveries[i]
+		startedAt := s.now().UTC()
+		metrics.DeliveriesInFlight.Inc()
+		var sendErr error
+		select {
+		case s.deliverySlots <- struct{}{}:
+			if err := dispatchCtx.Err(); err != nil {
+				sendErr = fmt.Errorf("delivery skipped: %w", err)
+			} else {
+				sendErr = s.channels.Send(dispatchCtx, &target, channel.Message{
+					NotificationID: notification.ID,
+					Title:          notification.Title,
+					Content:        notification.Content,
+					Severity:       notification.Severity,
+					Metadata:       notification.Metadata,
+					SentAt:         notification.CreatedAt,
+				})
+			}
+			<-s.deliverySlots
+		case <-dispatchCtx.Done():
+			sendErr = fmt.Errorf("delivery skipped: %w", dispatchCtx.Err())
+		}
+		metrics.DeliveriesInFlight.Dec()
+
+		finishedAt := s.now().UTC()
+		if sendErr == nil {
+			delivery.Status = model.DeliveryStatusSuccess
+			delivery.Error = ""
+			delivery.FinishedAt = &finishedAt
+			metrics.DeliveriesTotal.WithLabelValues(string(target.Type), string(model.DeliveryStatusSuccess)).Inc()
+			if err := s.persistDeliveryResult(baseCtx, delivery.ID, model.DeliveryStatusSuccess, "", startedAt, finishedAt); err != nil {
+				s.logger.Error("persist delivery result failed",
+					"notification_id", notification.ID,
+					"delivery_id", delivery.ID,
+					"error", err)
+			}
+			succeeded = true
+			for j := i + 1; j < len(deliveries); j++ {
+				s.persistFailoverSkipped(baseCtx, &deliveries[j], model.SkipReasonPreviousChannelSucceeded, finishedAt)
+			}
+			break
+		}
+
+		failedAny = true
+		errorMessage := truncate(sendErr.Error(), maxDeliveryErr)
+		delivery.Status = model.DeliveryStatusFailed
+		delivery.Error = errorMessage
+		delivery.FinishedAt = &finishedAt
+		metrics.DeliveriesTotal.WithLabelValues(string(target.Type), string(model.DeliveryStatusFailed)).Inc()
+		s.logger.Warn("channel delivery failed",
+			"notification_id", notification.ID,
+			"channel", target.Name,
+			"error", sendErr)
+		if err := s.persistDeliveryResult(baseCtx, delivery.ID, model.DeliveryStatusFailed, errorMessage, startedAt, finishedAt); err != nil {
+			s.logger.Error("persist delivery result failed",
+				"notification_id", notification.ID,
+				"delivery_id", delivery.ID,
+				"error", err)
+		}
+		if dispatchCtx.Err() != nil {
+			for j := i + 1; j < len(deliveries); j++ {
+				s.persistFailoverSkipped(baseCtx, &deliveries[j], model.SkipReasonDispatchTimeout, finishedAt)
+			}
+			break
+		}
+	}
+
+	status := model.StatusFailed
+	if succeeded {
+		status = model.StatusSuccess
+	} else if !failedAny {
+		status = model.StatusSkipped
+	}
+	finishedAt := s.now().UTC()
+	notification.Status = status
+	notification.FinishedAt = &finishedAt
+	metrics.NotificationsTotal.WithLabelValues(string(status)).Inc()
+	if err := s.store.UpdateNotificationResult(baseCtx, notification.ID, status, finishedAt); err != nil {
+		s.logger.Error("persist notification result failed",
+			"notification_id", notification.ID,
+			"error", err)
+	}
 }
 
 func (s *Service) reloadRouteNotification(ctx context.Context, notification *model.Notification, deliveries []model.Delivery) (*model.Notification, error) {

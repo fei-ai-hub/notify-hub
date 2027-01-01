@@ -117,7 +117,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 - `notify_hub_notifications_total{status}`：初次创建通知的最终状态计数（`success`/`partial`/`failed`/`skipped`）；手动重试不重复增加该指标
 - `notify_hub_deliveries_total{type,status}`：各渠道实际投递尝试结果计数，包含手动重试产生的尝试；`skipped` 投递不发起外呼，不计入该指标
 - `notify_hub_deliveries_in_flight`：当前正在进行的实际投递数，包含手动重试；`skipped` 投递不计入
-- `notify_hub_deliveries_skipped_total{type,reason}`：按渠道类型与跳过原因统计的跳过投递数，`reason` 为 `severity_below_minimum`、`channel_disabled` 或 `channel_unavailable`
+- `notify_hub_deliveries_skipped_total{type,reason}`：按渠道类型与跳过原因统计的跳过投递数，`reason` 为 `severity_below_minimum`、`channel_disabled`、`channel_unavailable`、`previous_channel_succeeded` 或 `dispatch_timeout`
 - `notify_hub_notification_retries_total{status}`：手动重试完成后的通知状态计数
 
 ## 发信配置
@@ -260,6 +260,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
   "application_name": "支付系统",
   "name": "payment-alerts",
   "enabled": true,
+  "delivery_mode": "broadcast",
   "channels": [
     {
       "channel_id": "0199c0a1-...",
@@ -277,8 +278,9 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 - `application_id` 必须引用已存在的应用，缺失或不存在返回 `400 invalid_request`
 - `name` 去除首尾空白后 1-100 个 Unicode 字符，同一应用内唯一；冲突返回 `409 conflict`，空白/超长返回 `400`
 - `enabled` 创建时可选，默认 `true`
-- `channels` 必填，1-100 项；每项 `{channel_id, min_severity}`，`channel_id` 去除空白后不能为空、不能重复，且必须引用已存在渠道（允许绑定已禁用渠道）；`min_severity` 为 `info`/`warning`/`critical`，创建时省略默认 `info`；PATCH 替换 `channels` 时每项都必须显式提供合法 `min_severity`
-- 响应中 `channels` 按渠道名称、渠道 ID 稳定排序，并包含渠道当前名称、类型、启用状态；不包含任何渠道配置
+- `delivery_mode` 创建时可选，取值 `broadcast`（默认，按最低级别筛选后向全部有资格渠道并行投递）或 `failover`（按 `channels` 数组顺序串行投递，首个成功即停止）；非法值返回 `400 invalid_request`
+- `channels` 必填，1-100 项；每项 `{channel_id, min_severity}`，`channel_id` 去除空白后不能为空、不能重复，且必须引用已存在渠道（允许绑定已禁用渠道）；数组顺序即 `failover` 的投递顺序；`min_severity` 为 `info`/`warning`/`critical`，创建时省略默认 `info`；PATCH 替换 `channels` 时每项都必须显式提供合法 `min_severity`
+- 响应中 `channels` 包含渠道当前名称、类型、启用状态；`failover` 按保存的投递顺序返回，`broadcast` 保持按渠道名称、渠道 ID 稳定排序；不包含任何渠道配置
 - 未知字段（含 `channels` 内未知字段）返回 `400`；渠道绑定不存在返回 `400 invalid_request`
 
 ### `GET /routes`
@@ -296,6 +298,7 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
   "application_id": "0199c0b5-...",
   "name": "payment-alerts",
   "enabled": true,
+  "delivery_mode": "failover",
   "channels": [
     {"channel_id": "0199c0a1-...", "min_severity": "info"},
     {"channel_id": "0199c0a2-...", "min_severity": "warning"}
@@ -311,19 +314,20 @@ Web 管理台只使用用户名密码登录，登录成功后由 HttpOnly Cookie
 
 ### `PATCH /routes/{id}`
 
-部分更新，字段均可选但至少提供一个：`name`、`enabled`、`channels`：
+部分更新，字段均可选但至少提供一个：`name`、`enabled`、`delivery_mode`、`channels`：
 
 ```json
 {
   "name": "payment-alerts-prod",
   "enabled": false,
+  "delivery_mode": "failover",
   "channels": [
     {"channel_id": "0199c0a1-...", "min_severity": "info"}
   ]
 }
 ```
 
-- 提供 `channels` 时整体替换原有绑定列表，必须至少 1 项、最多 100 项且每项显式提供合法 `min_severity`；空数组、`null`、对象/字符串等非数组返回 `400`
+- 提供 `channels` 时整体替换原有绑定列表并按数组顺序保存顺序，必须至少 1 项、最多 100 项且每项显式提供合法 `min_severity`；空数组、`null`、对象/字符串等非数组返回 `400`；`delivery_mode` 可单独修改，空字符串或非法值返回 `400`
 - 路由名称冲突返回 `409 conflict`，空请求或未知字段返回 `400`，不存在返回 `404 route_not_found`
 - 成功返回 `200` 和重新读取的路由对象（含最新渠道元数据）；审计日志记录修改事件与绑定摘要，不记录渠道配置
 - 无 `DELETE /routes/{id}`；调用返回 `405`
@@ -702,14 +706,14 @@ QQ 官方机器人凭证作为共享账号单独管理，仅管理员密钥/管�
 }
 ```
 
-`application_id` / `application_name` 与 `route_id` / `route_name` 表示通知归属的应用与任务路由，仅在使用发送密钥创建通知时出现；使用管理员密钥、Web 会话或升级前旧数据创建的通知不包含这些字段（或为空）。`application_name`、`route_name` 通过当前应用/路由名称返回，重命名后反映最新名称。删除或过期发送密钥、停用应用不会影响历史通知的应用与路由归属。
+`application_id` / `application_name` 与 `route_id` / `route_name` 表示通知归属的应用与任务路由，仅在使用发送密钥创建通知时出现；使用管理员密钥、Web 会话或升级前旧数据创建的通知不包含这些字段（或为空）。`delivery_mode` 为通知创建时的路由模式快照（历史/手动通知为 `broadcast`）；投递对象的 `position` 为该通知内的投递顺序（大于 0 时返回，历史数据可能省略）。`application_name`、`route_name` 通过当前应用/路由名称返回，重命名后反映最新名称。删除或过期发送密钥、停用应用不会影响历史通知的应用与路由归属。
 
 `status` 取值：
 
 - `processing`：正在投递
-- `success`：实际投递的渠道全部成功（`skipped` 渠道不影响整体状态）
-- `partial`：实际投递中部分成功、部分失败
-- `failed`：实际投递的渠道全部失败
+- `success`：`broadcast` 下实际投递的渠道全部成功；`failover` 下任意渠道成功（后续渠道可能为 `skipped`）
+- `partial`：仅 `broadcast` 可能出现，实际投递中部分成功、部分失败
+- `failed`：无成功投递且实际投递渠道全部失败
 - `skipped`：路由绑定的所有渠道均被跳过，没有任何实际投递
 
 投递记录 `status` 为 `pending`、`success`、`failed` 或 `skipped`。`skipped` 投递来源及 `skip_reason`：
@@ -717,10 +721,12 @@ QQ 官方机器人凭证作为共享账号单独管理，仅管理员密钥/管�
 - `channel_unavailable`：渠道记录不存在/不可读取或投递配置不可用（防御性兜底）
 - `channel_disabled`：渠道当前被禁用
 - `severity_below_minimum`：通知 `severity < min_severity`
+- `previous_channel_succeeded`：`failover` 模式中前序渠道已成功，本渠道未尝试
+- `dispatch_timeout`：`failover` 模式中全局派发超时，本渠道未尝试
 
-`skipped` 投递不发起外部调用、不创建 `delivery_attempts`（`attempts` 为空/省略），`error` 为空字符串，`finished_at` 等于通知创建时间，仍保存与其他投递一致的脱敏 `channel_config` 快照（发送密钥响应仍不返回该快照）。`attempts` 记录实际投递的尝试历史，按 `attempt` 升序排列（从 1 开始）：`attempt` 为序号，`status` 为 `success` 或 `failed`，`error` 为失败原因（成功时省略），`started_at` / `finished_at` 为本次尝试的开始/结束时间；升级前已有的投递记录会回填为第 1 次尝试。`channel_config` 是投递时的脱敏配置快照，渠道后续修改或删除后仍可追溯当时的 URL、收件人等目标信息；邮件渠道快照包含解析后的 SMTP 主机、发件人、收件人和脱敏密码 `***`，IM 推送桥快照中的 `secret`、Bark 快照中的 `device_key` 同样脱敏为 `***`；Bark 快照保留 `group`/`level` 配置；`qq_bot` 快照仅包含 `account_id`、`target_type`、`target_id`、`sandbox`、`timeout_seconds`，不包含机器人 `client_secret`、AppID 或 token。使用发送密钥调用 `POST /notifications` 时，`deliveries` 中不包含 `channel_config`；管理员密钥始终可见。
+`skipped` 投递不发起外部调用、不创建 `delivery_attempts`（`attempts` 为空/省略），`error` 为空字符串；创建通知时即判定跳过的投递 `finished_at` 等于通知创建时间，`failover` 运行中判定跳过的投递 `finished_at` 为判定时间，仍保存与其他投递一致的脱敏 `channel_config` 快照（发送密钥响应仍不返回该快照）。`attempts` 记录实际投递的尝试历史，按 `attempt` 升序排列（从 1 开始）：`attempt` 为序号，`status` 为 `success` 或 `failed`，`error` 为失败原因（成功时省略），`started_at` / `finished_at` 为本次尝试的开始/结束时间；升级前已有的投递记录会回填为第 1 次尝试。`channel_config` 是投递时的脱敏配置快照，渠道后续修改或删除后仍可追溯当时的 URL、收件人等目标信息；邮件渠道快照包含解析后的 SMTP 主机、发件人、收件人和脱敏密码 `***`，IM 推送桥快照中的 `secret`、Bark 快照中的 `device_key` 同样脱敏为 `***`；Bark 快照保留 `group`/`level` 配置；`qq_bot` 快照仅包含 `account_id`、`target_type`、`target_id`、`sandbox`、`timeout_seconds`，不包含机器人 `client_secret`、AppID 或 token。使用发送密钥调用 `POST /notifications` 时，`deliveries` 中不包含 `channel_config`；管理员密钥始终可见。
 
-服务启动时会收尾上次进程遗留的 `processing` 通知，并修复任何仍包含 `pending` 投递的通知：`pending` 投递标记为 `failed` 并写入中断原因并同步补记/更新失败尝试，通知状态仅根据实际投递与 `skipped` 情况重新汇总为 `success` / `partial` / `failed` / `skipped`。这些记录不会自动重新投递。
+服务启动时会收尾上次进程遗留的 `processing` 通知，并修复任何仍包含 `pending` 投递的通知：`failover` 通知中若已有成功投递，剩余 `pending` 投递标记为 `skipped`/`previous_channel_succeeded`；其余 `pending` 投递标记为 `failed` 并写入中断原因并同步补记/更新失败尝试，通知状态按通知的 `delivery_mode` 快照与投递结果重新汇总为 `success` / `partial` / `failed` / `skipped`。这些记录不会自动重新投递。
 
 通知和投递记录默认保留 30 天，由 `NOTIFY_RETENTION_DAYS` 控制（`0` 表示永久保留）。服务启动时及之后每天清理一次过期记录；清理会同时删除对应的幂等键。升级前已存在的历史数据同样受该策略影响，需要保留时请先设为 `0`。
 
@@ -741,6 +747,7 @@ QQ 官方机器人凭证作为共享账号单独管理，仅管理员密钥/管�
   "route_id": "0199c0d0-...",
   "route_name": "生产告警",
   "route_enabled": true,
+  "delivery_mode": "broadcast",
   "channels": [
     {"id": "0199c0a1-...", "name": "ops-mail", "type": "email", "min_severity": "warning"},
     {"id": "0199c0a4-...", "name": "ops-webhook", "type": "webhook", "min_severity": "info"}
@@ -750,8 +757,8 @@ QQ 官方机器人凭证作为共享账号单独管理，仅管理员密钥/管�
 
 - `key_id`/`key_name`/`key_hint`/`expires_at`：当前发送密钥元数据；不返回完整密钥或摘要
 - `application_id`/`application_name`：当前密钥所属应用；应用停用时鉴权返回 `401`
-- `route_id`/`route_name`/`route_enabled`：当前绑定路由及启用状态；旧密钥未绑定路由时 `route_id`/`route_name` 为空且 `route_enabled=false`；路由不存在或不属于所属应用时保留存储的 `route_id`、`route_name` 为空且 `route_enabled=false`
-- `channels`：仅当路由启用时返回路由绑定的已启用渠道，字段为 `id`/`name`/`type`/`min_severity`，按渠道名称稳定排序，不含 `config`；路由禁用/未绑定/不可用或没有已启用渠道时为 `[]`
+- `route_id`/`route_name`/`route_enabled`/`delivery_mode`：当前绑定路由、启用状态和投递模式；旧密钥未绑定路由时 `route_id`/`route_name` 为空且 `route_enabled=false`；路由不存在或不属于所属应用时保留存储的 `route_id`、`route_name` 为空且 `route_enabled=false`
+- `channels`：仅当路由启用时返回路由绑定的已启用渠道，字段为 `id`/`name`/`type`/`min_severity`，`broadcast` 按渠道名称稳定排序、`failover` 按路由投递顺序返回，不含 `config`；路由禁用/未绑定/不可用或没有已启用渠道时为 `[]`
 - 密钥有效时无论路由是否可发送均返回 `200`；`route_enabled=false` 表示当前不能正常发送，新发送请求仍会按原因返回 `403 route_not_configured`/`route_unavailable`/`route_disabled`
 - 鉴权与限流规则同其他发送密钥接口；每次鉴权成功更新该密钥的 `last_used_at` 与 `use_count`
 
@@ -799,11 +806,11 @@ QQ 官方机器人凭证作为共享账号单独管理，仅管理员密钥/管�
 3. 校验请求体（`title`/`content`/必填 `severity`/metadata/幂等键）；请求体包含 `channels`（即使为 `null`、空数组或其他类型）返回 `400 invalid_request`；未知字段继续返回 `400`
 4. 按 `(route_id, Idempotency-Key)` 检查幂等重放：已有通知且内容指纹一致返回原结果（不要求路由当前启用）；指纹不同返回 `409 idempotency_conflict`
 5. 新请求要求路由启用，否则返回 `403 route_disabled`
-6. 按路由绑定逐渠道判定投递或跳过：渠道缺失/不可读/配置不可用 → `skipped`/`channel_unavailable`；渠道禁用 → `skipped`/`channel_disabled`；`severity < min_severity` → `skipped`/`severity_below_minimum`；否则实际投递
-7. 持久化通知与全部投递（`skipped` 也落库，无尝试记录）；仅对实际投递渠道并发发送
+6. 按路由绑定逐渠道判定基础资格：渠道缺失/不可读/配置不可用 → `skipped`/`channel_unavailable`；渠道禁用 → `skipped`/`channel_disabled`；`severity < min_severity` → `skipped`/`severity_below_minimum`；其余为有资格投递
+7. 持久化通知与全部初始投递（`skipped` 也落库，无尝试记录），并保存 `delivery_mode` 与 `position` 快照；`broadcast` 按现有并发逻辑投递全部有资格渠道；`failover` 按顺序串行尝试，首个成功后剩余渠道更新为 `skipped`/`previous_channel_succeeded`，全局超时后剩余渠道更新为 `skipped`/`dispatch_timeout`（均不发起外呼）
 8. 返回 `201 Created` 与最终通知对象（含全部 `deliveries`；发送密钥响应隐藏 `channel_config`）。全部跳过仍返回 `201` 且通知 `status=skipped`，`finished_at` 等于创建时间
 
-通知整体状态仅按实际投递计算：至少一个实际投递且全部成功为 `success`，实际投递有成功有失败为 `partial`，实际投递全部失败为 `failed`，全部渠道被跳过为 `skipped`。通知对象含 `route_id`/`route_name`，`route_name` 随路由当前名称变化；管理员/Web 会话发送的通知不归属应用或路由。
+通知整体状态：`broadcast` 下至少一个实际投递且全部成功为 `success`，有成功有失败为 `partial`，全部失败为 `failed`，全部跳过为 `skipped`；`failover` 下任意渠道成功即 `success`（前序失败记录保留），无成功且有失败为 `failed`，全部跳过为 `skipped`。通知对象含 `route_id`/`route_name`/`delivery_mode`，`route_name` 随路由当前名称变化；管理员/Web 会话发送的通知不归属应用或路由（`delivery_mode=broadcast`）。
 
 管理员/Web 会话手动发送规则：
 
@@ -812,7 +819,7 @@ QQ 官方机器人凭证作为共享账号单独管理，仅管理员密钥/管�
 - 目标包含 `im_push_bridge` 渠道时，投递文本为「标题 + 换行 + 正文」，按 JS UTF-16 长度最多 4000 字符；渠道配置了非空 `alias`/`target`/`bot` 时请求体同时携带对应字段（`alias` 推荐，`target`/`bot` 覆盖别名中的对应部分）；超限只会使该渠道投递失败（仍返回 `201`，对应 `delivery.status=failed`），不会截断或影响其他渠道
 - 创建的通知 `application_id`、`route_id` 为空，响应不包含应用/路由字段
 
-请求会等待投递完成，返回 `201 Created` 和最终通知对象，`Location` 指向通知详情。实际投递并发执行，整体受 `NOTIFY_DISPATCH_TIMEOUT` 限制；所有通知共用的并发出站投递数受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 限制；`skipped` 投递不占并发、不发外呼。
+请求会等待投递完成，返回 `201 Created` 和最终通知对象，`Location` 指向通知详情。`broadcast` 模式实际投递并发执行，`failover` 模式按渠道顺序串行尝试并在首个成功后停止；整体受 `NOTIFY_DISPATCH_TIMEOUT` 限制；所有通知共用的并发出站投递数受 `NOTIFY_MAX_CONCURRENT_DELIVERIES` 限制；`skipped` 投递不占并发、不发外呼。
 
 可选请求头：
 
@@ -901,6 +908,7 @@ JSON 响应结构：
       "application_name": "支付系统",
       "route_id": "0199c0d0-...",
       "route_name": "payment-alerts",
+      "delivery_mode": "broadcast",
       "created_at": "2026-12-10T12:00:00Z",
       "finished_at": "2026-12-10T12:00:01Z",
       "deliveries": [
@@ -911,6 +919,7 @@ JSON 响应结构：
           "channel_name": "ops-webhook",
           "channel_type": "webhook",
           "status": "success",
+          "position": 1,
           "created_at": "2026-12-10T12:00:00Z",
           "finished_at": "2026-12-10T12:00:01Z",
           "attempts": [
@@ -944,16 +953,16 @@ CSV 与 JSON 导出均不包含投递的 `channel_config` 配置快照，避免�
 
 ### `POST /notifications/{id}/retry`
 
-仅管理员密钥或管理员会话可用；发送密钥访问返回 `403`。同步重试通知当前所有 `status=failed` 的投递，使用**当前**渠道配置（含邮件渠道当前引用的发信配置和 QQ 机器人渠道当前引用的机器人账号/目标配置）执行，忽略 `channel_config` 快照。渠道已删除、已禁用、发信配置不可用或 QQ 机器人账号不可解密/缺失时，不发起真实投递，记录一次失败尝试及明确错误；QQ 机器人桥调用错误会经过脱敏（最多 512 字节），不包含 `client_secret`、access token 或消息正文。
+仅管理员密钥或管理员会话可用；发送密钥访问返回 `403`。同步重试通知当前 `status=failed` 的投递，使用**当前**渠道配置（含邮件渠道当前引用的发信配置和 QQ 机器人渠道当前引用的机器人账号/目标配置）执行，忽略 `channel_config` 快照。`broadcast` 通知并发重试全部失败投递；`failover` 通知若已有任意成功投递返回 `409 no_failed_deliveries`（防止重复发送），否则按快照 `position` 顺序串行重试失败投递并在首个成功后停止，其余失败投递保留原失败记录。渠道已删除、已禁用、发信配置不可用或 QQ 机器人账号不可解密/缺失时，不发起真实投递，记录一次失败尝试及明确错误；QQ 机器人桥调用错误会经过脱敏（最多 512 字节），不包含 `client_secret`、access token 或消息正文。
 
 规则与响应：
 
 - 通知不存在返回 `404 not_found`
 - 通知状态为 `processing` 或仍存在 `pending` 投递时返回 `409 notification_processing`，避免与仍在进行的初次发送竞争
-- 没有 `failed` 投递时返回 `409 no_failed_deliveries`（全部跳过的通知也返回该错误）
+- 没有 `failed` 投递时返回 `409 no_failed_deliveries`（全部跳过的通知也返回该错误）；`failover` 已有成功投递时即使存在历史失败投递也返回该错误
 - 只重试 `failed` 渠道，不重试 `success` 或 `skipped` 渠道；已有尝试记录保留，新尝试以递增的 `attempt` 追加
-- 重试复用当前投递超时、并发槽位和整体超时语义；`sent_at` 使用通知原创建时间，投递记录保留原渠道名称、类型与配置快照
-- 重试结束后仅按实际投递（`success`/`failed`）最新状态重新汇总通知状态（全部成功 `success`、部分成功 `partial`、全部失败 `failed`；`skipped` 不参与汇总），更新 `finished_at`，返回 `200` 和最新通知对象（含 `deliveries` 与 `attempts`）
+- 重试复用当前投递超时、并发槽位和整体超时语义；`failover` 按 `position` 升序串行重试并在成功后停止；`sent_at` 使用通知原创建时间，投递记录保留原渠道名称、类型与配置快照
+- 重试结束后按通知 `delivery_mode` 快照重新汇总通知状态：`broadcast` 下全部成功 `success`、部分成功 `partial`、全部失败 `failed`；`failover` 下任一成功即 `success`、无成功且有失败为 `failed`、全部跳过为 `skipped`；更新 `finished_at`，返回 `200` 和最新通知对象（含 `deliveries` 与 `attempts`）
 - 渠道重试失败仍返回 `200` 和更新后的通知结果，不会返回 `5xx`
 - 每个重试的渠道尝试计入 `notify_hub_deliveries_total{type,status}` 与 `notify_hub_deliveries_in_flight`；重试完成计入 `notify_hub_notification_retries_total{status}`；**不重复增加** `notify_hub_notifications_total`；`skipped` 投递不计入重试投递指标
 

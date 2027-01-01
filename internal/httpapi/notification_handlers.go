@@ -146,6 +146,7 @@ func (h *Handlers) getSendContext(c *gin.Context) {
 		RouteID:         contextInfo.RouteID,
 		RouteName:       contextInfo.RouteName,
 		RouteEnabled:    contextInfo.RouteEnabled,
+		DeliveryMode:    contextInfo.DeliveryMode.Normalized(),
 		Channels:        channels,
 	})
 }
@@ -160,6 +161,7 @@ type sendContextView struct {
 	RouteID         string                   `json:"route_id"`
 	RouteName       string                   `json:"route_name"`
 	RouteEnabled    bool                     `json:"route_enabled"`
+	DeliveryMode    model.DeliveryMode       `json:"delivery_mode"`
 	Channels        []sendContextChannelView `json:"channels"`
 }
 

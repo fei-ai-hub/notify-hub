@@ -74,6 +74,7 @@ type Store interface {
 	StreamExportNotifications(ctx context.Context, filter model.NotificationFilter, yield func(*model.Notification) error) error
 	DeleteNotification(ctx context.Context, id string) error
 	RecordDeliveryAttempt(ctx context.Context, deliveryID string, status model.DeliveryStatus, errMessage string, startedAt, finishedAt time.Time) error
+	MarkDeliverySkipped(ctx context.Context, deliveryID, reason string, finishedAt time.Time) error
 	UpdateNotificationResult(ctx context.Context, id string, status model.NotificationStatus, finishedAt time.Time) error
 	RecoverInterrupted(ctx context.Context, finishedAt time.Time) (int, error)
 	PurgeNotificationsBefore(ctx context.Context, cutoff time.Time) (int64, error)

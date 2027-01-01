@@ -913,3 +913,102 @@ func TestMigration016QQBotAccountsPreservesExistingData(t *testing.T) {
 		t.Fatalf("migrated unique app_id constraint error = %v, want ErrConflict", err)
 	}
 }
+
+func TestMigration017RouteDeliveryModePreservesLegacyData(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "migration017.db")
+	db := createLegacyDatabaseBefore(t, path, "017_route_delivery_mode.sql")
+	createdAt := "2026-12-31T16:00:00.123456789Z"
+	finishedAt := "2026-12-31T16:00:01.123456789Z"
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO applications (id, name, created_at, updated_at)
+		VALUES ('app_legacy', 'Legacy', ?, ?)`, createdAt, createdAt); err != nil {
+		t.Fatalf("insert legacy app: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO channels (id, name, type, enabled, config, created_at, updated_at)
+		VALUES ('ch_legacy', 'legacy-log', 'log', 1, '{}', ?, ?)`, createdAt, createdAt); err != nil {
+		t.Fatalf("insert legacy channel: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO send_routes (id, application_id, name, enabled, created_at, updated_at)
+		VALUES ('route_legacy', 'app_legacy', 'legacy-route', 1, ?, ?)`, createdAt, createdAt); err != nil {
+		t.Fatalf("insert legacy route: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO send_route_channels (route_id, channel_id, min_severity)
+		VALUES ('route_legacy', 'ch_legacy', 'info')`); err != nil {
+		t.Fatalf("insert legacy route binding: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO notifications
+			(id, application_id, route_id, title, content, severity, metadata, status, created_at, finished_at)
+		VALUES ('ntf_legacy', 'app_legacy', 'route_legacy', 'legacy', 'body', 'info', '{}', 'success', ?, ?)`,
+		createdAt, finishedAt); err != nil {
+		t.Fatalf("insert legacy notification: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO deliveries
+			(id, notification_id, channel_id, channel_name, channel_type, channel_config, status, error, created_at, finished_at)
+		VALUES ('dlv_legacy', 'ntf_legacy', 'ch_legacy', 'legacy-log', 'log', '{}', 'success', '', ?, ?)`,
+		createdAt, finishedAt); err != nil {
+		t.Fatalf("insert legacy delivery: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close legacy database: %v", err)
+	}
+
+	st, err := Open(ctx, path, testStoreKey)
+	if err != nil {
+		t.Fatalf("open migrated database: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	var count int
+	if err := st.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM schema_migrations WHERE version = '017_route_delivery_mode.sql'`).Scan(&count); err != nil {
+		t.Fatalf("check migration 017: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("migration 017 count = %d, want 1", count)
+	}
+
+	route, err := st.GetRoute(ctx, "route_legacy")
+	if err != nil {
+		t.Fatalf("GetRoute(legacy): %v", err)
+	}
+	if route.DeliveryMode != model.DeliveryModeBroadcast || len(route.Channels) != 1 || route.Channels[0].Position != 0 {
+		t.Fatalf("legacy route after migration = %+v", route)
+	}
+	notification, err := st.GetNotification(ctx, "ntf_legacy")
+	if err != nil {
+		t.Fatalf("GetNotification(legacy): %v", err)
+	}
+	if notification.DeliveryMode != model.DeliveryModeBroadcast || len(notification.Deliveries) != 1 ||
+		notification.Deliveries[0].Position != 0 {
+		t.Fatalf("legacy notification after migration = %+v", notification)
+	}
+
+	// New failover data round-trips after migration.
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	newRoute := &model.SendRoute{
+		ID: "route_new", ApplicationID: "app_legacy", Name: "new-failover", Enabled: true,
+		DeliveryMode: model.DeliveryModeFailover,
+		Channels:     []model.RouteChannel{{ChannelID: "ch_legacy", MinSeverity: model.SeverityInfo, Position: 1}},
+		CreatedAt:    now, UpdatedAt: now,
+	}
+	if err := st.CreateRoute(ctx, newRoute); err != nil {
+		t.Fatalf("CreateRoute(new failover): %v", err)
+	}
+	newNotification := &model.Notification{
+		ID: "ntf_new", ApplicationID: "app_legacy", RouteID: "route_new", Title: "new", Content: "body",
+		Severity: model.SeverityInfo, Metadata: json.RawMessage(`{}`), Status: model.StatusSuccess,
+		DeliveryMode: model.DeliveryModeFailover, CreatedAt: now, FinishedAt: &now,
+	}
+	if err := st.CreateNotification(ctx, newNotification, []model.Delivery{{
+		ID: "dlv_new", NotificationID: "ntf_new", ChannelID: "ch_legacy", ChannelName: "legacy-log",
+		ChannelType: model.ChannelTypeLog, ChannelConfig: json.RawMessage(`{}`),
+		Status: model.DeliveryStatusSuccess, Position: 1, CreatedAt: now, FinishedAt: &now,
+	}}); err != nil {
+		t.Fatalf("CreateNotification(new failover): %v", err)
+	}
+}

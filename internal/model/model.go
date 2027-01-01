@@ -83,6 +83,32 @@ func (s Severity) Meets(minSeverity Severity) bool {
 	return currentRank >= minRank
 }
 
+// DeliveryMode describes how a task route dispatches to its bound channels.
+type DeliveryMode string
+
+const (
+	DeliveryModeBroadcast DeliveryMode = "broadcast"
+	DeliveryModeFailover  DeliveryMode = "failover"
+)
+
+// Normalized returns the default broadcast mode for legacy/zero values.
+func (m DeliveryMode) Normalized() DeliveryMode {
+	if m == "" {
+		return DeliveryModeBroadcast
+	}
+	return m
+}
+
+// Valid reports whether the delivery mode is supported.
+func (m DeliveryMode) Valid() bool {
+	switch m {
+	case DeliveryModeBroadcast, DeliveryModeFailover:
+		return true
+	default:
+		return false
+	}
+}
+
 // NotificationStatus is the overall status of a notification.
 type NotificationStatus string
 
@@ -126,9 +152,11 @@ func (s DeliveryStatus) Valid() bool {
 
 // Delivery skip reasons explain why a route target was not attempted.
 const (
-	SkipReasonSeverityBelowMinimum = "severity_below_minimum"
-	SkipReasonChannelDisabled      = "channel_disabled"
-	SkipReasonChannelUnavailable   = "channel_unavailable"
+	SkipReasonSeverityBelowMinimum     = "severity_below_minimum"
+	SkipReasonChannelDisabled          = "channel_disabled"
+	SkipReasonChannelUnavailable       = "channel_unavailable"
+	SkipReasonPreviousChannelSucceeded = "previous_channel_succeeded"
+	SkipReasonDispatchTimeout          = "dispatch_timeout"
 )
 
 // Application is a stable caller identity that owns send keys, routes and
@@ -148,6 +176,7 @@ type RouteChannel struct {
 	ChannelType    ChannelType `json:"channel_type"`
 	ChannelEnabled bool        `json:"channel_enabled"`
 	MinSeverity    Severity    `json:"min_severity"`
+	Position       int         `json:"-"`
 }
 
 // SendRoute is an application-owned delivery policy for one business task.
@@ -157,6 +186,7 @@ type SendRoute struct {
 	ApplicationName string         `json:"application_name"`
 	Name            string         `json:"name"`
 	Enabled         bool           `json:"enabled"`
+	DeliveryMode    DeliveryMode   `json:"delivery_mode"`
 	Channels        []RouteChannel `json:"channels"`
 	CreatedAt       time.Time      `json:"created_at"`
 	UpdatedAt       time.Time      `json:"updated_at"`
@@ -190,6 +220,7 @@ type Notification struct {
 	Severity               Severity           `json:"severity"`
 	Metadata               json.RawMessage    `json:"metadata"`
 	Status                 NotificationStatus `json:"status"`
+	DeliveryMode           DeliveryMode       `json:"delivery_mode"`
 	ApplicationID          string             `json:"application_id,omitempty"`
 	ApplicationName        string             `json:"application_name,omitempty"`
 	RouteID                string             `json:"route_id,omitempty"`
@@ -221,6 +252,7 @@ type Delivery struct {
 	Status         DeliveryStatus    `json:"status"`
 	Error          string            `json:"error,omitempty"`
 	SkipReason     string            `json:"skip_reason,omitempty"`
+	Position       int               `json:"position,omitempty"`
 	CreatedAt      time.Time         `json:"created_at"`
 	FinishedAt     *time.Time        `json:"finished_at,omitempty"`
 	Attempts       []DeliveryAttempt `json:"attempts,omitempty"`
