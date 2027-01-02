@@ -2,7 +2,7 @@
 
 统一通知网关。业务系统只需调用一个 HTTP API，即可把通知并发投递到 Webhook、SMTP 邮件、IM 推送桥、Bark、QQ 官方机器人或本地日志渠道，并保留完整的发送审计记录。
 
-当前版本：`v0.19.0`。提供 HTTP API 和内置 Web 管理台（访问服务根路径 `/`），静态资源已编译进二进制，无需额外前端服务。
+当前版本：`v0.20.0`。提供 HTTP API 和内置 Web 管理台（访问服务根路径 `/`），静态资源已编译进二进制，无需额外前端服务。
 
 - 外部程序接入：[外部程序接入指南](docs/integration.md)
 - 接口参考：[API 文档](docs/api.md)
@@ -53,7 +53,7 @@ curl http://127.0.0.1:8080/healthz
 curl http://127.0.0.1:8080/readyz
 ```
 
-镜像在 `compose.yaml` 中固定为 `ghcr.io/fei-ai-hub/notify-hub:v0.19.0`，不要使用 `latest` 或省略 tag。升级时只修改 tag，然后执行 `docker compose pull && docker compose up -d`。
+镜像在 `compose.yaml` 中固定为 `ghcr.io/fei-ai-hub/notify-hub:v0.20.0`，不要使用 `latest` 或省略 tag。升级时只修改 tag，然后执行 `docker compose pull && docker compose up -d`。
 
 ### 3. 登录管理台并创建密钥
 
@@ -549,7 +549,7 @@ curl -H "X-API-Key: $API_KEY" http://127.0.0.1:8080/metrics
 | Prometheus client_golang | v1.25.0 |
 | 构建镜像 | golang:1.27.5-alpine3.25 |
 | 运行镜像 | alpine:3.25.0 |
-| 应用镜像 | ghcr.io/fei-ai-hub/notify-hub:v0.19.0 |
+| 应用镜像 | ghcr.io/fei-ai-hub/notify-hub:v0.20.0 |
 | bot-bridge 运行时 | node:22.24.0-alpine3.24；`@tencent-connect/qqbot-nodejs` 1.1.0；`@tencent-connect/qqbot-connector` 1.2.0（分发许可已确认） |
 | 二维码生成（Go） | `rsc.io/qr` v0.2.0 |
 | bot-bridge 镜像 | ghcr.io/fei-ai-hub/bot-bridge:vX.Y.Z（与 notify-hub 发布 tag 一致） |
